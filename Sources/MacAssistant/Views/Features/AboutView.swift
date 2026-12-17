@@ -10,6 +10,7 @@ struct AboutView: View {
     @AppStorage(IconAppearance.defaultsKey) private var iconRaw = IconAppearance.monochrome.rawValue
     @AppStorage(IconAppearance.customDefaultsKey) private var iconCustomHex = "4f8fd4"
     @ObservedObject private var duo = DuoStatusBarController.shared
+    @ObservedObject private var appIcon = AppIconManager.shared
 
     /// 与检查更新用的是同一个版本号来源,避免页面显示和比较结果对不上。
     private var version: String { updates.currentVersion }
@@ -50,6 +51,9 @@ struct AboutView: View {
                 }
             }
             Card {
+                AppIconPicker()
+            }
+            Card {
                 SceneBackdropPicker()
             }
             Card {
@@ -68,10 +72,10 @@ struct AboutView: View {
 
     private var identityHeader: some View {
         HStack(alignment: .center, spacing: 14) {
-            Image(nsImage: NSApplication.shared.applicationIconImage)
+            Image(nsImage: appIcon.currentImage)
                 .resizable()
                 .interpolation(.high)
-                .frame(width: 56, height: 56)
+                .frame(width: 66, height: 66)
                 .accessibilityLabel(L("about.icon.accessibility"))
 
             VStack(alignment: .leading, spacing: 3) {
@@ -137,7 +141,7 @@ struct AboutView: View {
                 Text(title)
                     .font(.callout)
             }
-            .foregroundStyle(Color.accentColor)
+            .foregroundStyle(Color.appAccent)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -266,6 +270,8 @@ struct AboutView: View {
                             Text(L("about.checkForUpdates"))
                         }
                     }
+                    .softActionButtonStyle(.secondary)
+                    .controlSize(.small)
                     .disabled(updates.isChecking)
                     .accessibilityLabel(L("about.checkForUpdates.accessibility"))
                     .accessibilityIdentifier("about.checkForUpdates")

@@ -22,16 +22,19 @@ struct RecipesView: View {
 
     var body: some View {
         FeatureScaffold(title: L("recipesview.title"), subtitle: L("recipesview.subtitle")) {
+            SoftSearchField(
+                placeholder: L("recipesview.searchPrompt"),
+                text: $query
+            )
+
             if !resultText.isEmpty {
-                Card {
-                    HStack(alignment: .top) {
-                        StatusBadge(ok: resultOK)
-                        Text(resultText.isEmpty ? "—" : resultText)
-                            .font(.footnote.monospaced()).textSelection(.enabled)
-                        Spacer()
-                        Button { resultText = ""; resultOK = nil } label: { Image(systemName: "xmark") }
-                            .buttonStyle(.borderless)
-                    }
+                NoticeBanner(
+                    text: resultText.isEmpty ? "—" : resultText,
+                    icon: resultOK == false ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                    tint: resultOK == false ? .red : .green
+                ) {
+                    resultText = ""
+                    resultOK = nil
                 }
             }
 
@@ -40,21 +43,30 @@ struct RecipesView: View {
                     Text(L("recipesview.empty"))
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 60)
                 }
             }
 
             ForEach(grouped, id: \.0) { category, items in
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(category).font(.headline).foregroundStyle(.tint)
-                    ForEach(items) { recipe in
-                        RecipeRow(recipe: recipe,
-                                  running: runningID == recipe.id,
-                                  onRun: { run(recipe) })
+                Card {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(category)
+                            .font(.headline)
+                            .padding(.bottom, 8)
+                        ForEach(Array(items.enumerated()), id: \.element.id) { index, recipe in
+                            if index > 0 {
+                                Divider().padding(.vertical, 8)
+                            }
+                            RecipeRow(
+                                recipe: recipe,
+                                running: runningID == recipe.id,
+                                onRun: { run(recipe) }
+                            )
+                        }
                     }
                 }
             }
         }
-        .searchable(text: $query, placement: .toolbar, prompt: L("recipesview.searchPrompt"))
         .task {
             applyPendingSearch()
         }
@@ -92,41 +104,47 @@ private struct RecipeRow: View {
     let onRun: () -> Void
 
     var body: some View {
-        Card(padding: 12) {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(recipe.name).font(.callout.weight(.semibold))
-                        if recipe.needsSudo {
-                            tag(L("recipesview.tag.password"), color: .orange)
-                        }
-                        if recipe.dangerous {
-                            tag(L("recipesview.tag.careful"), color: .red)
-                        }
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(recipe.name).font(.callout.weight(.semibold))
+                    if recipe.needsSudo {
+                        tag(L("recipesview.tag.password"), color: .orange)
                     }
-                    Text(recipe.detail).font(.caption).foregroundStyle(.secondary)
-                    Text(recipe.command).font(.caption2.monospaced()).foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.middle)
-                }
-                Spacer()
-                CopyButton(text: recipe.command)
-                if recipe.needsSudo {
-                    Text(L("recipesview.copyToRun")).font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Button(action: onRun) {
-                        Label(running ? L("recipesview.running") : L("recipesview.run"), systemImage: "play.fill")
+                    if recipe.dangerous {
+                        tag(L("recipesview.tag.careful"), color: .red)
                     }
-                    .disabled(running)
                 }
+                Text(recipe.detail).font(.caption).foregroundStyle(.secondary)
+                Text(recipe.command).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            Spacer()
+            CopyButton(text: recipe.command)
+            if recipe.needsSudo {
+                Text(L("recipesview.copyToRun")).font(.caption).foregroundStyle(.secondary)
+            } else {
+                Button(action: onRun) {
+                    Label(running ? L("recipesview.running") : L("recipesview.run"), systemImage: "play.fill")
+                }
+                .softActionButtonStyle(.secondary)
+                .controlSize(.small)
+                .disabled(running)
             }
         }
+        .padding(.vertical, 2)
     }
 
     private func tag(_ text: String, color: Color) -> some View {
         Text(text)
             .font(.caption2.weight(.semibold))
             .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(Capsule().fill(color.opacity(0.18)))
+            .insetSurfaceBackground(
+                Capsule(),
+                legacyFill: color.opacity(0.14),
+                glassFill: AnyShapeStyle(color.opacity(0.22)),
+                stroke: color.opacity(0.32)
+            )
             .foregroundStyle(color)
     }
 }

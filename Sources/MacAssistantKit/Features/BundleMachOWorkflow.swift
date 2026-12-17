@@ -6,6 +6,8 @@ public enum BundleMachOTargetKind: String, Codable, CaseIterable, Hashable, Send
     case framework
     case dylib
     case appExtension
+    case xpcService
+    case helper
     case watchApp
     case appClip
 
@@ -16,6 +18,8 @@ public enum BundleMachOTargetKind: String, Codable, CaseIterable, Hashable, Send
         case .framework: return "Framework"
         case .dylib: return L("machobundle.kind.dylib")
         case .appExtension: return "App Extension"
+        case .xpcService: return "XPC Service"
+        case .helper: return "Helper"
         case .watchApp: return "Apple Watch App"
         case .appClip: return "App Clip"
         }
@@ -135,7 +139,7 @@ public enum InjectionTargetDiscovery {
                 try IpaService.unzip(ipa, to: extraction)
                 try IpaService.validatePayloadStructure(in: extraction)
                 let app = try IpaService.locateApp(in: extraction)
-                let inspection = try AppBundleMachOScanner.inspect(app)
+                let inspection = try AppBundleMachOScanner.inspect(app, strictArchiveValidation: true)
                 return InjectionTargetSession(
                     input: input,
                     appURL: app,
@@ -148,7 +152,7 @@ public enum InjectionTargetDiscovery {
                 throw error
             }
         case let .app(app):
-            let inspection = try AppBundleMachOScanner.inspect(app)
+            let inspection = try AppBundleMachOScanner.inspect(app, strictArchiveValidation: false)
             return InjectionTargetSession(
                 input: input,
                 appURL: app,
@@ -218,8 +222,22 @@ private struct AppBundleInspection {
 }
 
 private enum AppBundleMachOScanner {
-    static func inspect(_ app: URL) throws -> AppBundleInspection {
-        try validateAppDirectory(app)
+    static func inspect(_ app: URL, strictArchiveValidation: Bool = false) throws -> AppBundleInspection {
+        guard app.pathExtension.lowercased() == "app", FileSystemHelper.isDirectory(app) else {
+            throw IpaError.appNotFound
+        }
+        if strictArchiveValidation {
+            try validateAppDirectory(app)
+        }
+
+        let isMacOSBundle = FileManager.default.fileExists(
+            atPath: app.appendingPathComponent("Contents/Info.plist").path
+        )
+        let contentRoot = isMacOSBundle
+            ? app.appendingPathComponent("Contents", isDirectory: true)
+            : app
+        let canonicalAppRoot = app.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+
         var targets: [BundleMachOTarget] = []
         var seenPaths = Set<String>()
 
@@ -230,25 +248,28 @@ private enum AppBundleMachOScanner {
             restriction: String? = nil,
             recommended: Bool = false
         ) {
-            let standardized = file.standardizedFileURL.path
-            guard seenPaths.insert(standardized).inserted,
-                  MachOIdentifier.isMachO(fileAt: file)
+            let resolved = file.resolvingSymlinksInPath().standardizedFileURL
+            guard resolved.path.hasPrefix(canonicalAppRoot) else { return }
+            guard seenPaths.insert(resolved.path).inserted,
+                  MachOIdentifier.isMachO(fileAt: resolved)
             else { return }
-            let relative = relativePath(file, under: app) ?? file.lastPathComponent
-            let plist = bundle.flatMap { try? IpaService.infoPlist(appBundle: $0) } ?? [:]
+            let relative = relativePath(file, under: app)
+                ?? relativePath(resolved, under: app.resolvingSymlinksInPath())
+                ?? file.lastPathComponent
+            let plist = bundle.flatMap { bundleInfoPlist(for: $0) } ?? [:]
             let extensionPoint = (plist["NSExtension"] as? [String: Any])?["NSExtensionPointIdentifier"] as? String
-            let facts = MachOInspector.facts(fileAt: file)
+            let facts = MachOInspector.facts(fileAt: resolved)
             targets.append(BundleMachOTarget(
                 kind: kind,
                 name: displayName(bundle: bundle, file: file, plist: plist),
                 relativePath: relative,
-                fileURL: file,
+                fileURL: resolved,
                 architectures: facts?.archs ?? [],
                 cryptid: facts?.isEncrypted == true ? 1 : 0,
-                signature: signatureState(file),
+                signature: signatureState(resolved),
                 bundleID: plist["CFBundleIdentifier"] as? String,
                 extensionPointIdentifier: extensionPoint,
-                size: FileSystemHelper.size(at: file),
+                size: FileSystemHelper.size(at: resolved),
                 restrictionNote: restriction,
                 isRecommended: recommended
             ))
@@ -257,40 +278,78 @@ private enum AppBundleMachOScanner {
         // 默认推荐主程序。3→2→ProtobufLite 只是某一条插件的可选宿主，发现阶段不自动标成推荐。
         let rootPlist = try IpaService.infoPlist(appBundle: app)
         if let executableName = nonEmptyString(rootPlist["CFBundleExecutable"]) {
+            let mainExecURL = isMacOSBundle
+                ? contentRoot.appendingPathComponent("MacOS").appendingPathComponent(executableName)
+                : app.appendingPathComponent(executableName)
             append(
-                app.appendingPathComponent(executableName),
+                mainExecURL,
                 kind: .mainExecutable,
                 bundle: app,
                 recommended: true
             )
         }
 
-        let frameworks = app.appendingPathComponent("Frameworks", isDirectory: true)
-        for item in directoryContents(frameworks) {
-            if item.pathExtension.lowercased() == "framework", FileSystemHelper.isDirectory(item) {
-                let plist = (try? IpaService.infoPlist(appBundle: item)) ?? [:]
-                let fallback = item.deletingPathExtension().lastPathComponent
-                let executableName = nonEmptyString(plist["CFBundleExecutable"]) ?? fallback
-                let file = item.appendingPathComponent(executableName)
-                append(
-                    file,
-                    kind: .framework,
-                    bundle: item
-                )
-            } else if item.pathExtension.lowercased() == "dylib" || MachOIdentifier.isMachO(fileAt: item) {
-                append(
-                    item,
-                    kind: .dylib,
-                    bundle: nil
-                )
+        // macOS Contents/MacOS 中的额外辅助二进制
+        if isMacOSBundle {
+            let macOSDir = contentRoot.appendingPathComponent("MacOS", isDirectory: true)
+            for item in directoryContents(macOSDir) where !FileSystemHelper.isDirectory(item) {
+                append(item, kind: .helper, bundle: nil)
             }
         }
 
-        let plugins = app.appendingPathComponent("PlugIns", isDirectory: true)
-        for appex in directoryContents(plugins)
-        where appex.pathExtension.lowercased() == "appex" && FileSystemHelper.isDirectory(appex) {
-            guard let executableName = executableName(of: appex) else { continue }
-            append(appex.appendingPathComponent(executableName), kind: .appExtension, bundle: appex)
+        let frameworks = contentRoot.appendingPathComponent("Frameworks", isDirectory: true)
+        for item in directoryContents(frameworks) {
+            let ext = item.pathExtension.lowercased()
+            if ext == "framework", FileSystemHelper.isDirectory(item) {
+                if let fwExec = resolveFrameworkExecutable(in: item) {
+                    append(fwExec, kind: .framework, bundle: item)
+                }
+            } else if ext == "app", FileSystemHelper.isDirectory(item) {
+                // Electron / Qt 等 macOS App 常见的 Helper.app
+                if let helperExec = resolveSubAppExecutable(in: item) {
+                    append(helperExec, kind: .helper, bundle: item)
+                }
+            } else if ext == "dylib" || MachOIdentifier.isMachO(fileAt: item.resolvingSymlinksInPath()) {
+                append(item, kind: .dylib, bundle: nil)
+            }
+        }
+
+        let plugins = contentRoot.appendingPathComponent("PlugIns", isDirectory: true)
+        for plugin in directoryContents(plugins) where FileSystemHelper.isDirectory(plugin) {
+            let ext = plugin.pathExtension.lowercased()
+            guard ext == "appex" || ext == "bundle" else { continue }
+            guard let execURL = resolveSubAppExecutable(in: plugin) else { continue }
+            append(execURL, kind: .appExtension, bundle: plugin)
+        }
+
+        if isMacOSBundle {
+            let xpcDir = contentRoot.appendingPathComponent("XPCServices", isDirectory: true)
+            for xpc in directoryContents(xpcDir)
+            where xpc.pathExtension.lowercased() == "xpc" && FileSystemHelper.isDirectory(xpc) {
+                guard let execURL = resolveSubAppExecutable(in: xpc) else { continue }
+                append(execURL, kind: .xpcService, bundle: xpc)
+            }
+
+            let helpersDir = contentRoot.appendingPathComponent("Helpers", isDirectory: true)
+            for item in directoryContents(helpersDir) {
+                if item.pathExtension.lowercased() == "app", FileSystemHelper.isDirectory(item) {
+                    if let execURL = resolveSubAppExecutable(in: item) {
+                        append(execURL, kind: .helper, bundle: item)
+                    }
+                } else if !FileSystemHelper.isDirectory(item) {
+                    append(item, kind: .helper, bundle: nil)
+                }
+            }
+
+            let loginItemsDir = contentRoot
+                .appendingPathComponent("Library", isDirectory: true)
+                .appendingPathComponent("LoginItems", isDirectory: true)
+            for item in directoryContents(loginItemsDir)
+            where item.pathExtension.lowercased() == "app" && FileSystemHelper.isDirectory(item) {
+                if let execURL = resolveSubAppExecutable(in: item) {
+                    append(execURL, kind: .helper, bundle: item)
+                }
+            }
         }
 
         let restricted = L("machobundle.target.restrictedNote")
@@ -324,6 +383,53 @@ private enum AppBundleMachOScanner {
             return left == right ? $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending : left < right
         }
         return AppBundleInspection(targets: targets, components: discoverComponents(in: app))
+    }
+
+    static func resolveFrameworkExecutable(in framework: URL) -> URL? {
+        let plist = bundleInfoPlist(for: framework) ?? [:]
+        let fallback = framework.deletingPathExtension().lastPathComponent
+        let executableName = nonEmptyString(plist["CFBundleExecutable"]) ?? fallback
+        let candidates = [
+            framework.appendingPathComponent(executableName),
+            framework.appendingPathComponent("Versions/Current").appendingPathComponent(executableName),
+            framework.appendingPathComponent("Versions/A").appendingPathComponent(executableName),
+            framework.appendingPathComponent(fallback)
+        ]
+        for candidate in candidates {
+            let resolved = candidate.resolvingSymlinksInPath()
+            if FileManager.default.fileExists(atPath: resolved.path),
+               !FileSystemHelper.isDirectory(resolved),
+               MachOIdentifier.isMachO(fileAt: resolved) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private static func resolveSubAppExecutable(in bundle: URL) -> URL? {
+        guard let name = executableName(of: bundle) else { return nil }
+        let macCandidate = bundle.appendingPathComponent("Contents/MacOS").appendingPathComponent(name)
+        if FileManager.default.fileExists(atPath: macCandidate.path) {
+            return macCandidate
+        }
+        let flatCandidate = bundle.appendingPathComponent(name)
+        return FileManager.default.fileExists(atPath: flatCandidate.path) ? flatCandidate : nil
+    }
+
+    private static func bundleInfoPlist(for bundle: URL) -> [String: Any]? {
+        let candidates = [
+            bundle.appendingPathComponent("Contents/Info.plist"),
+            bundle.appendingPathComponent("Resources/Info.plist"),
+            bundle.appendingPathComponent("Versions/Current/Resources/Info.plist"),
+            bundle.appendingPathComponent("Info.plist")
+        ]
+        for url in candidates where FileManager.default.fileExists(atPath: url.path) {
+            if let data = try? Data(contentsOf: url),
+               let dict = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any] {
+                return dict
+            }
+        }
+        return nil
     }
 
     private static func discoverComponents(in app: URL) -> [EmbeddedComponent] {
@@ -425,7 +531,7 @@ private enum AppBundleMachOScanner {
         return String(path.dropFirst(rootPath.count))
     }
 
-    private static func signatureState(_ url: URL) -> DylibSignatureState {
+    static func signatureState(_ url: URL) -> DylibSignatureState {
         guard ExternalTool.codesign.isAvailable,
               let result = try? BinaryService.codesignVerify(fileAt: url)
         else { return .unavailable }
@@ -442,9 +548,11 @@ private enum AppBundleMachOScanner {
         case .framework: return 1
         case .dylib: return 2
         case .appExtension: return 3
-        case .watchApp: return 4
-        case .appClip: return 5
-        case .standalone: return 6
+        case .xpcService: return 4
+        case .helper: return 5
+        case .watchApp: return 6
+        case .appClip: return 7
+        case .standalone: return 8
         }
     }
 }
@@ -453,6 +561,8 @@ public enum BinaryInputKind: String, Codable, Hashable, Sendable {
     case machO
     case app
     case ipa
+    case framework
+    case deb
 }
 
 public struct BinaryTargetAnalysis: Sendable {
@@ -501,8 +611,11 @@ public final class BinaryAnalysisSession: @unchecked Sendable {
     public let sourceURL: URL
     public let inputKind: BinaryInputKind
     public let targets: [BundleMachOTarget]
+    public let bundleRoot: URL?
+    public let bundleMetadata: BundleAppMetadata?
     public private(set) var selectedTargetID: String?
     private let discoverySession: InjectionTargetSession?
+    private let ownedTemporaryRoot: URL?
     private let ownsSecurityScopedAccess: Bool
 
     public var selectedTarget: BundleMachOTarget? {
@@ -514,13 +627,19 @@ public final class BinaryAnalysisSession: @unchecked Sendable {
         sourceURL: URL,
         inputKind: BinaryInputKind,
         targets: [BundleMachOTarget],
+        bundleRoot: URL? = nil,
+        bundleMetadata: BundleAppMetadata? = nil,
         discoverySession: InjectionTargetSession?,
+        ownedTemporaryRoot: URL? = nil,
         ownsSecurityScopedAccess: Bool
     ) {
         self.sourceURL = sourceURL
         self.inputKind = inputKind
         self.targets = targets
+        self.bundleRoot = bundleRoot
+        self.bundleMetadata = bundleMetadata
         self.discoverySession = discoverySession
+        self.ownedTemporaryRoot = ownedTemporaryRoot
         self.ownsSecurityScopedAccess = ownsSecurityScopedAccess
         self.selectedTargetID = targets.first(where: \.isRecommended)?.id ?? targets.first?.id
     }
@@ -534,24 +653,110 @@ public final class BinaryAnalysisSession: @unchecked Sendable {
         let ext = url.pathExtension.lowercased()
         if ext == "ipa" {
             let discovery = try InjectionTargetDiscovery.open(.ipa(url))
+            let metadata = BinaryInspectorService.inspectBundleMetadata(
+                appURL: discovery.appURL,
+                targets: discovery.targets
+            )
             return BinaryAnalysisSession(
                 sourceURL: url,
                 inputKind: .ipa,
                 targets: discovery.targets,
+                bundleRoot: discovery.appURL,
+                bundleMetadata: metadata,
                 discoverySession: discovery,
                 ownsSecurityScopedAccess: false
             )
         }
         if ext == "app", FileSystemHelper.isDirectory(url) {
             let discovery = try InjectionTargetDiscovery.open(.app(url))
+            let metadata = BinaryInspectorService.inspectBundleMetadata(
+                appURL: discovery.appURL,
+                targets: discovery.targets
+            )
             transfersAccess = accessed
             return BinaryAnalysisSession(
                 sourceURL: url,
                 inputKind: .app,
                 targets: discovery.targets,
+                bundleRoot: discovery.appURL,
+                bundleMetadata: metadata,
                 discoverySession: discovery,
                 ownsSecurityScopedAccess: accessed
             )
+        }
+        if ext == "framework", FileSystemHelper.isDirectory(url) {
+            guard let execURL = AppBundleMachOScanner.resolveFrameworkExecutable(in: url) else {
+                throw BinaryWorkflowError.unsupportedInput(url.path)
+            }
+            let resolved = execURL.resolvingSymlinksInPath()
+            let facts = MachOInspector.facts(fileAt: resolved)
+            let plist = (try? IpaService.infoPlist(appBundle: url)) ?? [:]
+            let target = BundleMachOTarget(
+                kind: .framework,
+                name: (plist["CFBundleName"] as? String) ?? url.deletingPathExtension().lastPathComponent,
+                relativePath: resolved.lastPathComponent,
+                fileURL: resolved,
+                architectures: facts?.archs ?? [],
+                cryptid: facts?.isEncrypted == true ? 1 : 0,
+                signature: AppBundleMachOScanner.signatureState(resolved),
+                bundleID: plist["CFBundleIdentifier"] as? String,
+                size: FileSystemHelper.size(at: resolved),
+                isRecommended: true
+            )
+            transfersAccess = accessed
+            return BinaryAnalysisSession(
+                sourceURL: url,
+                inputKind: .framework,
+                targets: [target],
+                bundleRoot: url,
+                bundleMetadata: nil,
+                discoverySession: nil,
+                ownsSecurityScopedAccess: accessed
+            )
+        }
+        if ext == "deb" {
+            let root = try FileSystemHelper.makeTemporaryDirectory(prefix: "binary-deb")
+            do {
+                let extracted = root.appendingPathComponent("extract", isDirectory: true)
+                try DebService.extract(debAt: url, to: extracted, dataOnly: true)
+                let rootPrefix = extracted.standardizedFileURL.path + "/"
+                var targets: [BundleMachOTarget] = []
+                for file in FileSystemHelper.allFiles(in: extracted, where: { !FileSystemHelper.isDirectory($0) }) {
+                    guard MachOIdentifier.isMachO(fileAt: file) else { continue }
+                    let facts = MachOInspector.facts(fileAt: file)
+                    let rel = file.standardizedFileURL.path.hasPrefix(rootPrefix)
+                        ? String(file.standardizedFileURL.path.dropFirst(rootPrefix.count))
+                        : file.lastPathComponent
+                    let kind: BundleMachOTargetKind = file.pathExtension.lowercased() == "dylib" ? .dylib : .standalone
+                    targets.append(BundleMachOTarget(
+                        kind: kind,
+                        name: file.lastPathComponent,
+                        relativePath: rel,
+                        fileURL: file,
+                        architectures: facts?.archs ?? [],
+                        cryptid: facts?.isEncrypted == true ? 1 : 0,
+                        signature: AppBundleMachOScanner.signatureState(file),
+                        size: FileSystemHelper.size(at: file),
+                        isRecommended: targets.isEmpty
+                    ))
+                }
+                guard !targets.isEmpty else {
+                    throw BinaryWorkflowError.unsupportedInput(url.path)
+                }
+                return BinaryAnalysisSession(
+                    sourceURL: url,
+                    inputKind: .deb,
+                    targets: targets,
+                    bundleRoot: nil,
+                    bundleMetadata: nil,
+                    discoverySession: nil,
+                    ownedTemporaryRoot: root,
+                    ownsSecurityScopedAccess: false
+                )
+            } catch {
+                try? FileManager.default.removeItem(at: root)
+                throw error
+            }
         }
         guard MachOIdentifier.isMachO(fileAt: url),
               let facts = MachOInspector.facts(fileAt: url)
@@ -566,7 +771,7 @@ public final class BinaryAnalysisSession: @unchecked Sendable {
             fileURL: url,
             architectures: facts.archs,
             cryptid: facts.isEncrypted ? 1 : 0,
-            signature: .unavailable,
+            signature: AppBundleMachOScanner.signatureState(url),
             size: FileSystemHelper.size(at: url),
             isRecommended: true
         )
@@ -574,12 +779,17 @@ public final class BinaryAnalysisSession: @unchecked Sendable {
             sourceURL: url,
             inputKind: .machO,
             targets: [target],
+            bundleRoot: nil,
+            bundleMetadata: nil,
             discoverySession: nil,
             ownsSecurityScopedAccess: accessed
         )
     }
 
     deinit {
+        if let ownedTemporaryRoot {
+            try? FileManager.default.removeItem(at: ownedTemporaryRoot)
+        }
         if ownsSecurityScopedAccess {
             sourceURL.stopAccessingSecurityScopedResource()
         }
@@ -604,6 +814,15 @@ public final class BinaryAnalysisSession: @unchecked Sendable {
             linkedLibraries: (try? ExternalTool.otool.run(["-L", target.fileURL.path]).combinedOutput) ?? "",
             signatureInfo: (try? BinaryService.codesignInfo(fileAt: target.fileURL))
                 ?? L("machobundle.analysis.noSignatureInfo")
+        )
+    }
+
+    public func richAnalysis(targetID: String) throws -> BinaryRichAnalysis {
+        let target = try requireTarget(targetID)
+        return try BinaryInspectorService.analyze(
+            target: target,
+            bundleRoot: bundleRoot,
+            isMacOSBundle: bundleMetadata?.isMacOSBundle ?? false
         )
     }
 

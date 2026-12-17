@@ -7,6 +7,7 @@ struct CheatsheetView: View {
     @State private var selectedCategory: String?
     @State private var selectedRisk: RiskLevel?
     @State private var selectedCommandID: String?
+    @State private var copiedSelected = false
     @FocusState private var searchFocused: Bool
 
     /// 搜索 + 风险下的全部命中,不受当前分类限制,给侧栏计数用。
@@ -78,11 +79,6 @@ struct CheatsheetView: View {
         .onChange(of: selectedCategory) { _ in
             dropStaleSelection()
         }
-        .toolbar {
-            ToolbarItem {
-                copySelectedButton
-            }
-        }
     }
 
     @ViewBuilder
@@ -90,9 +86,16 @@ struct CheatsheetView: View {
         let button = Button {
             if let selectedCommand {
                 copyToClipboard(selectedCommand.command)
+                copiedSelected = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                    copiedSelected = false
+                }
             }
         } label: {
-            Label(L("cheatsheet.copySelected"), systemImage: "doc.on.doc")
+            Label(
+                copiedSelected ? L("theme.copied") : L("cheatsheet.copySelected"),
+                systemImage: copiedSelected ? "checkmark" : "doc.on.doc"
+            )
         }
         .disabled(selectedCommand == nil)
         .help(L("cheatsheet.copySelected.help"))
@@ -107,6 +110,18 @@ struct CheatsheetView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L("cheatsheet.title")).font(.largeTitle.bold())
+                    Text(L("cheatsheet.totalCount", CommandLibrary.all.count))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 12)
+                copySelectedButton
+                    .softActionButtonStyle(.secondary)
+            }
+
             searchField
             HStack(alignment: .center, spacing: 10) {
                 riskChips
@@ -129,37 +144,19 @@ struct CheatsheetView: View {
                 }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, PageHeaderLayout.horizontalPadding)
+        .padding(.top, PageHeaderLayout.topPadding)
+        .padding(.bottom, 12)
     }
 
     private var searchField: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-            TextField(L("cheatsheet.searchPrompt"), text: $query)
-                .textFieldStyle(.plain)
-                .focused($searchFocused)
-                .accessibilityLabel(L("cheatsheet.search.accessibility"))
-                .accessibilityIdentifier("cheatsheet.search")
-            if !query.isEmpty {
-                Button {
-                    query = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L("cheatsheet.clearSearch"))
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .insetSurfaceBackground(
-            RoundedRectangle(cornerRadius: 9, style: .continuous),
-            legacyFill: Color.primary.opacity(0.06)
+        SoftSearchField(
+            placeholder: L("cheatsheet.searchPrompt"),
+            text: $query,
+            focus: $searchFocused
         )
+        .accessibilityLabel(L("cheatsheet.search.accessibility"))
+        .accessibilityIdentifier("cheatsheet.search")
         .help(L("cheatsheet.search.help"))
     }
 
@@ -197,14 +194,12 @@ struct CheatsheetView: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(selected ? Color.appAccent : Color.secondary)
-        .background {
-            Capsule()
-                .fill(selected ? Color.appAccent.opacity(0.12) : Color.primary.opacity(0.04))
-        }
-        .overlay {
-            Capsule()
-                .strokeBorder(selected ? Color.appAccent.opacity(0.28) : Color.primary.opacity(0.08), lineWidth: 1)
-        }
+        .insetSurfaceBackground(
+            Capsule(),
+            legacyFill: selected ? Color.appAccent.opacity(0.14) : Color.primary.opacity(0.04),
+            glassFill: AnyShapeStyle(selected ? Color.appAccent.opacity(0.20) : Color.primary.opacity(0.05)),
+            stroke: selected ? Color.appAccent.opacity(0.32) : Color.primary.opacity(0.08)
+        )
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .accessibilityIdentifier(risk.map { "cheatsheet.risk.\($0.rawValue)" } ?? "cheatsheet.risk.all")
     }
@@ -308,6 +303,7 @@ struct CheatsheetView: View {
         }
         .listStyle(.inset)
         .sceneListChrome()
+        .softScrollEdgeEffect()
         .id("\(selectedCategory ?? "all")-\(selectedRisk?.rawValue ?? "all")")
         .accessibilityIdentifier("cheatsheet.results")
     }
@@ -326,6 +322,7 @@ struct CheatsheetView: View {
             Button(L("cheatsheet.empty.reset")) {
                 clearFilters()
             }
+            .softActionButtonStyle(.secondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityElement(children: .contain)
@@ -394,17 +391,23 @@ private struct CommandRow: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            Text(command.command)
-                .font(.system(.caption, design: .monospaced))
-                .textSelection(.enabled)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .insetSurfaceBackground(
-                    RoundedRectangle(cornerRadius: 5),
-                    legacyFill: Color(nsColor: .textBackgroundColor).opacity(0.7)
-                )
-                .accessibilityLabel(L("cheatsheet.command.accessibility", command.command))
+            if command.isShortcut {
+                ShortcutKeycapsView(text: command.command)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(L("cheatsheet.command.accessibility", command.command))
+            } else {
+                Text(command.command)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .insetSurfaceBackground(
+                        RoundedRectangle(cornerRadius: 5),
+                        legacyFill: Color(nsColor: .textBackgroundColor).opacity(0.7)
+                    )
+                    .accessibilityLabel(L("cheatsheet.command.accessibility", command.command))
+            }
 
             if let note = command.versionNote {
                 Label(note, systemImage: "exclamationmark.triangle")
@@ -435,5 +438,126 @@ private struct CommandRiskLabel: View {
         .fixedSize()
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(L("cheatsheet.risk.help", risk.label))
+    }
+}
+
+private struct ShortcutKeycapsView: View {
+    let text: String
+
+    private var alternatives: [[ [String] ]] {
+        text.components(separatedBy: " / ").map { alt in
+            alt.components(separatedBy: " → ").map { step in
+                step.split(separator: " ").map(String.init)
+            }
+        }
+    }
+
+    var body: some View {
+        ShortcutFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+            ForEach(Array(alternatives.enumerated()), id: \.offset) { altIndex, steps in
+                if altIndex > 0 {
+                    Text("/")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 2)
+                }
+                HStack(spacing: 4) {
+                    ForEach(Array(steps.enumerated()), id: \.offset) { stepIndex, keys in
+                        if stepIndex > 0 {
+                            Image(systemName: "arrow.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 2)
+                        }
+                        HStack(spacing: 3) {
+                            ForEach(Array(keys.enumerated()), id: \.offset) { _, key in
+                                Text(key)
+                                    .font(.system(.caption, design: .rounded).weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .frame(minWidth: 24)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .fill(Color(nsColor: .controlBackgroundColor))
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.75)
+                                    )
+                                    .shadow(color: Color.black.opacity(0.06), radius: 0.5, x: 0, y: 1)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct ShortcutFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 6
+    var verticalSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .greatestFiniteMagnitude
+        let rows = makeRows(maxWidth: maxWidth, subviews: subviews)
+        let height = rows.reduce(CGFloat(0)) { $0 + $1.height }
+            + CGFloat(max(rows.count - 1, 0)) * verticalSpacing
+        let width = rows.map(\.width).max() ?? 0
+        return CGSize(width: min(width, maxWidth), height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let rows = makeRows(maxWidth: bounds.width, subviews: subviews)
+        var y = bounds.minY
+        for row in rows {
+            var x = bounds.minX
+            for item in row.items {
+                item.subview.place(
+                    at: CGPoint(x: x, y: y + (row.height - item.size.height) / 2),
+                    proposal: ProposedViewSize(item.size)
+                )
+                x += item.size.width + horizontalSpacing
+            }
+            y += row.height + verticalSpacing
+        }
+    }
+
+    private struct RowItem {
+        let subview: LayoutSubview
+        let size: CGSize
+    }
+
+    private struct Row {
+        var items: [RowItem] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    private func makeRows(maxWidth: CGFloat, subviews: Subviews) -> [Row] {
+        var rows: [Row] = []
+        var current = Row()
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            let proposedWidth = current.items.isEmpty
+                ? size.width
+                : current.width + horizontalSpacing + size.width
+            if !current.items.isEmpty && proposedWidth > maxWidth {
+                rows.append(current)
+                current = Row()
+            }
+            current.width = current.items.isEmpty
+                ? size.width
+                : current.width + horizontalSpacing + size.width
+            current.height = max(current.height, size.height)
+            current.items.append(RowItem(subview: subview, size: size))
+        }
+        if !current.items.isEmpty {
+            rows.append(current)
+        }
+        return rows
     }
 }

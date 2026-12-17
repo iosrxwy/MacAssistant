@@ -18,6 +18,8 @@ public enum HostArchitecture: String, Sendable, CaseIterable {
         sysctlFlag("hw.optional.arm64")
     }
 
+    public static var isAppleSilicon: Bool { isAppleSiliconHardware }
+
     /// 当前进程是否由 Rosetta 转译执行。
     public static var isTranslated: Bool {
         sysctlFlag("sysctl.proc_translated")

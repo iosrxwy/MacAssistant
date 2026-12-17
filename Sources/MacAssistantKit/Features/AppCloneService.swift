@@ -240,15 +240,46 @@ public enum AppCloneService {
             throw AppCloneError.cloneMissing
         }
         if record.cloneExists {
+            try validateSafeCloneDeletion(record.cloneURL)
             try FileManager.default.removeItem(at: record.cloneURL)
         }
         if deleteData, FileManager.default.fileExists(atPath: record.dataPath) {
+            try validateSafeDataDeletion(record.dataURL)
             try FileManager.default.removeItem(at: record.dataURL)
         }
         lock.lock()
         defer { lock.unlock() }
         let items = loadRegistryUnlocked(paths: paths).filter { $0.id != id }
         try writeRegistry(items, paths: paths)
+    }
+
+    private static func isSymbolicLink(_ url: URL) -> Bool {
+        var st = stat()
+        return lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
+    }
+
+    private static func validateSafeCloneDeletion(_ url: URL) throws {
+        let path = url.standardizedFileURL.path
+        guard !isSymbolicLink(url),
+              url.pathExtension.lowercased() == "app",
+              !path.hasPrefix("/System/"),
+              path != "/Applications",
+              path != "/" else {
+            throw AppCloneError.codesignFailed("Refusing to remove unsafe clone path: \(path)")
+        }
+    }
+
+    private static func validateSafeDataDeletion(_ url: URL) throws {
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
+        let standardized = url.standardizedFileURL
+        guard !isSymbolicLink(url),
+              standardized.path != "/",
+              standardized.path != home.path,
+              !standardized.path.hasPrefix("/System/"),
+              !standardized.path.hasPrefix("/Applications"),
+              !CleanupDeniedPaths.contains(standardized, homeDirectory: home) else {
+            throw AppCloneError.codesignFailed("Refusing to remove unsafe data path: \(standardized.path)")
+        }
     }
 
     public static func installedApps() -> [URL] {
@@ -583,13 +614,16 @@ public enum AppCloneService {
             let versions = bundle.appendingPathComponent("Versions", isDirectory: true)
             let current = versions.appendingPathComponent("Current")
             guard FileSystemHelper.isDirectory(versions) else { continue }
-            let destination = (try? FileManager.default.destinationOfSymbolicLink(atPath: current.path))
-                .map { URL(fileURLWithPath: $0).lastPathComponent }
+            guard let destination = (try? FileManager.default.destinationOfSymbolicLink(atPath: current.path))
+                .map({ URL(fileURLWithPath: $0).lastPathComponent }),
+                  !destination.isEmpty,
+                  FileSystemHelper.isDirectory(versions.appendingPathComponent(destination, isDirectory: true)) else {
+                continue
+            }
             let children = (try? FileManager.default.contentsOfDirectory(at: versions, includingPropertiesForKeys: nil)) ?? []
             for child in children {
                 let name = child.lastPathComponent
-                if name == "Current" { continue }
-                if let destination, name == destination { continue }
+                if name == "Current" || name == destination { continue }
                 if FileSystemHelper.isDirectory(child) {
                     try? FileManager.default.removeItem(at: child)
                 }
@@ -602,18 +636,19 @@ public enum AppCloneService {
     private static func resign(_ app: URL, source: URL, stripSandbox: Bool) throws {
         _ = try? Shell.run("/usr/bin/xattr", ["-cr", app.path])
         stripFinderJunk(in: app)
+        let entWorkDir = try FileSystemHelper.makeTemporaryDirectory(prefix: "appclone-ent")
+        defer { try? FileManager.default.removeItem(at: entWorkDir) }
         do {
             let entitlementsFile: URL?
             if stripSandbox, let original = try? SigningService.signedEntitlements(at: source) {
                 let filtered = filteredEntitlements(original)
-                let file = try FileSystemHelper.makeTemporaryDirectory(prefix: "appclone-ent")
-                    .appendingPathComponent("entitlements.plist")
+                let file = entWorkDir.appendingPathComponent("entitlements.plist")
                 try writePlist(filtered, to: file)
                 entitlementsFile = file
             } else {
                 entitlementsFile = nil
             }
-            try resignNestedCode(in: app, rootEntitlements: entitlementsFile)
+            try resignNestedCode(in: app, entitlementsWorkDir: entWorkDir)
             let result = try BinaryService.adhocSign(
                 fileAt: app,
                 entitlements: entitlementsFile,
@@ -630,14 +665,13 @@ public enum AppCloneService {
     }
 
     /// 嵌套组件失败不中断（与参考实现对齐：`2>/dev/null || true`），最后再 `--deep` 签主包。
-    private static func resignNestedCode(in app: URL, rootEntitlements: URL?) throws {
+    private static func resignNestedCode(in app: URL, entitlementsWorkDir: URL) throws {
         for item in cloneSigningOrder(app) where item != app {
             let ext = item.pathExtension.lowercased()
             let entitlementsURL: URL?
             if ext == "app" || ext == "appex",
                let nested = try? SigningService.signedEntitlements(at: item) {
-                let nestedFile = (rootEntitlements ?? item)
-                    .deletingLastPathComponent()
+                let nestedFile = entitlementsWorkDir
                     .appendingPathComponent("ent-\(UUID().uuidString).plist")
                 try writePlist(filteredEntitlements(nested), to: nestedFile)
                 entitlementsURL = nestedFile

@@ -2,6 +2,30 @@
 
 All notable changes to MacAssistant are recorded here.
 
+## [1.0.8] - 2026-12-17
+
+Ad-hoc signed; not notarized by Apple. Update from **About → Check for updates**.
+
+### Added
+
+- **Finder actions**: the Finder menu can go to the parent folder, create files from templates, open Terminal or an editor, copy a path or checksum, archive, create a folder, and send or copy items to common locations. Items can sit in the main menu, mix with a submenu, or stay inside a Mac Assistant submenu.
+- **Menu bar manager**: icons are grouped into visible, hidden, and always hidden. Sections can collapse, a floating shelf is available, shortcuts can be set, and the system spacing can be adjusted.
+- **Disk space**: browse folder sizes with a treemap, bubble chart, or sunburst, and filter large files. The scan is read-only. Items move to the Trash only after confirmation.
+- **Battery**: health, cycle count, cell voltage, power, and USB-PD adapter details. Charge limit, sailing mode, and heat protection are available. Machines that cannot write a charge-control key stay in live monitoring.
+- **Login items**: review user and global login items and background services, turn items off, and find leftovers from deleted software.
+- **Command palette**: press `⌘K` to open a page, run a shortcut, or search commands.
+- **App icon**: About can switch among six icons: Classic, Keycap, Retro Mac, Toolbox, Command Window, and Chip.
+- **AI quota**: Antigravity is included. Hovering a Dock icon can show the remaining quota as a juice level.
+
+### Improved
+
+- **Repair**: diagnose a damaged-app warning and quarantine attributes, then clear quarantine and re-sign.
+- **App uninstall**: scan leftovers left by apps that were already deleted.
+- **Cleanup**: remove DeviceSupport by version, with a whitelist.
+- **Network**: detect the system proxy and switch among `/etc/hosts` profiles. The current hosts file is backed up first.
+- **Binary**: entitlements, signing, dependencies, and suspected injection are shown in separate sections, and two binaries can be compared.
+- **Appearance**: pages use Liquid Glass, and the scene background can keep moving.
+
 ## [1.0.7] - 2026-11-20
 
 Ad-hoc signed; not notarized by Apple. Update from **About → Check for updates**.
@@ -202,6 +226,7 @@ First public prerelease.
 
 This prerelease is ad-hoc signed and not notarized. macOS may block the first launch. Open the app once, then go to **System Settings → Privacy & Security** and click **Open Anyway**. Full steps: [README](README.md#first-launch-blocked-by-macos).
 
+[1.0.8]: https://github.com/iosrxwy/MacAssistant/releases/tag/v1.0.8
 [1.0.7]: https://github.com/iosrxwy/MacAssistant/releases/tag/v1.0.7
 [1.0.6]: https://github.com/iosrxwy/MacAssistant/releases/tag/v1.0.6
 [1.0.5]: https://github.com/iosrxwy/MacAssistant/releases/tag/v1.0.5

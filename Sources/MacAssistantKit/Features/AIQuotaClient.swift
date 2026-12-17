@@ -6,31 +6,78 @@ import SQLite3
 /// 读取本机已经登录过的 Cursor、Codex、Claude，向它们自己的用量接口查剩余额度。
 /// 令牌只留在这次请求的内存里，不写回磁盘，也不换发新令牌。
 public enum AIQuotaClient {
-    public static func load(interactiveKeychain: Bool) async -> [AIQuotaSnapshot] {
-        let secrets = AIQuotaSecrets.collect(interactive: interactiveKeychain)
-        async let cursorFamily = cursorFamily(secrets)
-        async let codex = codex(secrets)
-        async let claude = claude(secrets)
-        async let grok = grok()
-        async let gemini = gemini()
-        async let muse = muse()
-        let cursor = await cursorFamily
-        let loaded = [cursor.cursor, await codex, await gemini, await grok, await claude, cursor.grokBot, await muse]
-        return AIQuotaProviderID.displayOrder.compactMap { id in
-            loaded.first { $0.id == id }
-        }.filter { snapshot in
-            if snapshot.state == .ready { return !snapshot.windows.isEmpty }
-            return snapshot.state == .needsKeychain
+    /// 每家自己查，查完就送出。慢的那一家不再挡住已经返回的。
+    /// 本机能确认登录的，会先送一条 `.loading`，界面不用干等。
+    public static func load(interactiveKeychain: Bool) -> AsyncStream<AIQuotaSnapshot> {
+        AsyncStream { continuation in
+            let task = Task {
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask {
+                        if GrokAuth.read() != nil {
+                            continuation.yield(.placeholder(.grok))
+                        }
+                        continuation.yield(await grok())
+                    }
+                    group.addTask {
+                        if AntigravityCLI.executable() != nil {
+                            continuation.yield(.placeholder(.antigravity))
+                        }
+                        continuation.yield(await antigravity())
+                    }
+                    group.addTask {
+                        if MuseCLI.executable() != nil {
+                            continuation.yield(.placeholder(.muse))
+                        }
+                        continuation.yield(await muse())
+                    }
+                    group.addTask {
+                        switch CodexAuth.read() {
+                        case .ready:
+                            continuation.yield(.placeholder(.codex))
+                            continuation.yield(await codex())
+                        case .expired:
+                            continuation.yield(empty(.codex, .expired))
+                        case .missing:
+                            continuation.yield(empty(.codex, .notSignedIn))
+                        }
+                    }
+                    group.addTask {
+                        let secrets = AIQuotaSecrets.collect(interactive: interactiveKeychain)
+                        if secrets.cursorToken != nil {
+                            continuation.yield(.placeholder(.cursor))
+                            continuation.yield(.placeholder(.grokBot))
+                        }
+                        if secrets.claudeToken != nil {
+                            continuation.yield(.placeholder(.claude))
+                        }
+                        if secrets.geminiToken != nil || (secrets.geminiProblem == .expired && GeminiCLI.executable() != nil) {
+                            continuation.yield(.placeholder(.gemini))
+                        }
+                        await withTaskGroup(of: AIQuotaSnapshot.self) { inner in
+                            inner.addTask { await cursor(secrets) }
+                            inner.addTask { await grokBot(secrets) }
+                            inner.addTask { await claude(secrets) }
+                            inner.addTask { await gemini(secrets, interactiveKeychain: interactiveKeychain) }
+                            for await snapshot in inner {
+                                continuation.yield(snapshot)
+                            }
+                        }
+                    }
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
         }
     }
 
-    private static func cursorFamily(_ secrets: AIQuotaSecrets) async -> (cursor: AIQuotaSnapshot, grokBot: AIQuotaSnapshot) {
+    private static func cursor(_ secrets: AIQuotaSecrets) async -> AIQuotaSnapshot {
         guard let token = secrets.cursorToken else {
-            let state = secrets.cursorProblem ?? .notSignedIn
-            return (empty(.cursor, state), empty(.grokBot, state))
+            return empty(.cursor, secrets.cursorProblem ?? .notSignedIn)
         }
         guard let cookie = cursorCookie(token) else {
-            return (empty(.cursor, .expired), empty(.grokBot, .expired))
+            return empty(.cursor, .expired)
         }
         async let summary = request(
             url: URL(string: "https://cursor.com/api/usage-summary")!,
@@ -53,7 +100,17 @@ public enum AIQuotaClient {
             body: Data("{}".utf8),
             extraHeaders: ["Connect-Protocol-Version": "1"]
         )
-        async let sand = request(
+        return cursorSnapshot(summary: await summary, period: await period)
+    }
+
+    private static func grokBot(_ secrets: AIQuotaSecrets) async -> AIQuotaSnapshot {
+        guard let token = secrets.cursorToken else {
+            return empty(.grokBot, secrets.cursorProblem ?? .notSignedIn)
+        }
+        guard let cookie = cursorCookie(token) else {
+            return empty(.grokBot, .expired)
+        }
+        let sand = await request(
             url: URL(string: "https://cursor.com/api/dashboard/get-sand-usage-status")!,
             method: "POST",
             token: token,
@@ -64,12 +121,10 @@ public enum AIQuotaClient {
             cookie: cookie,
             referer: "https://cursor.com/dashboard"
         )
-        let cursor = cursorSnapshot(summary: await summary, period: await period)
-        let grok = snapshot(.grokBot, await sand) { data in
+        return snapshot(.grokBot, sand) { data in
             guard let parsed = AIQuotaParsing.grokBot(data) else { return nil }
             return (parsed.plan, parsed.note, parsed.windows)
         }
-        return (cursor, grok)
     }
 
     /// 周期接口成功时用它的两条额度。失败时退回用量摘要，登录失效才标过期。
@@ -112,10 +167,21 @@ public enum AIQuotaClient {
         return empty(.cursor, .failed)
     }
 
-    private static func codex(_ secrets: AIQuotaSecrets) async -> AIQuotaSnapshot {
-        guard let login = secrets.codex else {
-            return empty(.codex, secrets.codexProblem ?? .notSignedIn)
+    private static func codex() async -> AIQuotaSnapshot {
+        switch CodexAuth.read() {
+        case .ready(let login):
+            return await codex(login)
+        case .expired:
+            return empty(.codex, .expired)
+        case .missing:
+            return empty(.codex, .notSignedIn)
         }
+    }
+
+    /// 用量和重置次数一起发。次数接口慢的时候，不把额度数字再多等一轮；若主请求失败或已带 expiries，立即取消预取。
+    private static func codex(_ login: CodexLogin) async -> AIQuotaSnapshot {
+        let creditsTask = Task { await resetCredits(login) }
+        defer { creditsTask.cancel() }
         let response = await request(
             url: login.usageURL,
             method: "GET",
@@ -132,20 +198,11 @@ public enum AIQuotaClient {
               var resets = AIQuotaParsing.codexResets(inUsage: data) else {
             return loaded
         }
-        // 用量接口通常只有次数。有次数时再读一次到期时间；读不到就只显示次数。
-        if resets.expiries.isEmpty, let detailURL = resetCreditsURL(from: login.usageURL) {
-            let detail = await request(
-                url: detailURL,
-                method: "GET",
-                token: login.token,
-                account: login.accountID,
-                origin: nil,
-                userAgent: "codex-cli"
-            )
-            if case .data(let detailData) = detail,
-               let detailed = AIQuotaParsing.codexResetCredits(detailData) {
-                resets = detailed
-            }
+        if resets.expiries.isEmpty,
+           let detail = await creditsTask.value,
+           case .data(let detailData) = detail,
+           let detailed = AIQuotaParsing.codexResetCredits(detailData) {
+            resets = detailed
         }
         return AIQuotaSnapshot(
             id: loaded.id,
@@ -155,6 +212,19 @@ public enum AIQuotaClient {
             state: loaded.state,
             fetchedAt: loaded.fetchedAt,
             resets: resets
+        )
+    }
+
+    private static func resetCredits(_ login: CodexLogin) async -> HTTPResult? {
+        guard let detailURL = resetCreditsURL(from: login.usageURL) else { return nil }
+        return await request(
+            url: detailURL,
+            method: "GET",
+            token: login.token,
+            account: login.accountID,
+            origin: nil,
+            userAgent: "codex-cli",
+            timeout: 8
         )
     }
 
@@ -202,18 +272,18 @@ public enum AIQuotaClient {
         }
     }
 
-    private static func gemini() async -> AIQuotaSnapshot {
-        guard let stored = GeminiLogin.read() else { return empty(.gemini, .notSignedIn) }
+    private static func gemini(_ secrets: AIQuotaSecrets, interactiveKeychain: Bool) async -> AIQuotaSnapshot {
         let token: String
-        if let access = stored.accessToken, !stored.expired {
-            token = access
-        } else if let refreshed = await GeminiLogin.refresh(stored.refreshToken) {
+        if let cached = secrets.geminiToken {
+            token = cached
+        } else if secrets.geminiProblem == .expired,
+                  let refreshed = await GeminiLogin.refreshViaCLI(interactive: interactiveKeychain) {
             token = refreshed
         } else {
-            return empty(.gemini, .expired)
+            return empty(.gemini, secrets.geminiProblem ?? .notSignedIn)
         }
-        guard let project = await GeminiLogin.projectID(accessToken: token),
-              let body = try? JSONSerialization.data(withJSONObject: ["project": project]) else {
+        guard let info = await GeminiLogin.codeAssistInfo(accessToken: token),
+              let body = try? JSONSerialization.data(withJSONObject: ["project": info.project]) else {
             return empty(.gemini, .unavailable)
         }
         let response = await request(
@@ -222,13 +292,30 @@ public enum AIQuotaClient {
             token: token,
             account: nil,
             origin: nil,
-            userAgent: "gemini-cli",
+            userAgent: GeminiCLI.userAgent,
             body: body
         )
         return snapshot(.gemini, response) { data in
             guard let windows = AIQuotaParsing.gemini(data) else { return nil }
-            return (nil, nil, windows)
+            return (info.plan, nil, windows)
         }
+    }
+
+    /// 通过官方 `agy usage --json` 查询 Antigravity 额度，不接触 OAuth 令牌。
+    private static func antigravity() async -> AIQuotaSnapshot {
+        guard let executable = AntigravityCLI.executable() else { return empty(.antigravity, .notSignedIn) }
+        guard let output = await AntigravityCLI.usage(executable) else { return empty(.antigravity, .failed) }
+        guard let windows = AIQuotaParsing.antigravity(output), !windows.isEmpty else {
+            return empty(.antigravity, .unavailable)
+        }
+        return AIQuotaSnapshot(
+            id: .antigravity,
+            plan: nil,
+            windows: windows,
+            note: nil,
+            state: .ready,
+            fetchedAt: Date()
+        )
     }
 
     private static func muse() async -> AIQuotaSnapshot {
@@ -286,7 +373,7 @@ public enum AIQuotaClient {
         case failed
     }
 
-    private static let session: URLSession = {
+    fileprivate static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 25
@@ -306,11 +393,15 @@ public enum AIQuotaClient {
         body: Data? = nil,
         extraHeaders: [String: String] = [:],
         cookie: String? = nil,
-        referer: String? = nil
+        referer: String? = nil,
+        timeout: TimeInterval? = nil
     ) async -> HTTPResult {
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.httpBody = body
+        if let timeout {
+            request.timeoutInterval = timeout
+        }
         if let cookie {
             request.setValue(cookie, forHTTPHeaderField: "Cookie")
         } else {
@@ -365,6 +456,8 @@ private struct AIQuotaSecrets: Sendable {
     var cursorProblem: AIQuotaState?
     var claudeToken: String?
     var claudeProblem: AIQuotaState?
+    var geminiToken: String?
+    var geminiProblem: AIQuotaState?
     var codex: CodexLogin?
     var codexProblem: AIQuotaState?
 
@@ -389,6 +482,16 @@ private struct AIQuotaSecrets: Sendable {
             secrets.claudeProblem = .needsKeychain
         case .missing:
             secrets.claudeProblem = .notSignedIn
+        }
+        switch GeminiLogin.read(interactive: interactive) {
+        case .ready(let token):
+            secrets.geminiToken = token
+        case .expired:
+            secrets.geminiProblem = .expired
+        case .needsPrompt:
+            secrets.geminiProblem = .needsKeychain
+        case .missing:
+            secrets.geminiProblem = .notSignedIn
         }
         switch CodexAuth.read() {
         case .ready(let login):
@@ -440,11 +543,12 @@ private enum CursorLogin {
             }
             return classify(stored)
         }
-        if case .ready(let token) = fallbackCursorToken(interactive: interactive) {
+        let fallback = fallbackCursorToken(interactive: interactive)
+        if case .ready(let token) = fallback {
             return .ready(token)
         }
         if let cli = cliAccessToken() { return classify(cli) }
-        return fallbackCursorToken(interactive: interactive)
+        return fallback
     }
 
     /// `cursor-agent` 把明文访问令牌放在 `~/.cursor/auth.json`。
@@ -549,51 +653,47 @@ private enum GrokAuth {
     }
 }
 
-private struct GeminiStored: Sendable {
-    var accessToken: String?
-    var refreshToken: String
-    var expired: Bool
-}
-
 private enum GeminiLogin {
-    static func read() -> GeminiStored? {
+    /// 读取官方 Gemini CLI 缓存的访问令牌：先读钥匙串（v0.73+），再兜底旧版 `~/.gemini/oauth_creds.json`。
+    /// 不提取 OAuth client secret，也不直接调用 OAuth 换令牌接口。
+    static func read(interactive: Bool) -> TokenLookup {
+        var needsPrompt = false
+        switch keychainData(service: "gemini-cli-oauth", account: "main-account", interactive: interactive) {
+        case .value(let data):
+            if let found = parseCredentials(data) {
+                return classify(found.token, expiry: found.expiry)
+            }
+        case .needsPrompt:
+            needsPrompt = true
+        case .missing:
+            break
+        }
+
         let file = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".gemini/oauth_creds.json")
-        guard let data = try? Data(contentsOf: file), data.count < 1_000_000,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let refresh = json["refresh_token"] as? String,
-              refresh.count > 20, !refresh.contains(where: \.isWhitespace) else { return nil }
-        let access = json["access_token"] as? String
-        let expiry = (json["expiry_date"] as? NSNumber)?.doubleValue
-        let expired = expiry.map { Date(timeIntervalSince1970: $0 / 1000).timeIntervalSinceNow < 60 } ?? true
-        let usable = access.flatMap { token -> String? in
-            guard token.count > 20, !token.contains(where: \.isWhitespace) else { return nil }
+        if let data = try? Data(contentsOf: file), data.count < 1_000_000,
+           let found = parseCredentials(data) {
+            return classify(found.token, expiry: found.expiry)
+        }
+        return needsPrompt ? .needsPrompt : .missing
+    }
+
+    /// 令牌过期时，通过调用官方 `gemini models -o json`（只读、不消耗模型 token）让官方 CLI 自行刷新缓存凭证。
+    static func refreshViaCLI(interactive: Bool) async -> String? {
+        guard let executable = GeminiCLI.executable() else { return nil }
+        _ = await CLIProcess.run(
+            executable: executable,
+            arguments: ["models", "-o", "json"],
+            timeout: 15,
+            maxBytes: 262_144
+        )
+        if case .ready(let token) = read(interactive: interactive) {
             return token
         }
-        return GeminiStored(accessToken: usable, refreshToken: refresh, expired: expired || usable == nil)
+        return nil
     }
 
-    static func refresh(_ refreshToken: String) async -> String? {
-        guard let client = GeminiOAuthClient.load() else { return nil }
-        var fields = URLComponents()
-        fields.queryItems = [
-            URLQueryItem(name: "client_id", value: client.id),
-            URLQueryItem(name: "client_secret", value: client.secret),
-            URLQueryItem(name: "refresh_token", value: refreshToken),
-            URLQueryItem(name: "grant_type", value: "refresh_token")
-        ]
-        guard let body = fields.percentEncodedQuery?.data(using: .utf8) else { return nil }
-        guard let json = await post(
-            url: URL(string: "https://oauth2.googleapis.com/token")!,
-            body: body,
-            contentType: "application/x-www-form-urlencoded",
-            bearer: nil
-        ), let token = json["access_token"] as? String,
-              token.count > 20, !token.contains(where: \.isWhitespace) else { return nil }
-        return token
-    }
-
-    static func projectID(accessToken: String) async -> String? {
+    static func codeAssistInfo(accessToken: String) async -> (project: String, plan: String?)? {
         let payload: [String: Any] = [
             "metadata": [
                 "ideType": "IDE_UNSPECIFIED",
@@ -612,20 +712,42 @@ private enum GeminiLogin {
         let trimmed = project.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 120, !trimmed.contains(where: \.isWhitespace),
               !trimmed.contains("\""), !trimmed.contains("\\") else { return nil }
+        let plan = tierName(json["paidTier"]) ?? tierName(json["currentTier"])
+        return (trimmed, plan)
+    }
+
+    private static func tierName(_ value: Any?) -> String? {
+        guard let dict = value as? [String: Any],
+              let name = dict["name"] as? String else { return nil }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 40, !trimmed.contains("@"), !trimmed.contains("\n") else { return nil }
         return trimmed
+    }
+
+    private static func parseCredentials(_ data: Data) -> (token: String, expiry: Date?)? {
+        var bytes = data
+        if bytes.last == 0 { bytes.removeLast() }
+        guard let json = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { return nil }
+        let container = (json["token"] as? [String: Any]) ?? json
+        let token = (container["accessToken"] as? String) ?? (container["access_token"] as? String)
+        guard let token, token.count > 20, !token.contains(where: \.isWhitespace) else { return nil }
+        let expiry = claudeExpiry(container["expiresAt"] ?? container["expiry_date"] ?? container["expires_at"])
+        return (token, expiry)
     }
 
     private static func post(url: URL, body: Data, contentType: String, bearer: String?) async -> [String: Any]? {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.httpBody = body
+        request.timeoutInterval = 20
         request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(GeminiCLI.userAgent, forHTTPHeaderField: "User-Agent")
         if let bearer {
             request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
         }
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await AIQuotaClient.session.data(for: request)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                   data.count < 1_000_000,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
@@ -636,58 +758,210 @@ private enum GeminiLogin {
     }
 }
 
-private enum GeminiOAuthClient {
-    private static let cached: (id: String, secret: String)? = discover()
+private enum GeminiCLI {
+    static let userAgent = "GeminiCLI (darwin)"
 
-    static func load() -> (id: String, secret: String)? { cached }
-
-    private static func discover() -> (id: String, secret: String)? {
-        guard let directory = bundleDirectory() else { return nil }
-        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        for file in files where file.pathExtension == "js" {
-            let values = try? file.resourceValues(forKeys: [.fileSizeKey])
-            guard (values?.fileSize ?? 0) < 30_000_000,
-                  let text = try? String(contentsOf: file, encoding: .utf8),
-                  let id = first(in: text, pattern: #"OAUTH_CLIENT_ID\s*=\s*"([^"]+)""#),
-                  let secret = first(in: text, pattern: #"OAUTH_CLIENT_SECRET\s*=\s*"([^"]+)""#),
-                  id.contains("apps.googleusercontent.com"), id.count < 200,
-                  secret.count >= 20, secret.count <= 80, !secret.contains(where: \.isWhitespace) else { continue }
-            return (id, secret)
-        }
-        return nil
-    }
-
-    private static func bundleDirectory() -> URL? {
-        var paths = [
+    static func executable() -> URL? {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        var candidates = [
             "/opt/homebrew/bin/gemini",
             "/usr/local/bin/gemini",
-            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/gemini").path
+            home.appendingPathComponent(".local/bin/gemini").path,
+            home.appendingPathComponent(".volta/bin/gemini").path,
+            home.appendingPathComponent(".npm-global/bin/gemini").path
         ]
         if let path = ProcessInfo.processInfo.environment["PATH"] {
             for dir in path.split(separator: ":") {
-                paths.append(URL(fileURLWithPath: String(dir)).appendingPathComponent("gemini").path)
+                candidates.append(URL(fileURLWithPath: String(dir)).appendingPathComponent("gemini").path)
             }
         }
-        for path in paths {
-            guard FileManager.default.isExecutableFile(atPath: path) else { continue }
-            var url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
-            for _ in 0..<8 {
-                let bundle = url.appendingPathComponent("bundle", isDirectory: true)
-                if FileManager.default.fileExists(atPath: bundle.path) { return bundle }
-                let parent = url.deletingLastPathComponent()
-                if parent.path == url.path { break }
-                url = parent
+        // 兼容 ~/.local/node-*/bin 和 ~/.nvm/versions/node/*/bin 等常见 Node 安装目录。
+        if let localEntries = try? FileManager.default.contentsOfDirectory(
+            at: home.appendingPathComponent(".local", isDirectory: true),
+            includingPropertiesForKeys: nil
+        ) {
+            for entry in localEntries where entry.lastPathComponent.hasPrefix("node-") {
+                candidates.append(entry.appendingPathComponent("bin/gemini").path)
             }
         }
-        return nil
+        let nvmRoot = home.appendingPathComponent(".nvm/versions/node", isDirectory: true)
+        if let nvmEntries = try? FileManager.default.contentsOfDirectory(
+            at: nvmRoot,
+            includingPropertiesForKeys: nil
+        ) {
+            for entry in nvmEntries.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
+                candidates.append(entry.appendingPathComponent("bin/gemini").path)
+            }
+        }
+        let fnmRoot = home.appendingPathComponent(".fnm/node-versions", isDirectory: true)
+        if let fnmEntries = try? FileManager.default.contentsOfDirectory(
+            at: fnmRoot,
+            includingPropertiesForKeys: nil
+        ) {
+            for entry in fnmEntries.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
+                candidates.append(entry.appendingPathComponent("installation/bin/gemini").path)
+            }
+        }
+        guard let found = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            return nil
+        }
+        return URL(fileURLWithPath: found)
+    }
+}
+
+private enum AntigravityCLI {
+    static func executable() -> URL? {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        var candidates = [
+            home.appendingPathComponent(".local/bin/agy").path,
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy"
+        ]
+        if let path = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in path.split(separator: ":") {
+                candidates.append(URL(fileURLWithPath: String(dir)).appendingPathComponent("agy").path)
+            }
+        }
+        guard let found = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            return nil
+        }
+        return URL(fileURLWithPath: found)
     }
 
-    private static func first(in text: String, pattern: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-        let range = NSRange(text.startIndex..., in: text)
-        guard let match = regex.firstMatch(in: text, range: range), match.numberOfRanges > 1,
-              let found = Range(match.range(at: 1), in: text) else { return nil }
-        return String(text[found])
+    static func usage(_ executable: URL) async -> Data? {
+        await CLIProcess.run(
+            executable: executable,
+            arguments: ["usage", "--json"],
+            extraEnvironment: ["NO_COLOR": "1"],
+            timeout: 30,
+            maxBytes: 262_144
+        )
+    }
+}
+
+private final class CLIProcessFinish: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+
+    func run(_ body: () -> Void) {
+        lock.lock()
+        let first = !finished
+        finished = true
+        lock.unlock()
+        if first { body() }
+    }
+}
+
+private enum CLIProcess {
+    static func run(
+        executable: URL,
+        arguments: [String],
+        extraEnvironment: [String: String] = [:],
+        timeout: TimeInterval,
+        maxBytes: Int
+    ) async -> Data? {
+        final class OutputCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var data = Data()
+            private let limit: Int
+            private var overflowed = false
+
+            init(limit: Int) {
+                self.limit = limit
+            }
+
+            func append(_ chunk: Data) {
+                guard !chunk.isEmpty else { return }
+                lock.lock()
+                if data.count + chunk.count > limit {
+                    overflowed = true
+                } else {
+                    data.append(chunk)
+                }
+                lock.unlock()
+            }
+
+            func result() -> Data? {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !overflowed, data.count > 2, data.count < limit else { return nil }
+                return data
+            }
+        }
+
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = executable
+        process.arguments = arguments
+        var environment = ProcessInfo.processInfo.environment
+        let binDir = executable.deletingLastPathComponent().path
+        let existingPath = environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        if !existingPath.split(separator: ":").contains(Substring(binDir)) {
+            environment["PATH"] = "\(binDir):\(existingPath)"
+        }
+        for (key, value) in extraEnvironment {
+            environment[key] = value
+        }
+        process.environment = environment
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+
+        let gate = CLIProcessFinish()
+        let collector = OutputCollector(limit: maxBytes)
+        let readGroup = DispatchGroup()
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let finish: @Sendable (Data?) -> Void = { data in
+                    gate.run {
+                        continuation.resume(returning: data)
+                    }
+                }
+                process.terminationHandler = { _ in
+                    // 等待并发读线程排空缓冲区后再返回，避免截断或与读端竞态。
+                    DispatchQueue.global(qos: .utility).async {
+                        _ = readGroup.wait(timeout: .now() + 1)
+                        finish(collector.result())
+                    }
+                }
+                do {
+                    try process.run()
+                } catch {
+                    try? output.fileHandleForReading.close()
+                    try? output.fileHandleForWriting.close()
+                    finish(nil)
+                    return
+                }
+                // 进程启动后立即并发排空 stdout，避免输出超过 64KB 管道缓冲导致死锁。
+                readGroup.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    defer {
+                        try? output.fileHandleForReading.close()
+                        readGroup.leave()
+                    }
+                    while true {
+                        let chunk = output.fileHandleForReading.availableData
+                        if chunk.isEmpty { break }
+                        collector.append(chunk)
+                    }
+                }
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                    if process.isRunning { process.terminate() }
+                }
+                // terminate 没把进程收掉时，补发 SIGKILL 防止孤儿进程滞留，同时保证不挂住整次刷新。
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout + 1) {
+                    if process.isRunning {
+                        let pid = process.processIdentifier
+                        if pid > 0 { kill(pid, SIGKILL) }
+                    }
+                    finish(nil)
+                }
+            }
+        } onCancel: {
+            if process.isRunning {
+                process.terminate()
+            }
+        }
     }
 }
 
@@ -709,49 +983,28 @@ private enum MuseCLI {
         let versionFile = directory.appendingPathComponent(".muse-version")
         if let version = try? String(contentsOf: versionFile, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines),
-           version.range(of: #"^\d+\.\d+\.\d+-R\d+"#, options: .regularExpression) != nil {
-            let versioned = directory.appendingPathComponent("muse-bin-\(version)")
-            if FileManager.default.isExecutableFile(atPath: versioned.path) { return versioned }
+           version.range(of: #"^\d+\.\d+\.\d+-R\d+$"#, options: .regularExpression) != nil {
+            let versioned = directory.appendingPathComponent("muse-bin-\(version)").standardizedFileURL
+            if versioned.deletingLastPathComponent().path == directory.standardizedFileURL.path,
+               FileManager.default.isExecutableFile(atPath: versioned.path) {
+                return versioned
+            }
         }
         return resolved
     }
 
     static func usage(_ executable: URL) async -> Data? {
-        await withCheckedContinuation { continuation in
-            let process = Process()
-            let output = Pipe()
-            process.executableURL = executable
-            process.arguments = ["usage", "--json"]
-            var environment = ProcessInfo.processInfo.environment
-            environment["MUSE_NO_AUTO_UPDATE"] = "1"
-            environment["MUSE_LOGIN"] = "0"
-            environment["MUSE_LAUNCHER_INSTALL"] = "0"
-            process.environment = environment
-            process.standardOutput = output
-            process.standardError = Pipe()
-            let lock = NSLock()
-            var finished = false
-            func finish(_ data: Data?) {
-                lock.lock()
-                defer { lock.unlock() }
-                guard !finished else { return }
-                finished = true
-                continuation.resume(returning: data)
-            }
-            process.terminationHandler = { _ in
-                let data = output.fileHandleForReading.readDataToEndOfFile()
-                finish(data.count > 2 && data.count < 65_536 ? data : nil)
-            }
-            do {
-                try process.run()
-            } catch {
-                finish(nil)
-                return
-            }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 8) {
-                if process.isRunning { process.terminate() }
-            }
-        }
+        await CLIProcess.run(
+            executable: executable,
+            arguments: ["usage", "--json"],
+            extraEnvironment: [
+                "MUSE_NO_AUTO_UPDATE": "1",
+                "MUSE_LOGIN": "0",
+                "MUSE_LAUNCHER_INSTALL": "0"
+            ],
+            timeout: 8,
+            maxBytes: 65_536
+        )
     }
 }
 
@@ -828,6 +1081,8 @@ private enum KeychainValue {
     case needsPrompt
 }
 
+private let keychainInteractionLock = NSLock()
+
 private func keychainData(service: String, account: String?, interactive: Bool) -> KeychainValue {
     var query: [String: Any] = [
         kSecClass as String: kSecClassGenericPassword,
@@ -835,6 +1090,13 @@ private func keychainData(service: String, account: String?, interactive: Bool) 
         kSecReturnData as String: true,
         kSecMatchLimit as String: kSecMatchLimitOne
     ]
+    if let account {
+        query[kSecAttrAccount as String] = account
+    }
+    // 串行保护进程全局 Keychain 交互开关，避免并发刷新与手动授权交错导致永久关闭弹窗。
+    keychainInteractionLock.lock()
+    defer { keychainInteractionLock.unlock() }
+
     // 定时刷新不弹框。旧钥匙串项会忽略 Skip，必须把进程的交互开关也关掉。
     var previousInteraction = DarwinBoolean(true)
     if !interactive {
@@ -846,9 +1108,6 @@ private func keychainData(service: String, account: String?, interactive: Bool) 
         if !interactive {
             SecKeychainSetUserInteractionAllowed(previousInteraction.boolValue)
         }
-    }
-    if let account {
-        query[kSecAttrAccount as String] = account
     }
     var result: CFTypeRef?
     let status = SecItemCopyMatching(query as CFDictionary, &result)

@@ -5,7 +5,7 @@
 <h1 align="center">Mac小助手</h1>
 
 <p align="center">
-  原生 Mac 工具箱：系统维护、应用分身、软件修复、命令速查、应用侧载。
+  原生 Mac 全能工具箱：系统清理与磁盘透视、电池充电限制、菜单栏管理、AI 额度速查、应用分身与 Mach-O / IPA 开发工作台。
 </p>
 
 
@@ -34,72 +34,215 @@
 </p>
 
 <p align="center">
-  <sub>实时 CPU、内存、磁盘、电池。界面语言可在「关于软件」切换。</sub>
+  <sub>实时 CPU、内存、磁盘、电池。六种界面语言、六套应用图标与氛围背景均可在「关于软件」切换。</sub>
 </p>
 
-## 常规功能
+## 为什么选择 Mac小助手？
+
+一个轻量的原生工具箱。开源，无遥测。会改动文件的操作，执行前都能先看清楚。
+
+- **应用打不开，拖进来一键修复**：下载的 App 提示「已损坏」或「无法打开」时，拖到应用修复里即可体检。最常见的是系统下载隔离，一键去掉后就能打开，不碰里面的个人数据。
+- **磁盘透视与清理**：用矩形树图、气泡图、旭日图看是哪里占满了磁盘。清理缓存、旧版 Xcode 设备支持、工程构建产物和 Docker 时，只动个人文件夹。
+- **电池与充电上限**：查看健康度、循环和 USB-C PD。插电办公可以把电量停在 60%–90%，由电源直接供电。
+- **菜单栏**：图标分成可见、隐藏、始终隐藏，也能收进悬浮托盘。另一个图标集中看电量、Wi-Fi、音量、蓝牙、能耗和屏幕清洁。
+- **访达右键**：返回上级、新建文件、打开终端、复制路径、压缩。菜单可以平铺，也可以收进「Mac 小助手」。
+- **AI 额度**：在菜单栏或悬停程序坞图标，查看 Cursor、Codex、Gemini、Antigravity、Claude、Grok、Grok Bot、Muse 还剩多少。
+- **卸载、分身和默认应用**：卸载时把应用和资料库数据一起移到废纸篓，也能扫出已删应用留下的文件。微信、浏览器、编辑器可以做独立数据的分身。
+- **开发者工具**：程序解析、IPA、DEB、DYLIB 和本机注入。
+- **外观**：⌘K 命令面板、Liquid Glass、氛围背景、6 套图标、6 种语言。
+
+## 功能预览
 
 <table>
   <tr>
     <td align="center" width="50%" valign="top">
-      <img src="assets/screenshots/system-cleanup.png" alt="系统清理" width="430">
+      <img src="assets/showcase/disk-space.png" alt="磁盘透视与系统清理" width="430">
       <br>
-      <b>系统清理</b><br>
-      缓存、Derived Data、Docker、Time Machine 先预览再删，只动主目录。
+      <b>磁盘透视 &amp; 系统清理</b><br>
+      <sub>矩形树图、气泡图、旭日图看大目录。清理只动个人文件夹里的缓存、旧版 DeviceSupport、工程产物和 Docker。</sub>
     </td>
     <td align="center" width="50%" valign="top">
-      <img src="assets/screenshots/app-clones.png" alt="应用分身" width="430">
+      <img src="assets/showcase/battery-smc.png" alt="电池管理与 SMC 充电上限" width="430">
       <br>
-      <b>应用分身</b><br>
-      微信 / 浏览器 / 编辑器独立数据目录，可按分身配代理。
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%" valign="top">
-      <img src="assets/screenshots/desktop-icons.png" alt="桌面图标" width="430">
-      <br>
-      <b>桌面图标</b><br>
-      给文件、文件夹、应用换色，也可换成粘土贴纸、文件夹造型和 AI 文件夹。
-    </td>
-    <td align="center" width="50%" valign="top">
-      <img src="assets/screenshots/ipa-workbench.png" alt="IPA 工作台" width="430">
-      <br>
-      <b>IPA 工作台</b><br>
-      拖入 IPA，注入插件、瘦身、头文件、签名。Beta。
+      <b>电池管理 &amp; SMC 充电上限</b><br>
+      <sub>插电时把电量停在 60%–90%，由电源直接供电。同时看健康度、循环、温度和 USB-C PD。</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%" valign="top">
-      <img src="assets/screenshots/mac-inject.png" alt="Mac 应用注入" width="430">
+      <img src="assets/showcase/menubar-manager.png" alt="导航管理与菜单栏优化" width="430">
       <br>
-      <b>Mac 应用注入</b><br>
-      给本地 <code>.app</code> 注入 dylib，或先复制再注入。Beta。
+      <b>导航管理 &amp; 菜单栏优化</b><br>
+      <sub>图标分成可见、隐藏、始终隐藏，可收进悬浮托盘。一个图标管能耗、蓝牙、Wi-Fi 和屏幕清洁。</sub>
     </td>
     <td align="center" width="50%" valign="top">
-      <img src="assets/screenshots/environment.png" alt="环境检查" width="430">
+      <img src="assets/showcase/ai-quota.png" alt="AI 额度速查" width="430">
       <br>
-      <b>环境检查</b><br>
-      找出缺的工具（Theos、zsign、Homebrew、codesign…）并给出安装步骤。
+      <b>AI 额度速查</b><br>
+      <sub>Cursor、Codex、Gemini、Antigravity、Claude、Grok、Grok Bot、Muse。菜单栏可看，悬停程序坞图标会显示果汁水位。</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%" valign="top">
+      <img src="assets/showcase/app-care-clones.png" alt="应用分身、智能修复与残留清理" width="430">
+      <br>
+      <b>应用打不开 · 一键修复</b><br>
+      <sub>提示「已损坏」或「无法打开」时，拖进来体检并一键修复。也可做独立数据分身，并扫出已删应用的残留。</sub>
+    </td>
+    <td align="center" width="50%" valign="top">
+      <img src="assets/showcase/binary-inspector.png" alt="程序解析与开发者工作台" width="430">
+      <br>
+      <b>程序解析 &amp; 开发者工作台</b><br>
+      <sub>看签名、权限、依赖和疑似注入，导出 ObjC 头文件，对比两份二进制。旁边是 IPA、DEB、DYLIB 和本机注入。</sub>
     </td>
   </tr>
 </table>
 
+<sub>截图仅为示意图，以安装的 App 为准。</sub>
 
-### 其他功能
+## 完整功能一览
 
-| 日常工具 | 开发者工具 |
-| --- | --- |
-| 应用修复（已损坏、隔离属性、签名、关闭自动更新） | DEB 制作、检查、转换、重新打包 |
-| 菜单栏：电量、Wi-Fi、音量、蓝牙、能耗模式 | 扫描并卸除 Mac 应用里注入的插件 |
-| 把应用移到废纸篓（系统应用不动） | DYLIB 依赖、安装名、rpath |
-| 实时内存压力、进程列表、冻结与恢复 | |
-| 网络：速率、端口、Ping、DNS、公网 IP | IPA 安装 / 原样提取（不脱壳） |
-| 可搜索的命令速查，带风险标识 | Mach-O 检查与 class-dump |
-| 访达、截图、隐藏文件等快捷开关 | 逐层签名与 Apple ID 签名 |
+和侧栏同一套分组，一行一项。
 
-破坏性操作前会预览。开源，无遥测。
+<table>
+  <thead>
+    <tr>
+      <th align="left" width="16%">分类</th>
+      <th align="left" width="18%">功能</th>
+      <th align="left">说明</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td rowspan="7"><b>系统工具</b></td>
+      <td>系统概览</td>
+      <td>实时 CPU、内存、磁盘和电池</td>
+    </tr>
+    <tr>
+      <td>系统清理</td>
+      <td>缓存、按版本清理 DeviceSupport、工程构建目录、Docker、本地快照，可加白名单。只动主目录</td>
+    </tr>
+    <tr>
+      <td>磁盘透视</td>
+      <td>矩形树图、气泡图、旭日图和大文件排行。只读扫描，确认后才移入废纸篓</td>
+    </tr>
+    <tr>
+      <td>内存工具</td>
+      <td>压力、CPU、按应用分组、冻结与恢复、调用栈</td>
+    </tr>
+    <tr>
+      <td>电池管理</td>
+      <td>健康度、循环、电芯电压、功率和 USB-PD。充电上限 60%–90%、航行模式、高温保护</td>
+    </tr>
+    <tr>
+      <td>开机自启</td>
+      <td>用户与全局登录项、后台服务。可关闭不需要的项，并找出已删软件留下的孤立项</td>
+    </tr>
+    <tr>
+      <td>网络工具</td>
+      <td>实时速率、端口占用、Ping、DNS 刷新、公网 IP、系统代理，以及多份 hosts 方案切换</td>
+    </tr>
+    <tr>
+      <td rowspan="4"><b>应用管理</b></td>
+      <td>应用修复</td>
+      <td>诊断签名与 Gatekeeper、去掉隔离、重新签名，可关闭系统自动更新检查</td>
+    </tr>
+    <tr>
+      <td>应用卸载</td>
+      <td>应用和资料库数据移到废纸篓，并可扫描已删应用的孤立残留</td>
+    </tr>
+    <tr>
+      <td>应用分身</td>
+      <td>软/硬分身，独立数据目录，按分身配代理</td>
+    </tr>
+    <tr>
+      <td>默认方式</td>
+      <td>按扩展名选择或恢复默认打开的应用</td>
+    </tr>
+    <tr>
+      <td rowspan="7"><b>日常工具</b></td>
+      <td>导航优化</td>
+      <td>一个菜单栏图标整合电量、Wi-Fi、音量、蓝牙、能耗模式和屏幕清洁</td>
+    </tr>
+    <tr>
+      <td>导航管理</td>
+      <td>可见、隐藏、始终隐藏，悬浮托盘、快捷键和系统图标间距</td>
+    </tr>
+    <tr>
+      <td>右键增强</td>
+      <td>上级目录、常用位置、模板与剪贴板新建、终端与编辑器、路径与校验、压缩解压、发送与复制、隐藏文件、文件夹图标。菜单可平铺、混合或收进子菜单</td>
+    </tr>
+    <tr>
+      <td>桌面图标</td>
+      <td>改色、粘土贴纸、文件夹造型、AI 文件夹</td>
+    </tr>
+    <tr>
+      <td>额度速查</td>
+      <td>菜单栏和程序坞悬停查看 Cursor、Codex、Gemini、Antigravity、Claude、Grok、Grok Bot、Muse 的剩余额度</td>
+    </tr>
+    <tr>
+      <td>命令速查</td>
+      <td>可搜索的命令库，带风险标识</td>
+    </tr>
+    <tr>
+      <td>快捷开关</td>
+      <td>访达、截图、隐藏文件等一键切换</td>
+    </tr>
+    <tr>
+      <td rowspan="5"><b>开发者工具</b></td>
+      <td>插件功能</td>
+      <td>DEB 制作、检查、转换、重新打包和 Theos 工作流</td>
+    </tr>
+    <tr>
+      <td>依赖工具</td>
+      <td>依赖分析，修改 install name 和 rpath</td>
+    </tr>
+    <tr>
+      <td>应用封装</td>
+      <td>IPA 工作台、插件注入、架构瘦身、逐层与 Apple ID 签名、安装和原样提取。不含 FairPlay 脱壳</td>
+    </tr>
+    <tr>
+      <td>注入工具</td>
+      <td>本机 Mac 应用的 dylib 注入和插件卸除</td>
+    </tr>
+    <tr>
+      <td>程序解析</td>
+      <td>权限与签名、依赖与疑似注入、ObjC 头文件、字符串与符号、已装应用、二进制对比</td>
+    </tr>
+    <tr>
+      <td rowspan="3"><b>支持</b></td>
+      <td>环境检查</td>
+      <td>查看本机还缺哪些命令行工具，并给出安装方式</td>
+    </tr>
+    <tr>
+      <td>关于软件</td>
+      <td>版本和检查更新</td>
+    </tr>
+    <tr>
+      <td>开源许可</td>
+      <td>许可证和第三方项目</td>
+    </tr>
+    <tr>
+      <td rowspan="4"><b>外观</b></td>
+      <td>命令面板</td>
+      <td>按 ⌘K 跳转页面、执行快捷操作、搜索命令</td>
+    </tr>
+    <tr>
+      <td>材质与背景</td>
+      <td>Liquid Glass、动态氛围背景，浅色、深色或跟随系统</td>
+    </tr>
+    <tr>
+      <td>应用图标</td>
+      <td>经典、键帽、复古 Mac、工具箱、命令窗口、芯片</td>
+    </tr>
+    <tr>
+      <td>界面语言</td>
+      <td>简体中文、繁體中文、English、Español、한국어、Русский</td>
+    </tr>
+  </tbody>
+</table>
 
-页面背景、侧栏材质、图标颜色和六种界面语言在 **关于软件**。
+> 破坏性操作前均会预览，系统应用与正在运行的 Mac小助手始终受保护。开源，无遥测。
 
 
 
@@ -129,42 +272,9 @@ open "dist/Mac小助手.app"
 
 
 
-## 贡献者
-
-<table>
-  <tr>
-    <td align="center" width="120">
-      <a href="https://github.com/iosrxwy"><img src="https://github.com/iosrxwy.png?size=120" width="72" height="72" alt="iosrxwy"></a><br>
-      <a href="https://github.com/iosrxwy"><b>iosrxwy</b></a><br>
-      <sub>作者</sub>
-    </td>
-    <td align="center" width="120">
-      <a href="https://github.com/codex"><img src="https://github.com/codex.png?size=120" width="72" height="72" alt="Codex"></a><br>
-      <a href="https://github.com/codex"><b>Codex</b></a><br>
-      <sub>开发</sub>
-    </td>
-    <td align="center" width="120">
-      <a href="https://x.ai/grok"><img src="https://github.com/xai-org.png?size=120" width="72" height="72" alt="Grok Build"></a><br>
-      <a href="https://x.ai/grok"><b>Grok Build</b></a><br>
-      <sub>开发</sub>
-    </td>
-  </tr>
-</table>
-
-<p align="center">
-  <a href="https://x.com/iOSRXWY">X</a>
-  · <a href="https://t.me/iosrxwy">Telegram</a>
-  · <a href="https://github.com/iosrxwy">GitHub</a>
-  · <a href="../CONTRIBUTING.md">参与贡献</a>
-</p>
-
 ## 致谢
 
 [AltSign](https://github.com/rileytestut/AltSign) / [AltStore](https://github.com/altstoreio/AltStore) · [xtool](https://github.com/xtool-org/xtool) · [libimobiledevice](https://libimobiledevice.org) · [Theos](https://github.com/theos/theos) · [zsign](https://github.com/zhlynn/zsign) · [ATBClone](https://github.com/aitobox/ATBClone)
-
-文件夹造型的灵感来自[月维「文件夹换装」](https://moonvy.com/apps/dir-hz/)，重新绘制，未收录对方的图。粘土贴纸和 AI 文件夹为原创绘制。推荐这个站点。
-
-
 
 ## 许可证
 

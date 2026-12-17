@@ -35,6 +35,17 @@ public struct CleanupRuntimeGuard: Sendable {
         )
     }
 
+    /// 为单次批量执行冻结进程表与工作目录快照，避免每个清理项重复遍历全系统 PID。
+    func cachedForBatch() -> CleanupRuntimeGuard {
+        let cachedNames = runningProcessNames()
+        let cachedDirectories = workingDirectories()
+        return CleanupRuntimeGuard(
+            runningProcessNames: { cachedNames },
+            isSQLiteFamilyBusy: isSQLiteFamilyBusy,
+            workingDirectories: { cachedDirectories }
+        )
+    }
+
     /// 若该项此刻不该删，返回已本地化的跳过原因。
     public func skipReason(for definition: CleanupTargetDefinition) -> String? {
         if let root = definition.activityRoot {
@@ -59,12 +70,34 @@ public struct CleanupRuntimeGuard: Sendable {
 
     public static func watchedProcessNames(for definition: CleanupTargetDefinition) -> [String] {
         if definition.id.hasPrefix("xcode-derived")
-            || ["xcode-caches", "xcode-devicesupport", "xcode-xctestdevices",
+            || definition.id.hasPrefix("xcode-devicesupport")
+            || ["xcode-caches", "xcode-xctestdevices",
                 "xcode-previews", "xcode-swiftpm", "simulator-caches"].contains(definition.id) {
             return ["Xcode", "Simulator"]
         }
+        if definition.id == "vm-utm" || definition.id.hasPrefix("vm:vm-utm:") {
+            return ["UTM", "QEMU"]
+        }
+        if definition.id == "vm-parallels" || definition.id.hasPrefix("vm:vm-parallels:") {
+            return ["prl_vm_app", "Parallels Desktop"]
+        }
+        if definition.id == "vm-vmware" || definition.id.hasPrefix("vm:vm-vmware:") {
+            return ["vmware-vmx", "VMware Fusion"]
+        }
+        if definition.id == "vm-virtualbox" || definition.id.hasPrefix("vm:vm-virtualbox:") {
+            return ["VBoxHeadless", "VirtualBoxVM", "VirtualBox"]
+        }
+        if definition.id == "vm-tart" || definition.id.hasPrefix("vm:vm-tart:") {
+            return ["tart"]
+        }
+        if definition.id == "android-avd" || definition.id.hasPrefix("android-avd:") {
+            return ["qemu-system-aarch64", "qemu-system-x86_64", "emulator"]
+        }
+        if definition.id == "android-studio-caches" || definition.id.hasPrefix("android-studio-cache:") {
+            return ["studio", "Android Studio"]
+        }
         switch definition.id {
-        case "chrome":
+        case "chrome", "chrome-on-device-model":
             return ["Google Chrome"]
         case "firefox":
             return ["Firefox", "firefox"]
@@ -74,43 +107,94 @@ public struct CleanupRuntimeGuard: Sendable {
             return ["Microsoft Edge"]
         case "brave":
             return ["Brave Browser"]
+        case "arc":
+            return ["Arc"]
+        case "vivaldi":
+            return ["Vivaldi"]
+        case "zen":
+            return ["zen", "Zen Browser"]
         case "vscode":
             return ["Code", "Visual Studio Code"]
         case "cursor":
             return ["Cursor"]
+        case "windsurf":
+            return ["Windsurf"]
+        case "zed":
+            return ["zed", "Zed"]
         case "jetbrains":
             return ["idea", "pycharm", "webstorm", "goland", "clion", "phpstorm", "rubymine"]
+        case "slack-cache":
+            return ["Slack"]
+        case "discord-cache":
+            return ["Discord"]
+        case "spotify-cache":
+            return ["Spotify"]
+        case "adobe-media-cache":
+            return ["Adobe Premiere Pro", "After Effects", "Adobe Media Encoder"]
+        case "notion-cache":
+            return ["Notion"]
+        case "figma-cache":
+            return ["Figma"]
+        case "obsidian-cache":
+            return ["Obsidian"]
+        case "lark-cache":
+            return ["Lark", "Feishu"]
+        case "telegram-cache":
+            return ["Telegram"]
+        case "claude-vm":
+            return ["Claude"]
+        case "ollama-models":
+            return ["ollama", "Ollama"]
+        case "lmstudio-models":
+            return ["LM Studio", "lms"]
         case "npm":
-            return ["npm", "node"]
+            return ["npm"]
         case "yarn":
-            return ["yarn", "node"]
+            return ["yarn"]
         case "pnpm":
-            return ["pnpm", "node"]
+            return ["pnpm"]
         case "bun":
             return ["bun"]
         case "deno":
             return ["deno"]
-        case "pip", "uv":
-            return ["pip", "pip3", "python", "python3", "uv"]
-        case "cocoapods":
-            return ["pod", "ruby"]
+        case "pip":
+            return ["pip", "pip3"]
+        case "uv":
+            return ["uv"]
+        case "conda":
+            return ["conda", "mamba"]
+        case "cocoapods", "cocoapods-repos":
+            return ["pod"]
         case "carthage":
             return ["carthage"]
-        case "gradle", "gradle-wrapper", "maven":
-            return ["gradle", "java", "mvn"]
+        case "gradle", "gradle-wrapper":
+            return ["gradle", "GradleDaemon"]
+        case "maven":
+            return ["mvn"]
         case "go-build", "go-modules":
             return ["go"]
         case "cargo":
             return ["cargo"]
         case "playwright":
-            return ["node"]
+            return ["playwright"]
         case "flutter":
             return ["flutter", "dart"]
+        case "composer":
+            return ["composer"]
+        case "ccache":
+            return ["ccache", "sccache"]
+        case "nuget":
+            return ["dotnet", "nuget"]
+        case "mise":
+            return ["mise"]
+        case "bazel":
+            return ["bazel"]
         default:
-            if definition.id.hasPrefix("user-cache:")
-                || definition.id.hasPrefix("container-cache:")
-                || definition.id.hasPrefix("group-cache:") {
-                return processHints(fromCacheName: definition.paths.first?.lastPathComponent ?? "")
+            for prefix in ["user-cache:", "container-cache:", "group-cache:"] {
+                if definition.id.hasPrefix(prefix) {
+                    let identifier = String(definition.id.dropFirst(prefix.count))
+                    return processHints(fromCacheName: identifier)
+                }
             }
             return []
         }
@@ -119,8 +203,16 @@ public struct CleanupRuntimeGuard: Sendable {
     private static func processHints(fromCacheName name: String) -> [String] {
         guard !name.isEmpty else { return [] }
         var names = [name]
-        if let last = name.split(separator: ".").last, !last.isEmpty {
-            names.append(String(last))
+        let parts = name.split(separator: ".").map(String.init)
+        if let last = parts.last, !last.isEmpty {
+            names.append(last)
+            // 如 com.google.antigravity.ShipIt / com.microsoft.VSCode.ShipIt：同时守卫宿主 App 进程。
+            if last.lowercased() == "shipit", parts.count >= 2 {
+                let hostSegment = parts[parts.count - 2]
+                if !hostSegment.isEmpty {
+                    names.append(hostSegment)
+                }
+            }
         }
         let lowered = name.lowercased()
         if lowered.contains("xcode") { names.append("Xcode") }
@@ -205,6 +297,13 @@ enum CleanupProcessTable {
         return lsofBusy(files)
     }
 
+    private static let sqliteMaxDepth = 3
+    private static let sqliteVisitLimit = 800
+    private static let sqliteSkippedDirectories: Set<String> = [
+        "node_modules", ".git", ".build", "target", ".venv", "venv",
+        "DerivedData", ".gradle", ".next", ".nuxt", ".turbo", "Pods"
+    ]
+
     private static func sqliteFamilyFiles(under url: URL, limit: Int) -> [URL]? {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else {
@@ -216,9 +315,10 @@ enum CleanupProcessTable {
 
         var found: [URL] = []
         var sawError = false
+        var visited = 0
         guard let enumerator = FileManager.default.enumerator(
             at: url,
-            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles],
             errorHandler: { _, _ in
                 sawError = true
@@ -228,9 +328,16 @@ enum CleanupProcessTable {
             return nil
         }
         for case let child as URL in enumerator {
-            if found.count >= limit { break }
-            let values = try? child.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            if found.count >= limit || visited >= sqliteVisitLimit { break }
+            visited += 1
+            let values = try? child.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
             if values?.isSymbolicLink == true { continue }
+            if values?.isDirectory == true {
+                if enumerator.level >= sqliteMaxDepth || sqliteSkippedDirectories.contains(child.lastPathComponent) {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
             if values?.isRegularFile == true, isSQLiteFamily(child) {
                 found.append(child)
             }

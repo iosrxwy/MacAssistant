@@ -196,7 +196,8 @@ public struct ProcessMemoryInfo: Identifiable, Hashable, Sendable {
 public enum ProcessDisplayNameResolver {
     private static let cacheLock = NSLock()
     private static var cache: [String: String] = [:]
-    private static let maximumCachedNames = 256
+    private static var cacheOrder: [String] = []
+    private static let maximumCachedNames = 1024
 
     public static func executableName(_ path: String) -> String {
         let component = URL(fileURLWithPath: path).lastPathComponent
@@ -214,8 +215,15 @@ public enum ProcessDisplayNameResolver {
 
         let resolved = resolveDisplayName(executablePath: executablePath)
         cacheLock.lock()
-        if cache.count >= maximumCachedNames {
-            cache.removeAll(keepingCapacity: true)
+        if cache[executablePath] == nil {
+            if cache.count >= maximumCachedNames, !cacheOrder.isEmpty {
+                let evictCount = max(1, maximumCachedNames / 8)
+                for key in cacheOrder.prefix(evictCount) {
+                    cache.removeValue(forKey: key)
+                }
+                cacheOrder.removeFirst(min(evictCount, cacheOrder.count))
+            }
+            cacheOrder.append(executablePath)
         }
         cache[executablePath] = resolved
         cacheLock.unlock()
@@ -492,7 +500,8 @@ public enum MemoryService {
             guard !executable.isEmpty else { continue }
             let resource = processResourceSample(pid: pid)
             let footprint = resource?.footprint ?? 0
-            let rss = residentBytes(pid: pid)
+            // 仅在 footprint 为 0 时回退读取 RSS，避免每个进程多余一次 PROC_PIDTASKINFO 系统调用。
+            let rss = footprint > 0 ? 0 : residentBytes(pid: pid)
             let memory = footprint > 0 ? footprint : rss
             let stopped = isStoppedBSDStatus(info.pbi_status)
             // 冻结成功后 footprint 可能降到 0，仍要留在列表里，否则无法恢复。
@@ -704,6 +713,35 @@ public enum MemoryService {
         var cpuNanoseconds: UInt64
     }
 
+    private static let machTimebase: mach_timebase_info_data_t = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        if info.denom == 0 {
+            info.numer = 1
+            info.denom = 1
+        }
+        return info
+    }()
+
+    /// 将 Mach absolute time ticks 换算为纳秒（Apple Silicon 上为 125/3 ns/tick，而非 1:1）。
+    static func machTicksToNanoseconds(_ ticks: UInt64, numer: UInt32 = machTimebase.numer, denom: UInt32 = machTimebase.denom) -> UInt64 {
+        guard ticks > 0 else { return 0 }
+        let n = UInt64(numer)
+        let d = UInt64(max(1, denom))
+        if n == d { return ticks }
+        let (product, overflow) = ticks.multipliedReportingOverflow(by: n)
+        if !overflow {
+            return product / d
+        }
+        let quotient = ticks / d
+        let remainder = ticks % d
+        let (qScaled, qOverflow) = quotient.multipliedReportingOverflow(by: n)
+        if qOverflow { return UInt64.max }
+        let rScaled = (remainder &* n) / d
+        let (total, sumOverflow) = qScaled.addingReportingOverflow(rScaled)
+        return sumOverflow ? UInt64.max : total
+    }
+
     private static func processResourceSample(pid: Int32) -> ProcessResourceSample? {
         guard pid > 0 else { return nil }
         var info = rusage_info_v4()
@@ -714,9 +752,10 @@ public enum MemoryService {
         }
         guard status == 0 else { return nil }
         let (sum, overflow) = info.ri_user_time.addingReportingOverflow(info.ri_system_time)
+        let ticks = overflow ? UInt64.max : sum
         return ProcessResourceSample(
             footprint: info.ri_phys_footprint,
-            cpuNanoseconds: overflow ? UInt64.max : sum
+            cpuNanoseconds: machTicksToNanoseconds(ticks)
         )
     }
 

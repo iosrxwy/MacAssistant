@@ -24,6 +24,12 @@ public enum BinaryService {
         try ExternalTool.lipo.run([url.path, "-thin", arch, "-output", output.path])
     }
 
+    /// 从胖二进制中移除指定架构。
+    @discardableResult
+    public static func removeArch(fileAt url: URL, arch: String, to output: URL) throws -> CommandResult {
+        try ExternalTool.lipo.run([url.path, "-remove", arch, "-output", output.path])
+    }
+
     /// 合并多个瘦二进制为一个胖二进制。
     @discardableResult
     public static func createFat(from inputs: [URL], to output: URL) throws -> CommandResult {
@@ -83,5 +89,55 @@ public enum BinaryService {
             args = ["-S", url.path]
         }
         return try ExternalTool.ldid.run(args)
+    }
+
+    // MARK: Entitlements / Gatekeeper / Quarantine
+
+    /// 读取二进制或 App 的 Entitlements XML（无权限时返回 nil）。
+    public static func entitlementsXML(fileAt url: URL) -> String? {
+        guard ExternalTool.codesign.isAvailable else { return nil }
+        if let result = try? ExternalTool.codesign.run(["-d", "--entitlements", "-", "--xml", url.path]),
+           result.succeeded {
+            let trimmed = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.contains("<plist") {
+                return trimmed
+            }
+        }
+        // 兼容老版本 codesign
+        if let fallback = try? ExternalTool.codesign.run(["-d", "--entitlements", ":-", url.path]),
+           fallback.succeeded {
+            let trimmed = fallback.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.contains("<plist") {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    /// Gatekeeper / 公证评估（仅对 macOS .app / 可执行文件有意义）。
+    public static func spctlAssess(at url: URL) -> (accepted: Bool, detail: String)? {
+        guard FileManager.default.isExecutableFile(atPath: "/usr/sbin/spctl") else { return nil }
+        guard let result = try? Shell.run("/usr/sbin/spctl", ["--assess", "--type", "execute", "-vv", url.path]) else {
+            return nil
+        }
+        let detail = result.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (result.succeeded, detail)
+    }
+
+    /// 检查 com.apple.quarantine 隔离属性。
+    public static func quarantineValue(at url: URL) -> String? {
+        guard FileManager.default.isExecutableFile(atPath: "/usr/bin/xattr") else { return nil }
+        guard let result = try? Shell.run("/usr/bin/xattr", ["-p", "com.apple.quarantine", url.path]),
+              result.succeeded else {
+            return nil
+        }
+        let value = result.trimmedOutput
+        return value.isEmpty ? nil : value
+    }
+
+    /// 递归移除 com.apple.quarantine 隔离属性。
+    @discardableResult
+    public static func removeQuarantine(at url: URL) throws -> CommandResult {
+        try Shell.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", url.path])
     }
 }

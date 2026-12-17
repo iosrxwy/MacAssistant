@@ -447,9 +447,10 @@ public enum DesktopIconService {
 
     public static func refreshDock() {
         runOnMain {
-            NSWorkspace.shared.runningApplications
-                .first { $0.bundleIdentifier == "com.apple.dock" }?
-                .terminate()
+            guard let dock = NSWorkspace.shared.runningApplications.first(where: {
+                $0.bundleIdentifier == "com.apple.dock"
+            }) else { return }
+            _ = dock.terminate()
         }
     }
 
@@ -489,8 +490,8 @@ public enum DesktopIconService {
             let discarded = records.suffix(from: 40)
             records = Array(records.prefix(40))
             for old in discarded {
-                if let name = old.imageFileName {
-                    try? FileManager.default.removeItem(at: imagesDirectory(in: storeDirectory).appendingPathComponent(name))
+                if let name = old.imageFileName, let file = safeHistoryImageURL(named: name, storeDirectory: storeDirectory) {
+                    try? FileManager.default.removeItem(at: file)
                 }
             }
         }
@@ -501,8 +502,8 @@ public enum DesktopIconService {
     public static func removeHistory(id: UUID, storeDirectory: URL? = nil) throws {
         var records = loadHistory(storeDirectory: storeDirectory)
         if let index = records.firstIndex(where: { $0.id == id }) {
-            if let name = records[index].imageFileName {
-                try? FileManager.default.removeItem(at: imagesDirectory(in: storeDirectory).appendingPathComponent(name))
+            if let name = records[index].imageFileName, let file = safeHistoryImageURL(named: name, storeDirectory: storeDirectory) {
+                try? FileManager.default.removeItem(at: file)
             }
             records.remove(at: index)
             try writeHistory(records, storeDirectory: storeDirectory)
@@ -527,10 +528,24 @@ public enum DesktopIconService {
     }
 
     public static func historyImage(named fileName: String, storeDirectory: URL? = nil) -> NSImage? {
-        let file = imagesDirectory(in: storeDirectory).appendingPathComponent(fileName)
+        guard let file = safeHistoryImageURL(named: fileName, storeDirectory: storeDirectory) else { return nil }
         return NSImage(contentsOf: file)
     }
     #endif
+
+    private static func safeHistoryImageURL(named fileName: String, storeDirectory: URL?) -> URL? {
+        guard !fileName.isEmpty,
+              !fileName.contains("/"),
+              !fileName.contains("\\"),
+              !fileName.contains(".."),
+              fileName.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil else {
+            return nil
+        }
+        let dir = imagesDirectory(in: storeDirectory).standardizedFileURL
+        let candidate = dir.appendingPathComponent(fileName).standardizedFileURL
+        guard candidate.deletingLastPathComponent().path == dir.path else { return nil }
+        return candidate
+    }
 
     public static func defaultStoreDirectory() -> URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]

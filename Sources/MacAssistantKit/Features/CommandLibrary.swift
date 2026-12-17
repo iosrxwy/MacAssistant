@@ -36,13 +36,22 @@ public struct CommandEntry: Identifiable, Sendable, Codable, Hashable {
     public let detail: String
     public let risk: RiskLevel
     public let versionNote: String?
+
+    /// 是否属于「常用快捷键」分区。
+    public var isShortcut: Bool {
+        category == CommandLibrary.shortcutsCategory
+    }
 }
 
 /// 命令速查数据源:内置痛点命令清单 + `Resources/more-mac-commands.md` 扩充条目。
 public enum CommandLibrary {
 
+    /// 「常用快捷键」分类主键。
+    public static let shortcutsCategory = "常用快捷键"
+
     /// 规范分类顺序(用于筛选与完整性校验)。
     public static let categories: [String] = [
+        shortcutsCategory,
         "签名与安全",
         "隔离与 Gatekeeper",
         "安装与卸载",
@@ -96,6 +105,7 @@ public enum CommandLibrary {
     }
 
     private static let categorySlugs: [String: String] = [
+        shortcutsCategory: "shortcuts",
         "签名与安全": "signing",
         "隔离与 Gatekeeper": "quarantine",
         "安装与卸载": "install",
@@ -204,6 +214,94 @@ public enum CommandLibrary {
     }
 
     private static let raws: [Raw] = [
+        // MARK: 常用快捷键
+        (shortcutsCategory, "修饰键符号速查（Command / Option / Shift / Control）", "⌘ Command / ⌥ Option / ⇧ Shift / ⌃ Control",
+         "⌘=Command，⌥=Option(Alt)，⇧=Shift，⌃=Control，⎋=Esc，⌫=Delete，↩=Return，Space=空格。", .safe, nil),
+        (shortcutsCategory, "拷贝 / 剪切 / 粘贴", "⌘ C / ⌘ X / ⌘ V",
+         "通用剪贴板编辑快捷键（访达移动文件请用 ⌘ C → ⌘ ⌥ V）。", .safe, nil),
+        (shortcutsCategory, "无格式粘贴（粘贴并匹配样式）", "⌘ ⌥ ⇧ V",
+         "粘贴为纯文本并自动匹配当前文档字体样式，多数编辑器与文档 App 支持。", .safe, nil),
+        (shortcutsCategory, "撤销 / 重做", "⌘ Z / ⌘ ⇧ Z",
+         "撤销上一步操作，或重做刚才撤销的操作。", .safe, nil),
+        (shortcutsCategory, "全选 / 查找 / 查找下一个", "⌘ A / ⌘ F / ⌘ G",
+         "选中全部内容、呼出页内搜索框、跳到下一个匹配项（⌘ ⇧ G 跳上一个）。", .safe, nil),
+        (shortcutsCategory, "向前删除（类似 Windows Delete 键）", "Fn ⌫",
+         "删除光标右侧字符；在多数文本输入框里 ⌃ D 也可向前删除。", .safe, nil),
+        (shortcutsCategory, "光标跳到行首 / 行尾", "⌘ ← / ⌘ →",
+         "按住 ⇧ 可同时选中到行首或行尾；⌥ ← / ⌥ → 按词跳转。", .safe, nil),
+        (shortcutsCategory, "跳到文档顶部 / 底部", "⌘ ↑ / ⌘ ↓",
+         "快速滚动并移动光标到当前文档或列表的最开头 / 最末尾。", .safe, nil),
+        (shortcutsCategory, "呼出 Emoji 表情与特殊符号面板", "⌃ ⌘ Space",
+         "在任意输入框呼出表情与符号选择器；新款键盘也可直接按 🌐(Fn) 键。", .safe, nil),
+        (shortcutsCategory, "聚焦搜索（Spotlight）", "⌘ Space",
+         "全局快速启动 App、搜索本机文件、做数学计算与汇率/单位换算。", .safe, nil),
+        (shortcutsCategory, "切换应用程序（App Switcher）", "⌘ Tab",
+         "按住 ⌘ 连续按 Tab 切换应用；高亮某应用时按 Q 可退出、按 H 可隐藏。", .safe, nil),
+        (shortcutsCategory, "切换同一应用的不同窗口", "⌘ `",
+         "在当前 App 打开的多个窗口之间循环切换（反引号键在 Tab 键上方）。", .safe, nil),
+        (shortcutsCategory, "隐藏当前应用 / 隐藏其他应用", "⌘ H / ⌘ ⌥ H",
+         "将窗口隐藏到后台但不退出应用；⌘ ⌥ H 只保留当前应用。", .safe, nil),
+        (shortcutsCategory, "最小化窗口 / 关闭窗口 / 退出应用", "⌘ M / ⌘ W / ⌘ Q",
+         "⌘ W 仅关闭当前窗口或标签页，⌘ Q 彻底退出整个应用程序。", .safe, nil),
+        (shortcutsCategory, "切换窗口全屏模式", "⌃ ⌘ F",
+         "进入或退出当前窗口的原生全屏显示。", .safe, nil),
+        (shortcutsCategory, "立即锁定屏幕（Lock Screen）", "⌃ ⌘ Q",
+         "离开工位时一键锁屏，下次唤醒需密码或触控 ID 解锁。", .safe, nil),
+        (shortcutsCategory, "强制退出卡死的应用（Force Quit）", "⌘ ⌥ ⎋",
+         "打开「强制退出应用程序」面板结束无响应进程；未保存的文档可能丢失。", .caution, nil),
+        (shortcutsCategory, "打开当前应用的偏好设置", "⌘ ,",
+         "几乎所有原生 macOS 应用通用的「设置 / Settings」快捷键。", .safe, nil),
+        (shortcutsCategory, "调度中心 / 当前应用窗口 / 显示桌面", "⌃ ↑ / ⌃ ↓ / F11",
+         "查看所有桌面与窗口（Mission Control）、查看当前 App 窗口，或拨开窗口看桌面。", .safe, nil),
+        (shortcutsCategory, "切换虚拟桌面（Spaces）", "⌃ ← / ⌃ →",
+         "在多个桌面空间与全屏应用之间左右快速切换。", .safe, nil),
+        (shortcutsCategory, "原生窗口分屏（左半屏 / 右半屏 / 填满 / 居中）", "⌃ 🌐 ← / ⌃ 🌐 → / ⌃ 🌐 F / ⌃ 🌐 C",
+         "macOS 原生窗口平铺快捷键，🌐 为左下角 Fn/地球键；⌃ 🌐 R 恢复原大小。", .safe, "macOS Sequoia 15+"),
+        (shortcutsCategory, "截取全屏（Screenshot）", "⌘ ⇧ 3",
+         "截取整个屏幕并默认保存到桌面；加按 ⌃（⌃ ⌘ ⇧ 3）直接复制到剪贴板。", .safe, nil),
+        (shortcutsCategory, "选区截图 / 单窗口截图", "⌘ ⇧ 4",
+         "拖选区域截图；按一次 Space 可切换为单个窗口截图，加按 ⌃ 复制到剪贴板。", .safe, nil),
+        (shortcutsCategory, "截图与录屏工具栏", "⌘ ⇧ 5",
+         "打开完整截图与屏幕录制控制条，可选择保存位置、定时器和录制区域。", .safe, nil),
+        (shortcutsCategory, "访达：显示 / 隐藏隐藏文件（点文件）", "⌘ ⇧ .",
+         "在访达或打开/保存文件对话框中即时切换显示 .env、.git 等隐藏文件。", .safe, nil),
+        (shortcutsCategory, "访达：剪切并移动文件", "⌘ C → ⌘ ⌥ V",
+         "先 ⌘ C 拷贝文件，切到目标文件夹后按 ⌘ ⌥ V 移动（访达不支持 ⌘ X 剪切文件）。", .safe, nil),
+        (shortcutsCategory, "访达：重命名 / 空格快速预览（Quick Look）", "↩ / Space",
+         "选中文件按回车是重命名（按 ⌘ O 或 ⌘ ↓ 才是打开）；按空格无需打开 App 即可预览。", .safe, nil),
+        (shortcutsCategory, "访达：前往指定文件夹路径", "⌘ ⇧ G",
+         "输入 /Library、~/Downloads 等路径快速跳转，支持 Tab 自动补全。", .safe, nil),
+        (shortcutsCategory, "访达：查看文件简介（Get Info）", "⌘ I",
+         "查看大小、权限、默认打开方式；⌘ ⌥ I 打开随选中文件实时更新的检查器。", .safe, nil),
+        (shortcutsCategory, "访达：新建文件夹 / 移到废纸篓 / 清倒废纸篓", "⌘ ⇧ N / ⌘ ⌫ / ⌘ ⇧ ⌫",
+         "⌘ ⌥ ⌫ 可跳过废纸篓立即永久删除选中文件（会弹出二次确认）。", .safe, nil),
+        (shortcutsCategory, "访达：拷贝文件完整路径", "⌘ ⌥ C",
+         "直接复制选中文件或文件夹的绝对路径，方便粘贴到终端使用。", .safe, nil),
+        (shortcutsCategory, "访达：切换视图（图标 / 列表 / 分栏 / 画廊）", "⌘ 1 / ⌘ 2 / ⌘ 3 / ⌘ 4",
+         "快速切换访达的四种目录浏览布局。", .safe, nil),
+        (shortcutsCategory, "访达：显示路径栏 / 状态栏", "⌘ ⌥ P / ⌘ /",
+         "在窗口底部显示完整目录层级路径，以及项目数与磁盘剩余空间。", .safe, nil),
+        (shortcutsCategory, "访达：常用目录直达（应用 / 桌面 / 文稿 / 主目录）", "⌘ ⇧ A / ⌘ ⇧ D / ⌘ ⇧ O / ⌘ ⇧ H",
+         "在访达中快速跳转到常用目录；另按 ⌘ ⌥ L 可直达「下载」文件夹。", .safe, nil),
+        (shortcutsCategory, "浏览器：新建 / 关闭 / 恢复刚关闭的标签页", "⌘ T / ⌘ W / ⌘ ⇧ T",
+         "Chrome / Edge / Arc 等按 ⌘ ⇧ T 恢复误关标签页；Safari 也可用 ⌘ Z 撤销关闭。", .safe, nil),
+        (shortcutsCategory, "浏览器：聚焦地址栏 / 刷新 / 强制刷新", "⌘ L / ⌘ R / ⌘ ⇧ R",
+         "⌘ L 选中地址栏准备输入网址，⌘ ⇧ R 忽略缓存重新加载页面。", .safe, nil),
+        (shortcutsCategory, "浏览器：切换标签页", "⌃ Tab / ⌃ ⇧ Tab",
+         "向右或向左切换标签页；⌘ 1～⌘ 8 直达对应序号的标签页，⌘ 9 跳到最后一个。", .safe, nil),
+        (shortcutsCategory, "放大 / 缩小 / 恢复默认缩放", "⌘ + / ⌘ - / ⌘ 0",
+         "在浏览器、终端、代码编辑器等多数应用中快速调整视图缩放或字号。", .safe, nil),
+        (shortcutsCategory, "终端：中断当前命令 / 清屏", "⌃ C / ⌃ L",
+         "⌃ C 发送 SIGINT 停止正在运行的命令；⌃ L 清屏（⌘ K 可清空整个滚动缓冲区）。", .safe, nil),
+        (shortcutsCategory, "终端：反向搜索历史命令", "⌃ R",
+         "输入关键词模糊查找执行过的命令，再按 ⌃ R 切换上一条匹配，回车直接执行。", .safe, nil),
+        (shortcutsCategory, "终端：光标移到行首 / 行尾", "⌃ A / ⌃ E",
+         "在命令行快速跳到最前或最后，无需连按左右方向键。", .safe, nil),
+        (shortcutsCategory, "终端：删到行首 / 删到行尾 / 删前一个词", "⌃ U / ⌃ K / ⌃ W",
+         "高效清理或改写当前输入行的命令行参数。", .safe, nil),
+        (shortcutsCategory, "终端：发送 EOF / 退出当前 Shell", "⌃ D",
+         "在空命令行按 ⌃ D 结束当前终端会话，或在交互式程序里表示输入结束。", .safe, nil),
+
         // MARK: 签名与安全
         ("签名与安全", "查看 App 的签名详情 / Team ID", #"codesign -dv --verbose=4 /path/App.app"#,
          "输出 Identifier、TeamIdentifier、证书链与 CDHash;Signature=adhoc 表示本地伪签名。", .safe, nil),

@@ -3,8 +3,9 @@ import SwiftUI
 import UniformTypeIdentifiers
 import MacAssistantKit
 
-/// IPA 安装与原样提取。不脱壳。
+/// IPA 安装与原样提取。不脱壳；加密包请用侧栏「应用脱壳」。
 struct IpaTransferTab: View {
+    @ObservedObject var workspace: WorkspaceStore
     private enum Mode: String, CaseIterable, Identifiable {
         case install
         case extract
@@ -51,10 +52,22 @@ struct IpaTransferTab: View {
                     Text(introText)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                    #if DEV_APP_DECRYPT
+                    Label(DevDecryptStrings.text("ipatransfer.noDecrypt.dev"), systemImage: "lock.shield")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(DevDecryptStrings.text("ipatransfer.openAppDecrypt")) {
+                        workspace.openAppDecrypt(prefillIPA: ipaURL)
+                    }
+                    .softActionButtonStyle()
+                    .controlSize(.small)
+                    #else
                     Label(L("ipatransfer.noDecrypt"), systemImage: "lock.shield")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    #endif
                 }
             }
 
@@ -176,7 +189,7 @@ struct IpaTransferTab: View {
                     )
                     .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .softActionButtonStyle(.prominent)
                 .controlSize(.large)
                 .disabled(
                     busy
@@ -221,7 +234,7 @@ struct IpaTransferTab: View {
                     )
                     .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .softActionButtonStyle(.prominent)
                 .controlSize(.large)
                 .disabled(busy || appURL == nil)
             }
@@ -236,8 +249,10 @@ struct IpaTransferTab: View {
                         .disabled(busy || resolvedDevice == nil || !ConnectedDeviceService.canListApps)
                 }
                 Toggle(L("ipatransfer.includeSystem"), isOn: $includeSystem)
-                TextField(L("ipatransfer.filterApps"), text: $appQuery)
-                    .textFieldStyle(.soft)
+                SoftSearchField(
+                    placeholder: L("ipatransfer.filterApps"),
+                    text: $appQuery
+                )
                 if filteredApps.isEmpty {
                     Text(L("ipatransfer.noApps"))
                         .font(.footnote)
@@ -276,7 +291,7 @@ struct IpaTransferTab: View {
                     )
                     .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.bordered)
+                .softActionButtonStyle(.secondary)
                 .controlSize(.large)
                 .disabled(
                     busy

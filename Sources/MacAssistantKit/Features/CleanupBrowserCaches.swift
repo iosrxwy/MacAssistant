@@ -44,10 +44,31 @@ enum CleanupBrowserCaches {
                     ],
                     home: home
                 )
+            case "arc":
+                extras = chromiumLeaves(
+                    roots: [
+                        home.appendingPathComponent("Library/Application Support/Arc/User Data")
+                    ],
+                    home: home
+                )
+            case "vivaldi":
+                extras = chromiumLeaves(
+                    roots: [
+                        home.appendingPathComponent("Library/Application Support/Vivaldi")
+                    ],
+                    home: home
+                )
             case "firefox":
                 extras = firefoxLeaves(
                     profilesRoot: home.appendingPathComponent(
                         "Library/Application Support/Firefox/Profiles"
+                    ),
+                    home: home
+                )
+            case "zen":
+                extras = firefoxLeaves(
+                    profilesRoot: home.appendingPathComponent(
+                        "Library/Application Support/zen/Profiles"
                     ),
                     home: home
                 )

@@ -432,6 +432,10 @@ final class DuoPathMonitor {
     private let queue = DispatchQueue(label: "MacAssistant.DuoPath")
     var onChange: ((DuoPathFlags) -> Void)?
 
+    deinit {
+        monitor.cancel()
+    }
+
     func start() {
         monitor.pathUpdateHandler = { [weak self] path in
             let flags = DuoPathFlags(
@@ -443,5 +447,10 @@ final class DuoPathMonitor {
             self?.onChange?(flags)
         }
         monitor.start(queue: queue)
+    }
+
+    func stop() {
+        monitor.pathUpdateHandler = nil
+        monitor.cancel()
     }
 }

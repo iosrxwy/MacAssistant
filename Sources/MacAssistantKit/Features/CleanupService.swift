@@ -121,14 +121,121 @@ public enum CleanupService {
         seedDefinitions: [CleanupTargetDefinition]? = nil,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         packageResolver: CleanupPackageCacheResolver = .live,
-        fullDiskAccessProbe: CleanupFullDiskAccessProbe = .live
+        fullDiskAccessProbe: CleanupFullDiskAccessProbe = .live,
+        preferences: CleanupPreferences = .defaultPreferences
     ) -> CleanupScanPlan {
         CleanupDiscovery.makeScanPlan(
             seed: seedDefinitions ?? definitions(homeDirectory: homeDirectory),
             homeDirectory: homeDirectory,
             packageResolver: packageResolver,
-            fullDiskAccessProbe: fullDiskAccessProbe
+            fullDiskAccessProbe: fullDiskAccessProbe,
+            customProjectRoots: preferences.validatedCustomProjectRootURLs(homeDirectory: homeDirectory),
+            minimumArtifactAgeDays: preferences.minimumAgeDays
         )
+    }
+
+    /// 读取指定路径所在卷当前对用户可用的估算空间（重要用途口径，接近访达显示）。
+    public static func availableVolumeBytes(
+        at url: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Int64? {
+        guard let values = try? url.resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]
+        ) else {
+            return nil
+        }
+        if let important = values.volumeAvailableCapacityForImportantUsage {
+            return important
+        }
+        if let standard = values.volumeAvailableCapacity {
+            return Int64(standard)
+        }
+        return nil
+    }
+
+    /// 判断一条历史废纸篓记录是否仍可安全放回原处。
+    public static func canRestoreFromTrash(
+        _ item: CleanupTrashedItem,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        (try? validateRestoreCandidate(item, homeDirectory: homeDirectory)) != nil
+    }
+
+    /// 把曾经由本工具移入废纸篓的条目安全放回原位；拒绝覆盖已存在的新文件，也拒绝任何符号链接或越界路径。
+    @discardableResult
+    public static func restoreFromTrash(
+        _ item: CleanupTrashedItem,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) throws -> URL {
+        let pair = try validateRestoreCandidate(item, homeDirectory: homeDirectory)
+        let manager = FileManager.default
+        let parent = pair.destination.deletingLastPathComponent()
+        if !manager.fileExists(atPath: parent.path) {
+            try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+        }
+        try manager.moveItem(at: pair.source, to: pair.destination)
+        return pair.destination
+    }
+
+    private static func validateRestoreCandidate(
+        _ item: CleanupTrashedItem,
+        homeDirectory: URL
+    ) throws -> (source: URL, destination: URL) {
+        let home = homeDirectory.standardizedFileURL
+        let canonicalHome = home.resolvingSymlinksInPath().standardizedFileURL
+        let trashRoot = canonicalHome.appendingPathComponent(".Trash", isDirectory: true)
+        let trashComponents = trashRoot.pathComponents
+        let homeComponents = canonicalHome.pathComponents
+
+        let sourceURL = URL(fileURLWithPath: item.trashPath).standardizedFileURL
+        var sourceStat = stat()
+        guard lstat(sourceURL.path, &sourceStat) == 0 else {
+            throw CleanupRestoreError.trashItemMissing
+        }
+        guard (sourceStat.st_mode & mode_t(S_IFMT)) != mode_t(S_IFLNK) else {
+            throw CleanupRestoreError.symbolicLink
+        }
+        let canonicalSource = sourceURL.resolvingSymlinksInPath().standardizedFileURL
+        let sourceComponents = canonicalSource.pathComponents
+        guard sourceComponents.count > trashComponents.count,
+              sourceComponents.starts(with: trashComponents)
+        else {
+            throw CleanupRestoreError.invalidTrashLocation
+        }
+
+        let destinationURL = URL(fileURLWithPath: item.originalPath).standardizedFileURL
+        let destinationComponents = destinationURL.pathComponents
+        let inRawHome = destinationComponents.count > home.pathComponents.count
+            && destinationComponents.starts(with: home.pathComponents)
+        let inCanonicalHome = destinationComponents.count > homeComponents.count
+            && destinationComponents.starts(with: homeComponents)
+        guard inRawHome || inCanonicalHome else {
+            throw CleanupRestoreError.invalidDestination
+        }
+        guard !destinationComponents.starts(with: trashComponents) else {
+            throw CleanupRestoreError.invalidDestination
+        }
+        guard !CleanupDeniedPaths.contains(destinationURL, homeDirectory: home) else {
+            throw CleanupRestoreError.invalidDestination
+        }
+        // 校验目标路径已存在的最近祖先目录：防止父目录被替换成指向主目录外的符号链接。
+        var ancestor = destinationURL.deletingLastPathComponent()
+        while ancestor.path != "/" && !FileManager.default.fileExists(atPath: ancestor.path) {
+            ancestor = ancestor.deletingLastPathComponent()
+        }
+        var ancestorStat = stat()
+        if lstat(ancestor.path, &ancestorStat) == 0,
+           (ancestorStat.st_mode & mode_t(S_IFMT)) == mode_t(S_IFLNK) {
+            throw CleanupRestoreError.symbolicLink
+        }
+        let resolvedAncestor = ancestor.resolvingSymlinksInPath().standardizedFileURL
+        guard resolvedAncestor.pathComponents.starts(with: homeComponents) else {
+            throw CleanupRestoreError.invalidDestination
+        }
+        var destStat = stat()
+        if lstat(destinationURL.path, &destStat) == 0 {
+            throw CleanupRestoreError.destinationAlreadyExists
+        }
+        return (canonicalSource, destinationURL)
     }
 
     public static func scan(
@@ -233,14 +340,30 @@ public enum CleanupService {
         return CleanupScanReport(items: items, cancelled: box.wasCancelled)
     }
 
-    /// 一行展开时看最大的几个子项。只读，不跟随符号链接，拒绝名单内的跳过。
+    /// 一行展开时看最大的几个子项。优先复用扫描时已算好的 `childSizes`（0ms 响应），
+    /// 若为空再现场只读测量；不跟随符号链接，拒绝名单内的跳过。
     public static func largestChildren(
         of item: CleanupScanItem,
         limit: Int = 5,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> [CleanupBreakdownEntry] {
-        var entries: [CleanupBreakdownEntry] = []
         let directoryRoots = item.validatedPaths.filter(\.isDirectory)
+        if !item.childSizes.isEmpty {
+            let cached: [CleanupBreakdownEntry] = item.childSizes.compactMap { path, bytes in
+                guard bytes > 0 else { return nil }
+                let url = URL(fileURLWithPath: path)
+                if CleanupDeniedPaths.contains(url, homeDirectory: homeDirectory) { return nil }
+                return CleanupBreakdownEntry(name: url.lastPathComponent, bytes: bytes, url: url)
+            }
+            if !cached.isEmpty {
+                return Array(cached.sorted {
+                    if $0.bytes != $1.bytes { return $0.bytes > $1.bytes }
+                    return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+                }.prefix(limit))
+            }
+        }
+
+        var entries: [CleanupBreakdownEntry] = []
         if directoryRoots.count > 1 {
             for root in directoryRoots {
                 if CleanupDeniedPaths.contains(root.canonicalURL, homeDirectory: homeDirectory) { continue }
@@ -305,6 +428,8 @@ public enum CleanupService {
         allowPermanentTrash: Bool,
         actions: CleanupFileActions = .live,
         runtimeGuard: CleanupRuntimeGuard = .live,
+        minimumLogAgeDays: Int = 0,
+        referenceDate: Date = Date(),
         cancellation: @Sendable () -> Bool = { false },
         progress: @Sendable (CleanupProgress) -> Void = { _ in }
     ) -> CleanupExecutionSummary {
@@ -312,6 +437,7 @@ public enum CleanupService {
         var results: [CleanupItemResult] = []
         var wasCancelled = false
         var processedRoots: [CleanupValidatedPath] = []
+        let batchedGuard = selectedItems.isEmpty ? runtimeGuard : runtimeGuard.cachedForBatch()
 
         for (index, item) in selectedItems.enumerated() {
             if cancellation() {
@@ -345,7 +471,9 @@ public enum CleanupService {
                     policy: policy,
                     allowPermanentTrash: allowPermanentTrash,
                     actions: actions,
-                    runtimeGuard: runtimeGuard,
+                    runtimeGuard: batchedGuard,
+                    minimumLogAgeDays: minimumLogAgeDays,
+                    referenceDate: referenceDate,
                     cancellation: cancellation,
                     processedRoots: &processedRoots
                 )
@@ -403,6 +531,8 @@ public enum CleanupService {
     ) -> CleanupScanItem {
         var total: Int64 = 0
         var validated: [CleanupValidatedPath] = []
+        var childSizes: [String: Int64] = [:]
+        var rootSizes: [String: Int64] = [:]
         var errors: [String] = []
         var missingCount = 0
         var rootPermissionCount = 0
@@ -428,6 +558,14 @@ public enum CleanupService {
                 validated.append(root)
                 let measured = measure(root: root, homeDirectory: policy.homeDirectory, cancellation: cancellation)
                 total += measured.bytes
+                if root.isDirectory {
+                    rootSizes[root.canonicalURL.path] = measured.bytes
+                    for (childPath, childBytes) in measured.childSizes {
+                        childSizes[childPath, default: 0] += childBytes
+                    }
+                } else {
+                    childSizes[root.canonicalURL.path] = measured.bytes
+                }
                 errors.append(contentsOf: measured.errors)
                 childPermissionHits += measured.permissionHits
                 if measured.cancelled {
@@ -450,6 +588,10 @@ public enum CleanupService {
             }
         }
 
+        // 多路径目标（如合并后的用户缓存）展开时按每个根展示；单目录目标按顶层子项展示。
+        let directoryRoots = validated.filter(\.isDirectory)
+        let summaryBreakdown: [String: Int64] = directoryRoots.count > 1 ? rootSizes : childSizes
+
         // 多路径目标中部分路径不存在属于正常情况（例如没有 watchOS 设备支持），
         // 只有真实错误才降级为 partial。
         let status: CleanupScanStatus
@@ -471,7 +613,12 @@ public enum CleanupService {
         } else {
             status = .measured(total)
         }
-        return CleanupScanItem(definition: definition, status: status, validatedPaths: validated)
+        return CleanupScanItem(
+            definition: definition,
+            status: status,
+            validatedPaths: validated,
+            childSizes: summaryBreakdown
+        )
     }
 
     /// 轻量测量：只统计大小，不做逐文件策略校验。
@@ -481,22 +628,27 @@ public enum CleanupService {
         root: CleanupValidatedPath,
         homeDirectory: URL,
         cancellation: @Sendable () -> Bool
-    ) -> (bytes: Int64, errors: [String], cancelled: Bool, permissionHits: Int) {
+    ) -> (bytes: Int64, childSizes: [String: Int64], errors: [String], cancelled: Bool, permissionHits: Int) {
         if !root.isDirectory {
             guard let bytes = allocatedSize(at: root.canonicalURL) else {
-                return (0, [L("cleanup.message.size-unreadable", root.canonicalURL.lastPathComponent)], false, 1)
+                return (0, [:], [L("cleanup.message.size-unreadable", root.canonicalURL.lastPathComponent)], false, 1)
             }
-            return (bytes, [], false, 0)
+            return (bytes, [root.canonicalURL.path: bytes], [], false, 0)
         }
 
         var total: Int64 = 0
+        var childSizes: [String: Int64] = [:]
         var errors: [String] = []
         var permissionHits = 0
         var seenInodes = Set<CleanupFileIdentity>()
+        let homeComponents = homeDirectory.standardizedFileURL.pathComponents
+        let rootPath = root.canonicalURL.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
         let keys: [URLResourceKey] = [
             .isRegularFileKey,
             .isDirectoryKey,
             .isSymbolicLinkKey,
+            .linkCountKey,
             .fileAllocatedSizeKey,
             .totalFileAllocatedSizeKey,
             .fileSizeKey
@@ -511,17 +663,17 @@ public enum CleanupService {
                 return true
             }
         ) else {
-            return (0, [L("cleanup.message.enumeration-failed")], false, 0)
+            return (0, [:], [L("cleanup.message.enumeration-failed")], false, 0)
         }
 
         let keySet = Set(keys)
         for case let url as URL in enumerator {
-            if cancellation() { return (total, errors, true, permissionHits) }
-            if CleanupDeniedPaths.contains(url, homeDirectory: homeDirectory) {
-                enumerator.skipDescendants()
-                continue
-            }
+            if cancellation() { return (total, childSizes, errors, true, permissionHits) }
             guard let values = try? url.resourceValues(forKeys: keySet) else {
+                if CleanupDeniedPaths.containsFast(url, homeComponents: homeComponents, resolveSymlinks: true) {
+                    enumerator.skipDescendants()
+                    continue
+                }
                 errors.append(L("cleanup.message.attributes-unreadable", url.lastPathComponent))
                 continue
             }
@@ -529,20 +681,38 @@ public enum CleanupService {
                 // 符号链接随其父目录一并处理；枚举器本身不会跟随链接，大小不计入，也不算错误。
                 continue
             }
+            // root 已经过 canonical + 非 symlink 校验，枚举器不跟随子符号链接，非 symlink 条目无需逐文件 realpath。
+            let resolve = (values.isSymbolicLink == nil)
+            if CleanupDeniedPaths.containsFast(url, homeComponents: homeComponents, resolveSymlinks: resolve) {
+                enumerator.skipDescendants()
+                continue
+            }
             if values.isRegularFile == true {
-                // 同一棵树里的硬链接只计一次，避免 pnpm / Cargo store 把可释放空间算炸。
-                if let identity = fileIdentity(at: url), !seenInodes.insert(identity).inserted {
+                // 只有硬链接数 > 1 的文件才需要查 inode 去重；99% 单链接文件跳过额外 lstat 与哈希写入。
+                let linkCount = values.linkCount ?? 2
+                if linkCount > 1, let identity = fileIdentity(at: url), !seenInodes.insert(identity).inserted {
                     continue
                 }
-                total += Int64(
+                let fileBytes = Int64(
                     values.totalFileAllocatedSize
                         ?? values.fileAllocatedSize
                         ?? values.fileSize
                         ?? 0
                 )
+                total += fileBytes
+                if fileBytes > 0 {
+                    let fullPath = url.standardizedFileURL.path
+                    if fullPath.hasPrefix(rootPrefix) {
+                        let rest = fullPath.dropFirst(rootPrefix.count)
+                        let topName = rest.split(separator: "/", maxSplits: 1).first.map(String.init)
+                        if let topName, !topName.isEmpty {
+                            childSizes[rootPrefix + topName, default: 0] += fileBytes
+                        }
+                    }
+                }
             }
         }
-        return (total, errors, false, permissionHits)
+        return (total, childSizes, errors, false, permissionHits)
     }
 
     /// 把可能上千条的逐文件错误压缩成前几条 + 总数，避免撑爆 UI 与内存。
@@ -557,6 +727,8 @@ public enum CleanupService {
         allowPermanentTrash: Bool,
         actions: CleanupFileActions,
         runtimeGuard: CleanupRuntimeGuard,
+        minimumLogAgeDays: Int,
+        referenceDate: Date,
         cancellation: @Sendable () -> Bool,
         processedRoots: inout [CleanupValidatedPath]
     ) -> CleanupItemResult {
@@ -594,6 +766,10 @@ public enum CleanupService {
         var successes = 0
         var failures = 0
         var messages: [String] = []
+        var trashedItems: [CleanupTrashedItem] = []
+        let logCutoffDate: Date? = (definition.id == "logs" && minimumLogAgeDays > 0)
+            ? referenceDate.addingTimeInterval(-TimeInterval(minimumLogAgeDays) * 86_400)
+            : nil
 
         for requestedRoot in definition.paths {
             if cancellation() {
@@ -602,7 +778,8 @@ public enum CleanupService {
                     targetName: definition.name,
                     outcome: .cancelled,
                     processedBytes: processed,
-                    messages: messages + [L("cleanup.message.cancelled-no-rollback")]
+                    messages: messages + [L("cleanup.message.cancelled-no-rollback")],
+                    trashedItems: trashedItems
                 )
             }
 
@@ -653,7 +830,8 @@ public enum CleanupService {
                             targetName: definition.name,
                             outcome: .cancelled,
                             processedBytes: processed,
-                            messages: messages + [L("cleanup.message.cancelled-no-rollback")]
+                            messages: messages + [L("cleanup.message.cancelled-no-rollback")],
+                            trashedItems: trashedItems
                         )
                     }
 
@@ -664,6 +842,13 @@ public enum CleanupService {
                             throw CleanupPathError.outsideAllowedRoots
                         }
                         try policy.revalidate(candidate)
+                        if let cutoff = logCutoffDate,
+                           isRecentlyModified(candidate.canonicalURL, cutoff: cutoff) {
+                            messages.append(
+                                L("cleanup.message.recent-skipped", candidateURL.lastPathComponent, minimumLogAgeDays)
+                            )
+                            continue
+                        }
                         if definition.action == .moveContentsToTrash {
                             // Bool? 在 Swift 5.10 上不能用 true/false/nil 穷尽 switch。
                             if let busy = runtimeGuard.isSQLiteFamilyBusy(candidate.canonicalURL) {
@@ -680,25 +865,32 @@ public enum CleanupService {
                                 continue
                             }
                         }
-                        let measurement = measure(
-                            root: candidate,
-                            homeDirectory: policy.homeDirectory,
-                            cancellation: cancellation
-                        )
-                        if measurement.cancelled {
-                            return CleanupItemResult(
-                                targetID: item.id,
-                                targetName: definition.name,
-                                outcome: .cancelled,
-                                processedBytes: processed,
-                                messages: messages + [L("cleanup.message.cancelled-no-rollback")]
+                        // 优先复用扫描期已算好的子项字节数，免去移入废纸篓前再把几十万文件的子树重新遍历一遍。
+                        let bytes: Int64
+                        if let cachedBytes = item.childSizes[candidate.canonicalURL.path] {
+                            bytes = cachedBytes
+                        } else {
+                            let measurement = measure(
+                                root: candidate,
+                                homeDirectory: policy.homeDirectory,
+                                cancellation: cancellation
                             )
-                        }
-                        let bytes = measurement.bytes
-                        if !measurement.errors.isEmpty {
-                            messages.append(
-                                L("cleanup.message.size-incomplete", candidateURL.lastPathComponent)
-                            )
+                            if measurement.cancelled {
+                                return CleanupItemResult(
+                                    targetID: item.id,
+                                    targetName: definition.name,
+                                    outcome: .cancelled,
+                                    processedBytes: processed,
+                                    messages: messages + [L("cleanup.message.cancelled-no-rollback")],
+                                    trashedItems: trashedItems
+                                )
+                            }
+                            bytes = measurement.bytes
+                            if !measurement.errors.isEmpty {
+                                messages.append(
+                                    L("cleanup.message.size-incomplete", candidateURL.lastPathComponent)
+                                )
+                            }
                         }
                         try policy.revalidate(root)
                         try policy.revalidate(candidate)
@@ -706,7 +898,14 @@ public enum CleanupService {
                         if definition.action == .emptyTrashPermanently {
                             try actions.removePermanently(candidate.canonicalURL)
                         } else {
-                            _ = try actions.moveToTrash(candidate.canonicalURL)
+                            let resultingURL = try actions.moveToTrash(candidate.canonicalURL)
+                            trashedItems.append(
+                                CleanupTrashedItem(
+                                    originalPath: candidate.canonicalURL.path,
+                                    trashPath: resultingURL.standardizedFileURL.path,
+                                    bytes: bytes
+                                )
+                            )
                         }
                         processed += bytes
                         successes += 1
@@ -748,8 +947,16 @@ public enum CleanupService {
             targetName: definition.name,
             outcome: outcome,
             processedBytes: processed,
-            messages: messages
+            messages: messages,
+            trashedItems: trashedItems
         )
+    }
+
+    private static func isRecentlyModified(_ url: URL, cutoff: Date) -> Bool {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return false }
+        let mtime = Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec))
+        return mtime > cutoff
     }
 
     private static func fileIdentity(at url: URL) -> CleanupFileIdentity? {

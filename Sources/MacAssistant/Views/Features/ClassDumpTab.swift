@@ -7,7 +7,6 @@ import MacAssistantKit
 /// 结果与日志存在上层传入的 `ClassDumpSession` 里，本 View 被侧栏/tab 拆掉后仍能还原。
 struct ClassDumpTab: View {
     @ObservedObject var session: ClassDumpSession
-    @State private var dropTargeted = false
     @State private var showingDraft = false
 
     private var externalAvailable: Bool {
@@ -84,7 +83,7 @@ struct ClassDumpTab: View {
                 Label(session.busy ? L("classdumptab.exporting") : L("classdumptab.export"), systemImage: "square.and.arrow.down")
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
+            .softActionButtonStyle(.prominent)
             .controlSize(.large)
             .disabled(
                 session.busy
@@ -149,20 +148,28 @@ struct ClassDumpTab: View {
     }
 
     private var inputDropZone: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "square.and.arrow.down")
-                .font(.largeTitle)
-            Text(L("classdumptab.drop.title"))
-                .font(.headline)
-            Text(L("classdumptab.drop.hint"))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+        FileDropZone(
+            title: L("classdumptab.drop.title"),
+            subtitle: L("classdumptab.drop.hint"),
+            systemImage: "square.and.arrow.down",
+            minHeight: 120,
+            onTap: pickInputs,
+            onDropFiles: selectInputs
+        ) {
             if !session.inputURLs.isEmpty {
                 Divider().padding(.vertical, 2)
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(L("classdumptab.selectedCount", session.inputURLs.count))
-                        .font(.caption.weight(.medium))
+                    HStack {
+                        Text(L("classdumptab.selectedCount", session.inputURLs.count))
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                        Button(L("tweaktab.clear")) {
+                            session.inputURLs = []
+                            session.facts = nil
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                    }
                     ForEach(Array(session.inputURLs.enumerated()), id: \.element.path) { index, url in
                         HStack(spacing: 8) {
                             Text("\(index + 1)")
@@ -176,23 +183,6 @@ struct ClassDumpTab: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, minHeight: 120)
-        .foregroundStyle(dropTargeted ? Color.accentColor : .primary)
-        .contentShape(Rectangle())
-        .insetSurfaceBackground(
-            RoundedRectangle(cornerRadius: 12),
-            legacyFill: Color.primary.opacity(dropTargeted ? 0.10 : 0.04)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(
-                    dropTargeted ? Color.accentColor : Color.secondary.opacity(0.35),
-                    style: StrokeStyle(lineWidth: 1.5, dash: [7])
-                )
-        }
-        .fileURLsDropTarget(isTargeted: $dropTargeted, onDrop: selectInputs)
-        .onTapGesture { pickInputs() }
         .onHover { hovering in
             if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
         }
@@ -478,13 +468,14 @@ private struct TweakDraftSheet: View {
             if !errorMessage.isEmpty {
                 Text(errorMessage).font(.caption).foregroundStyle(.red)
             }
-            HStack {
+            HStack(spacing: 8) {
                 Spacer()
                 Button(L("macappview.clone.cancel")) { dismiss() }
+                    .softActionButtonStyle(.secondary)
                 Button(busy ? L("classdumptab.draft.writing") : L("classdumptab.draft.write")) {
                     writeDraft()
                 }
-                .buttonStyle(.borderedProminent)
+                .softActionButtonStyle(.prominent)
                 .disabled(busy || outputDirectory == nil || (!includeTweak && !includeFrida))
             }
         }

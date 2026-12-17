@@ -418,6 +418,68 @@ enum CleanupCatalog {
                 safety: build
             ),
             item(
+                "notion-cache",
+                name: L("cleanup.notion-cache.name"),
+                detail: L("cleanup.notion-cache.detail"),
+                paths: [
+                    h("Library/Application Support/Notion/Cache"),
+                    h("Library/Application Support/Notion/Code Cache"),
+                    h("Library/Application Support/Notion/GPUCache")
+                ],
+                category: .systemData,
+                systemImage: "doc.richtext",
+                safety: browser
+            ),
+            item(
+                "figma-cache",
+                name: L("cleanup.figma-cache.name"),
+                detail: L("cleanup.figma-cache.detail"),
+                paths: [
+                    h("Library/Application Support/Figma/Cache"),
+                    h("Library/Application Support/Figma/Code Cache"),
+                    h("Library/Application Support/Figma/GPUCache")
+                ],
+                category: .systemData,
+                systemImage: "paintbrush",
+                safety: browser
+            ),
+            item(
+                "obsidian-cache",
+                name: L("cleanup.obsidian-cache.name"),
+                detail: L("cleanup.obsidian-cache.detail"),
+                paths: [
+                    h("Library/Application Support/obsidian/Cache"),
+                    h("Library/Application Support/obsidian/Code Cache"),
+                    h("Library/Application Support/obsidian/GPUCache")
+                ],
+                category: .systemData,
+                systemImage: "book.closed",
+                safety: browser
+            ),
+            item(
+                "lark-cache",
+                name: L("cleanup.lark-cache.name"),
+                detail: L("cleanup.lark-cache.detail"),
+                paths: [
+                    h("Library/Caches/com.electron.lark"),
+                    h("Library/Application Support/LarkShell/Cache"),
+                    h("Library/Application Support/LarkShell/Code Cache"),
+                    h("Library/Application Support/LarkShell/GPUCache")
+                ],
+                category: .systemData,
+                systemImage: "bubble.left.and.bubble.right",
+                safety: browser
+            ),
+            item(
+                "telegram-cache",
+                name: L("cleanup.telegram-cache.name"),
+                detail: L("cleanup.telegram-cache.detail"),
+                paths: [h("Library/Caches/ru.keepcoder.Telegram")],
+                category: .systemData,
+                systemImage: "paperplane",
+                safety: browser
+            ),
+            item(
                 "claude-vm",
                 name: L("cleanup.claude-vm.name"),
                 detail: L("cleanup.claude-vm.detail"),
@@ -494,6 +556,33 @@ enum CleanupCatalog {
                 safety: browser
             ),
             item(
+                "arc",
+                name: L("cleanup.arc.name"),
+                detail: "~/Library/Caches/company.thebrowser.Browser",
+                paths: [h("Library/Caches/company.thebrowser.Browser")],
+                category: .apps,
+                systemImage: "globe",
+                safety: browser
+            ),
+            item(
+                "vivaldi",
+                name: L("cleanup.vivaldi.name"),
+                detail: "~/Library/Caches/Vivaldi",
+                paths: [h("Library/Caches/Vivaldi")],
+                category: .apps,
+                systemImage: "globe",
+                safety: browser
+            ),
+            item(
+                "zen",
+                name: L("cleanup.zen.name"),
+                detail: "~/Library/Caches/zen",
+                paths: [h("Library/Caches/zen")],
+                category: .apps,
+                systemImage: "globe",
+                safety: browser
+            ),
+            item(
                 "vscode",
                 name: L("cleanup.vscode.name"),
                 detail: L("cleanup.vscode.detail"),
@@ -523,6 +612,31 @@ enum CleanupCatalog {
                 ],
                 category: .apps,
                 systemImage: "character.cursor.ibeam",
+                safety: ide
+            ),
+            item(
+                "windsurf",
+                name: L("cleanup.windsurf.name"),
+                detail: L("cleanup.windsurf.detail"),
+                paths: [
+                    h("Library/Caches/com.exafunction.windsurf"),
+                    h("Library/Application Support/Windsurf/Cache"),
+                    h("Library/Application Support/Windsurf/CachedData"),
+                    h("Library/Application Support/Windsurf/CachedExtensionVSIXs"),
+                    h("Library/Application Support/Windsurf/GPUCache"),
+                    h("Library/Application Support/Windsurf/logs")
+                ],
+                category: .apps,
+                systemImage: "wind",
+                safety: ide
+            ),
+            item(
+                "zed",
+                name: L("cleanup.zed.name"),
+                detail: "~/Library/Caches/dev.zed.Zed",
+                paths: [h("Library/Caches/dev.zed.Zed")],
+                category: .apps,
+                systemImage: "bolt.horizontal",
                 safety: ide
             ),
             item(
@@ -796,8 +910,11 @@ enum CleanupCatalog {
             item(
                 "cargo",
                 name: L("cleanup.cargo.name"),
-                detail: "~/.cargo/registry/cache",
-                paths: [h(".cargo/registry/cache")],
+                detail: "~/.cargo/registry/cache, ~/.cargo/registry/src",
+                paths: [
+                    h(".cargo/registry/cache"),
+                    h(".cargo/registry/src")
+                ],
                 category: .packageManager,
                 systemImage: "wrench",
                 safety: packages
@@ -828,6 +945,80 @@ enum CleanupCatalog {
                 category: .packageManager,
                 systemImage: "bird",
                 safety: packages
+            ),
+            item(
+                "conda",
+                name: L("cleanup.conda.name"),
+                detail: "~/.conda/pkgs, ~/miniconda3/pkgs, ~/anaconda3/pkgs, ~/miniforge3/pkgs",
+                paths: [
+                    h(".conda/pkgs"),
+                    h("miniconda3/pkgs"),
+                    h("anaconda3/pkgs"),
+                    h("miniforge3/pkgs"),
+                    h("mambaforge/pkgs")
+                ],
+                category: .packageManager,
+                systemImage: "shippingbox",
+                safety: packages
+            ),
+            item(
+                "ccache",
+                name: L("cleanup.ccache.name"),
+                detail: "~/Library/Caches/ccache, ~/.ccache, ~/Library/Caches/Mozilla.sccache",
+                paths: [
+                    h("Library/Caches/ccache"),
+                    h(".ccache"),
+                    h("Library/Caches/Mozilla.sccache")
+                ],
+                category: .packageManager,
+                systemImage: "cpu",
+                safety: build
+            ),
+            item(
+                "composer",
+                name: L("cleanup.composer.name"),
+                detail: "~/.composer/cache, ~/Library/Caches/composer",
+                paths: [
+                    h(".composer/cache"),
+                    h("Library/Caches/composer")
+                ],
+                category: .packageManager,
+                systemImage: "cube.box",
+                safety: packages
+            ),
+            item(
+                "nuget",
+                name: L("cleanup.nuget.name"),
+                detail: "~/.nuget/packages",
+                paths: [h(".nuget/packages")],
+                risk: .caution,
+                category: .packageManager,
+                systemImage: "cube.box",
+                safety: packages
+            ),
+            item(
+                "mise",
+                name: L("cleanup.mise.name"),
+                detail: "~/Library/Caches/mise, ~/.local/share/mise/downloads",
+                paths: [
+                    h("Library/Caches/mise"),
+                    h(".local/share/mise/downloads")
+                ],
+                category: .packageManager,
+                systemImage: "arrow.down.circle",
+                safety: packages
+            ),
+            item(
+                "bazel",
+                name: L("cleanup.bazel.name"),
+                detail: "~/.cache/bazel, ~/Library/Caches/bazel",
+                paths: [
+                    h(".cache/bazel"),
+                    h("Library/Caches/bazel")
+                ],
+                category: .packageManager,
+                systemImage: "hammer",
+                safety: build
             )
         ]
     }

@@ -69,6 +69,7 @@ enum AIQuotaFormat {
         case .cursor: return Color(red: 0.45, green: 0.38, blue: 0.95)
         case .codex: return Color(red: 0.18, green: 0.72, blue: 0.48)
         case .gemini: return Color(red: 0.22, green: 0.48, blue: 0.96)
+        case .antigravity: return Color(red: 0.16, green: 0.64, blue: 0.88)
         case .claude: return Color(red: 0.86, green: 0.48, blue: 0.32)
         case .grok: return Color(red: 0.20, green: 0.45, blue: 0.95)
         case .grokBot: return Color(red: 0.95, green: 0.55, blue: 0.20)
@@ -212,8 +213,11 @@ struct WaterLevelBar: View, Animatable {
         set { fraction = newValue }
     }
 
+    @SwiftUI.Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @SwiftUI.Environment(\.controlActiveState) private var controlActiveState
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion || controlActiveState == .inactive)) { timeline in
             Canvas { context, size in
                 QuotaWaterline.paintBar(
                     context: &context,
@@ -237,9 +241,11 @@ struct WaterLevelMark: View {
     var size: CGFloat
 
     @State private var shown = 0.0
+    @SwiftUI.Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @SwiftUI.Environment(\.controlActiveState) private var controlActiveState
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion || controlActiveState == .inactive)) { timeline in
             let phase = QuotaWaterline.phase(at: timeline.date)
             ZStack {
                 Image(nsImage: image)
@@ -307,7 +313,7 @@ struct AIQuotaView: View {
     var body: some View {
         FeatureScaffold(title: SidebarItem.aiQuota.title, subtitle: L("aiquota.subtitle")) {
             VStack(alignment: .leading, spacing: 16) {
-                if quota.dockHoverEnabled, !quota.accessibilityTrusted {
+                if (quota.dockHoverEnabled || quota.dockAlwaysEnabled), !quota.accessibilityTrusted {
                     accessibilityBanner
                 }
                 if quota.snapshots.contains(where: { $0.state == .needsKeychain }) {
@@ -324,52 +330,47 @@ struct AIQuotaView: View {
     }
 
     private var accessibilityBanner: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "hand.raised")
-                .font(.title3)
-                .foregroundStyle(.orange)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(L("aiquota.accessibility.title")).font(.headline)
-                Text(L("aiquota.accessibility.body"))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 8)
+        NoticeBanner(
+            text: L("aiquota.accessibility.body"),
+            title: L("aiquota.accessibility.title"),
+            icon: "hand.raised.fill",
+            tint: .orange
+        ) {
             Button(L("aiquota.accessibility.button")) {
                 quota.requestAccessibility()
             }
+            .softActionButtonStyle(.secondary)
+            .controlSize(.small)
         }
-        .padding(14)
-        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private var keychainBanner: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: "key")
-                .foregroundStyle(.orange)
-            Text(L("aiquota.needsKeychain"))
-                .font(.callout)
-            Spacer(minLength: 8)
+        NoticeBanner(
+            text: L("aiquota.needsKeychain"),
+            icon: "key.fill",
+            tint: .orange
+        ) {
             Button(L("aiquota.authorize")) {
                 quota.refresh(interactive: true)
             }
+            .softActionButtonStyle(.secondary)
+            .controlSize(.small)
         }
-        .padding(14)
-        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private var settings: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(L("aiquota.settings")).font(.headline)
-            toggle(L("aiquota.menuBar"), L("aiquota.menuBar.detail"), $quota.menuBarEnabled)
-            toggle(L("aiquota.dockHover"), L("aiquota.dockHover.detail"), $quota.dockHoverEnabled)
-            toggle(L("aiquota.dockDetail"), L("aiquota.dockDetail.detail"), $quota.dockDetailEnabled)
-            toggle(L("aiquota.dockAlways"), L("aiquota.dockAlways.detail"), $quota.dockAlwaysEnabled)
+        Card {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(L("aiquota.settings")).font(.headline)
+                toggle(L("aiquota.menuBar"), L("aiquota.menuBar.detail"), $quota.menuBarEnabled)
+                Divider().opacity(0.4)
+                toggle(L("aiquota.dockHover"), L("aiquota.dockHover.detail"), $quota.dockHoverEnabled)
+                Divider().opacity(0.4)
+                toggle(L("aiquota.dockDetail"), L("aiquota.dockDetail.detail"), $quota.dockDetailEnabled)
+                Divider().opacity(0.4)
+                toggle(L("aiquota.dockAlways"), L("aiquota.dockAlways.detail"), $quota.dockAlwaysEnabled)
+            }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func toggle(_ title: String, _ detail: String, _ value: Binding<Bool>) -> some View {
@@ -406,7 +407,10 @@ struct AIQuotaPanel: View {
     @State private var selection: AIQuotaProviderID?
 
     private var rows: [AIQuotaSnapshot] {
-        quota.snapshots.filter { $0.state == .ready && $0.headline != nil }
+        quota.snapshots.filter { snapshot in
+            if snapshot.state == .loading { return true }
+            return snapshot.state == .ready && snapshot.headline != nil
+        }
     }
 
     private var selected: AIQuotaSnapshot? {
@@ -415,7 +419,7 @@ struct AIQuotaPanel: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        let panelContent = VStack(spacing: 0) {
             if rows.isEmpty {
                 emptyState
             } else {
@@ -431,14 +435,23 @@ struct AIQuotaPanel: View {
             footer
         }
         .frame(minHeight: rows.isEmpty ? 180 : 320)
-        .background {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(.regularMaterial)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08))
+
+        if onOpenPage == nil && !showsPower {
+            Card(padding: 0) {
+                panelContent
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+        } else {
+            panelContent
+                .background {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(.regularMaterial)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08))
+                }
         }
     }
 
@@ -491,7 +504,12 @@ struct AIQuotaPanel: View {
                     Text(snapshot.id.displayName)
                         .font(.callout.weight(.medium))
                         .lineLimit(1)
-                    if let headline = snapshot.headline {
+                    if snapshot.state == .loading {
+                        Text(L("aiquota.refreshing"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if let headline = snapshot.headline {
                         Text(resetLine(headline, includeMoment: false))
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
@@ -512,7 +530,7 @@ struct AIQuotaPanel: View {
                         .frame(width: 48, alignment: .trailing)
                 }
             }
-            if let headline = snapshot.headline {
+            if snapshot.state != .loading, let headline = snapshot.headline {
                 WaterLevelBar(
                     fraction: headline.remainingFraction,
                     tint: AIQuotaFormat.waterTint(headline.remainingFraction, accent: accent),
@@ -592,6 +610,14 @@ struct AIQuotaPanel: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            } else if selected?.state == .loading {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text(L("aiquota.refreshing"))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .padding(16)
@@ -671,6 +697,8 @@ struct AIQuotaPanel: View {
             Button(L("aiquota.refresh")) {
                 quota.refresh(interactive: false)
             }
+            .softActionButtonStyle(.secondary)
+            .controlSize(.small)
             .disabled(quota.refreshing)
             Spacer()
             if let onOpenPage {

@@ -808,9 +808,14 @@ public enum ClassDumpService {
         let ext = url.pathExtension.lowercased()
         if ext == "ipa" {
             let work = try FileSystemHelper.makeTemporaryDirectory(prefix: "cd-ipa")
-            try IpaService.unzip(url, to: work.appendingPathComponent("x"))
-            let app = try IpaService.locateApp(in: work.appendingPathComponent("x"))
-            return (try preferredProcessBinary(ofApp: app), work)
+            do {
+                try IpaService.unzip(url, to: work.appendingPathComponent("x"))
+                let app = try IpaService.locateApp(in: work.appendingPathComponent("x"))
+                return (try preferredProcessBinary(ofApp: app), work)
+            } catch {
+                try? FileManager.default.removeItem(at: work)
+                throw error
+            }
         }
         if ext == "app" || (FileSystemHelper.isDirectory(url) && ext == "app") {
             return (try preferredProcessBinary(ofApp: url), nil)

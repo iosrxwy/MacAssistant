@@ -65,20 +65,32 @@ public enum Shell {
         if let currentDirectory {
             process.currentDirectoryURL = currentDirectory
         }
-        if let environment {
-            process.environment = environment
-        }
+        process.environment = sanitizedEnvironment(environment)
 
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
-        let stdinPipe = Pipe()
+        let stdinPipe: Pipe? = input != nil ? Pipe() : nil
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
-        if input != nil {
+        if let stdinPipe {
             process.standardInput = stdinPipe
         }
 
-        // 并发读取,防止管道缓冲区写满导致的死锁。
+        do {
+            try process.run()
+        } catch {
+            try? stdoutPipe.fileHandleForReading.close()
+            try? stdoutPipe.fileHandleForWriting.close()
+            try? stderrPipe.fileHandleForReading.close()
+            try? stderrPipe.fileHandleForWriting.close()
+            if let stdinPipe {
+                try? stdinPipe.fileHandleForReading.close()
+                try? stdinPipe.fileHandleForWriting.close()
+            }
+            throw ShellError.launchFailed(path: launchPath, underlying: error.localizedDescription)
+        }
+
+        // 进程启动后再并发读取，避免 run() 失败时泄漏后台线程与管道句柄，同时防止管道缓冲区写满死锁。
         var stdoutData = Data()
         var stderrData = Data()
         let group = DispatchGroup()
@@ -86,24 +98,31 @@ public enum Shell {
 
         group.enter()
         ioQueue.async {
+            defer {
+                try? stdoutPipe.fileHandleForReading.close()
+                group.leave()
+            }
             stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
         }
         group.enter()
         ioQueue.async {
+            defer {
+                try? stderrPipe.fileHandleForReading.close()
+                group.leave()
+            }
             stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
         }
 
-        do {
-            try process.run()
-        } catch {
-            throw ShellError.launchFailed(path: launchPath, underlying: error.localizedDescription)
-        }
-
-        if let input {
-            stdinPipe.fileHandleForWriting.write(input)
-            try? stdinPipe.fileHandleForWriting.close()
+        if let input, let stdinPipe {
+            group.enter()
+            ioQueue.async {
+                defer {
+                    try? stdinPipe.fileHandleForWriting.close()
+                    group.leave()
+                }
+                // 使用 throwing write(contentsOf:)，避免子进程提前退出触发不可捕获的 EPIPE NSException。
+                try? stdinPipe.fileHandleForWriting.write(contentsOf: input)
+            }
         }
 
         process.waitUntilExit()
@@ -125,6 +144,45 @@ public enum Shell {
         currentDirectory: URL? = nil
     ) throws -> CommandResult {
         try run("/usr/bin/env", [tool] + arguments, input: input, currentDirectory: currentDirectory)
+    }
+
+    /// 确保子进程拿到的 `TMPDIR` 指向真实存在且可写的目录。
+    ///
+    /// 当 App 从临时 shell 或构建脚本启动并长期驻留后台时，继承下来的 `TMPDIR`
+    /// 可能在父进程退出后被清理，导致 `dpkg-deb` 等依赖 `TMPDIR` 的外部工具报错
+    /// `unable to create temporary directory: No such file or directory`。
+    static func sanitizedEnvironment(_ environment: [String: String]? = nil) -> [String: String] {
+        var resolved = environment ?? ProcessInfo.processInfo.environment
+        if let current = resolved["TMPDIR"], isWritableDirectory(current) {
+            return resolved
+        }
+        resolved["TMPDIR"] = fallbackTempDirectoryPath()
+        return resolved
+    }
+
+    private static func isWritableDirectory(_ path: String) -> Bool {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: trimmed, isDirectory: &isDir),
+              isDir.boolValue else {
+            return false
+        }
+        return FileManager.default.isWritableFile(atPath: trimmed)
+    }
+
+    private static func fallbackTempDirectoryPath() -> String {
+        let systemTemp = FileManager.default.temporaryDirectory.path
+        if isWritableDirectory(systemTemp) {
+            return systemTemp
+        }
+        if (try? FileManager.default.createDirectory(
+            atPath: systemTemp,
+            withIntermediateDirectories: true
+        )) != nil, isWritableDirectory(systemTemp) {
+            return systemTemp
+        }
+        return "/tmp"
     }
 
     /// 使用 `/bin/zsh -lc` 执行一段 shell 脚本文本。

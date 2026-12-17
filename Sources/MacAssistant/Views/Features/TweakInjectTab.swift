@@ -18,7 +18,6 @@ struct TweakInjectTab: View {
     @State private var targetSession: InjectionTargetSession?
     @State private var tweaks: [URL] = []
     @State private var extraFrameworks: [URL] = []
-    @State private var dropTargeted = false
     @State private var elleKit: URL?
     @State private var protobufLite2: URL?
     @State private var protobufLite3: URL?
@@ -168,7 +167,8 @@ struct TweakInjectTab: View {
             } label: {
                 Label(busy ? L("tweaktab.injecting") : L("tweaktab.inject"), systemImage: "puzzlepiece.extension.fill").frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent).controlSize(.large)
+            .softActionButtonStyle(.prominent)
+            .controlSize(.large)
             .disabled(busy || ipaURL == nil || tweaks.isEmpty || !confirmed)
 
             if busy || !log.isEmpty {
@@ -267,36 +267,16 @@ struct TweakInjectTab: View {
     }
 
     private var payloadDropZone: some View {
-        VStack(spacing: 6) {
-            Image(systemName: "plus.circle")
-                .font(.title2)
-            Text(L("tweaktab.dropPayloads"))
-                .font(.caption)
-        }
-        .frame(maxWidth: .infinity, minHeight: 76)
-        .foregroundStyle(dropTargeted ? Color.accentColor : .secondary)
-        .contentShape(Rectangle())
-        .insetSurfaceBackground(
-            RoundedRectangle(cornerRadius: 10),
-            legacyFill: Color.primary.opacity(dropTargeted ? 0.10 : 0.04)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(
-                    dropTargeted ? Color.accentColor : Color.secondary.opacity(0.35),
-                    style: StrokeStyle(lineWidth: 1, dash: [6])
-                )
-        }
-        .onDrop(of: [UTType.fileURL.identifier], isTargeted: $dropTargeted) { providers in
-            for provider in providers {
-                provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
-                    guard let data, let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
-                    Task { @MainActor in addPayload(url) }
-                }
+        FileDropZone(
+            title: L("tweaktab.dropPayloads"),
+            systemImage: "plus.circle",
+            minHeight: 82,
+            compact: true,
+            onTap: pickPayloads,
+            onDropFiles: { urls in
+                urls.forEach(addPayload)
             }
-            return true
-        }
-        .onTapGesture { pickPayloads() }
+        )
         .onHover { hovering in
             if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
         }

@@ -570,10 +570,16 @@ public enum DebService {
 
         if ExternalTool.dpkgDeb.isAvailable {
             let info = try ExternalTool.dpkgDeb.run(["--info", output.path])
+            guard info.succeeded else {
+                throw DebError.commandFailed(info.combinedOutput)
+            }
             let contents = try ExternalTool.dpkgDeb.run(["--contents", output.path])
+            guard contents.succeeded else {
+                throw DebError.commandFailed(contents.combinedOutput)
+            }
             let builtFileSize = (try? output.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            guard info.succeeded, contents.succeeded, builtFileSize > 0 else {
-                throw DebError.commandFailed(info.combinedOutput + "\n" + contents.combinedOutput)
+            guard builtFileSize > 0 else {
+                throw DebError.commandFailed(L("deb.error.arTarVerificationFailed"))
             }
             return DebBuildResult(
                 output: output,
@@ -607,6 +613,7 @@ public enum DebService {
             throw DebValidationError(messages: ["来源布局和目标布局相同"])
         }
         let workspace = try DebEditableWorkspaceService.create(from: source)
+        defer { try? FileManager.default.removeItem(at: workspace.root) }
         try relocatePayload(in: workspace.stage, from: sourceLayout, to: targetLayout)
         try updateControlArchitecture(
             at: workspace.stage.appendingPathComponent("DEBIAN/control"),
@@ -683,9 +690,12 @@ public enum DebService {
     public static func inspect(debAt url: URL) throws -> DebInfo {
         if ExternalTool.dpkgDeb.isAvailable {
             let field = try ExternalTool.dpkgDeb.run(["-f", url.path])
+            guard field.succeeded else {
+                throw DebError.commandFailed(field.combinedOutput)
+            }
             let contents = try ExternalTool.dpkgDeb.run(["-c", url.path])
-            guard field.succeeded, contents.succeeded else {
-                throw DebError.commandFailed(field.combinedOutput + "\n" + contents.combinedOutput)
+            guard contents.succeeded else {
+                throw DebError.commandFailed(contents.combinedOutput)
             }
             let entries = parseDpkgContents(contents.stdout)
             _ = try ArchiveSafety.validateEntries(entries.map { ($0.path, $0.size ?? 0, $0.link) })
@@ -746,6 +756,15 @@ public enum DebService {
             guard listing.succeeded else { throw DebError.commandFailed(listing.combinedOutput) }
             let entries = parseDpkgContents(listing.stdout)
             _ = try ArchiveSafety.validateEntries(entries.map { ($0.path, $0.size ?? 0, $0.link) })
+            if !dataOnly {
+                // dpkg-deb -c 仅列出 data.tar；-R 会一并解出 control.tar，需先对控制归档做同样的安全校验。
+                let ctrlTmp = try FileSystemHelper.makeTemporaryDirectory(prefix: "deb-ctrl-check")
+                defer { try? FileManager.default.removeItem(at: ctrlTmp) }
+                let members = try extractArMembers(url, to: ctrlTmp)
+                if let controlTar = members.first(where: { $0.lastPathComponent.hasPrefix("control.tar") }) {
+                    try validateTarArchive(controlTar)
+                }
+            }
             let result = dataOnly
                 ? try ExternalTool.dpkgDeb.run(["-x", url.path, staging.path])
                 : try ExternalTool.dpkgDeb.run(["-R", url.path, staging.path])
@@ -825,9 +844,14 @@ public enum DebService {
     /// 解包 deb 后,返回其中所有 Mach-O 文件(常用于提取 dylib)。
     public static func machOFiles(inDebAt url: URL) throws -> (root: URL, files: [URL]) {
         let dir = try FileSystemHelper.makeTemporaryDirectory(prefix: "deb-macho")
-        try extract(debAt: url, to: dir, dataOnly: true)
-        let files = FileSystemHelper.allFiles(in: dir) { MachOIdentifier.isMachO(fileAt: $0) }
-        return (dir, files)
+        do {
+            try extract(debAt: url, to: dir, dataOnly: true)
+            let files = FileSystemHelper.allFiles(in: dir) { MachOIdentifier.isMachO(fileAt: $0) }
+            return (dir, files)
+        } catch {
+            try? FileManager.default.removeItem(at: dir)
+            throw error
+        }
     }
 
     /// 返回包内实际存在的维护脚本清单。只检测**存在性**,绝不读取或执行脚本内容——
@@ -1052,6 +1076,11 @@ public enum DebService {
             if let range = pathParts.range(of: " -> ") {
                 path = String(pathParts[..<range.lowerBound])
                 link = String(pathParts[range.upperBound...])
+            } else if let range = pathParts.range(of: " link to ") {
+                path = String(pathParts[..<range.lowerBound])
+                link = String(pathParts[range.upperBound...])
+            } else if let first = mode.first, first == "l" || first == "h" {
+                link = pathParts
             }
             return DebEntry(path: path, size: size, isDirectory: mode.first == "d", link: link, mode: mode)
         }
@@ -1074,6 +1103,11 @@ public enum DebService {
             if let range = pathParts.range(of: " -> ") {
                 path = String(pathParts[..<range.lowerBound])
                 link = String(pathParts[range.upperBound...])
+            } else if let range = pathParts.range(of: " link to ") {
+                path = String(pathParts[..<range.lowerBound])
+                link = String(pathParts[range.upperBound...])
+            } else if let first = mode.first, first == "l" || first == "h" {
+                link = pathParts
             }
             return DebEntry(path: path, size: size, isDirectory: mode.first == "d", link: link, mode: mode)
         }

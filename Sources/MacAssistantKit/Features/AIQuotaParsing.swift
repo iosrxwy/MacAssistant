@@ -58,7 +58,7 @@ public enum AIQuotaParsing {
             ))
         }
         append("five_hour", id: "session", titleKey: "aiquota.window.session")
-        if json["seven_day"] != nil {
+        if json["seven_day"] is [String: Any] {
             append("seven_day", id: "weekly", titleKey: "aiquota.window.weekly")
         } else {
             append("seven_day_oauth_apps", id: "weekly", titleKey: "aiquota.window.weekly")
@@ -161,17 +161,25 @@ public enum AIQuotaParsing {
     public static func gemini(_ data: Data) -> [AIQuotaWindow]? {
         guard let json = object(data) else { return nil }
         let buckets = (json["buckets"] as? [[String: Any]]) ?? []
-        var windows: [AIQuotaWindow] = []
-        for (index, bucket) in buckets.prefix(6).enumerated() {
+        var byTitle: [String: (index: Int, window: AIQuotaWindow)] = [:]
+        for (index, bucket) in buckets.enumerated() {
             guard let remaining = fraction(bucket["remainingFraction"]),
                   let title = geminiName(bucket["modelId"]) else { continue }
-            windows.append(AIQuotaWindow(
-                id: index == 0 ? "pending-\(index)" : "model-\(index)",
+            let candidate = AIQuotaWindow(
+                id: "model-\(index)",
                 title: title,
                 usedFraction: 1 - remaining,
                 resetsAt: date(bucket["resetTime"])
-            ))
+            )
+            if let existing = byTitle[title] {
+                if candidate.remainingFraction < existing.window.remainingFraction {
+                    byTitle[title] = (existing.index, candidate)
+                }
+            } else {
+                byTitle[title] = (index, candidate)
+            }
         }
+        let windows = byTitle.values.sorted { $0.index < $1.index }.map(\.window)
         guard let tightest = windows.min(by: { $0.remainingFraction < $1.remainingFraction }) else { return nil }
         var ordered = [AIQuotaWindow(
             id: "primary",
@@ -179,11 +187,55 @@ public enum AIQuotaParsing {
             usedFraction: tightest.usedFraction,
             resetsAt: tightest.resetsAt
         )]
-        for window in windows where window.title != tightest.title || window.resetsAt != tightest.resetsAt {
+        for window in windows where window.title != tightest.title {
             guard ordered.count < 4 else { break }
             ordered.append(window)
         }
         return ordered
+    }
+
+    /// 解析官方 `agy usage --json` 输出的分组额度窗口。
+    public static func antigravity(_ data: Data) -> [AIQuotaWindow]? {
+        guard let json = object(data) else { return nil }
+        if let status = json["status"] as? String, status.uppercased() != "SUCCESS" {
+            return nil
+        }
+        guard let command = json["command"] as? [String: Any],
+              let payload = command["data"] as? [String: Any],
+              let groups = payload["groups"] as? [[String: Any]] else { return nil }
+        var windows: [AIQuotaWindow] = []
+        for (groupIndex, group) in groups.prefix(4).enumerated() {
+            let groupTitle = antigravityGroupName(group["name"])
+            guard let rawBuckets = group["buckets"] as? [[String: Any]] else { continue }
+            let sortedBuckets = rawBuckets.enumerated().sorted { lhs, rhs in
+                let lhsRank = antigravityWindowRank(lhs.element["window"])
+                let rhsRank = antigravityWindowRank(rhs.element["window"])
+                if lhsRank != rhsRank { return lhsRank < rhsRank }
+                return lhs.offset < rhs.offset
+            }
+            for (bucketIndex, bucket) in sortedBuckets.map(\.element).prefix(2).enumerated() {
+                guard let remaining = fraction(bucket["remaining_fraction"]) else { continue }
+                let windowLabel = antigravityWindowLabel(bucket["window"], fallback: bucket["name"])
+                let title: String
+                if let groupTitle, let windowLabel {
+                    title = "\(groupTitle) · \(windowLabel)"
+                } else if let groupTitle {
+                    title = groupTitle
+                } else if let windowLabel {
+                    title = windowLabel
+                } else {
+                    continue
+                }
+                let id = shortToken(bucket["id"]) ?? "agy-\(groupIndex)-\(bucketIndex)"
+                windows.append(AIQuotaWindow(
+                    id: id,
+                    title: title,
+                    usedFraction: 1 - remaining,
+                    resetsAt: date(bucket["reset_time"])
+                ))
+            }
+        }
+        return windows.isEmpty ? nil : Array(windows.prefix(6))
     }
 
     public static func muse(_ data: Data) -> (plan: String?, windows: [AIQuotaWindow])? {
@@ -322,10 +374,15 @@ public enum AIQuotaParsing {
         }
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: text) { return date }
+        if let date = fractional.date(from: text) {
+            return date.timeIntervalSince1970 > 1_000_000_000 ? date : nil
+        }
         let plain = ISO8601DateFormatter()
         plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: text)
+        guard let date = plain.date(from: text), date.timeIntervalSince1970 > 1_000_000_000 else {
+            return nil
+        }
+        return date
     }
 
     private static func object(_ data: Data) -> [String: Any]? {
@@ -365,7 +422,7 @@ public enum AIQuotaParsing {
     private static func publicNote(_ value: Any?) -> String? {
         guard let text = value as? String else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count <= 140, !trimmed.contains("@"), !trimmed.contains("\n"),
+        guard !trimmed.isEmpty, trimmed.count <= 140, !trimmed.contains("@"), !trimmed.contains("\n"),
               !trimmed.contains("sk-"), !trimmed.contains("eyJ") else { return nil }
         return trimmed
     }
@@ -388,7 +445,10 @@ public enum AIQuotaParsing {
             "gemini-3.0-flash": "3.0 Flash",
             "gemini-3.1-pro": "3.1 Pro",
             "gemini-3.1-flash": "3.1 Flash",
-            "gemini-3.1-flash-lite": "3.1 Flash Lite"
+            "gemini-3.1-flash-lite": "3.1 Flash Lite",
+            "gemini-3.5-pro": "3.5 Pro",
+            "gemini-3.5-flash": "3.5 Flash",
+            "gemini-3.5-flash-lite": "3.5 Flash Lite"
         ]
         if let name = known[trimmed] { return name }
         var name = trimmed
@@ -401,6 +461,45 @@ public enum AIQuotaParsing {
         }
         let title = words.joined(separator: " ")
         return title.isEmpty ? nil : title
+    }
+
+    private static func antigravityGroupName(_ value: Any?) -> String? {
+        guard let text = publicNote(value) else { return nil }
+        let lower = text.lowercased()
+        if lower == "gemini models" { return "Gemini" }
+        if lower == "claude and gpt models" { return "Claude / GPT" }
+        var cleaned = text
+        for suffix in [" Models", " models"] where cleaned.hasSuffix(suffix) {
+            cleaned = String(cleaned.dropLast(suffix.count))
+        }
+        let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func antigravityWindowRank(_ value: Any?) -> Int {
+        guard let text = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return 2
+        }
+        if text == "5h" || text.contains("hour") { return 0 }
+        if text == "weekly" || text.contains("week") { return 1 }
+        return 2
+    }
+
+    private static func antigravityWindowLabel(_ value: Any?, fallback: Any?) -> String? {
+        if let raw = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty {
+            if raw == "5h" { return "5h" }
+            if raw == "weekly" { return "Weekly" }
+            if raw == "daily" { return "Daily" }
+            if raw == "monthly" { return "Monthly" }
+            return raw.prefix(1).uppercased() + raw.dropFirst()
+        }
+        if let fallback = publicNote(fallback) {
+            let lower = fallback.lowercased()
+            if lower.contains("five hour") || lower.contains("5-hour") || lower.contains("5h") { return "5h" }
+            if lower.contains("weekly") { return "Weekly" }
+            return fallback
+        }
+        return nil
     }
 
     private static func spacedName(_ raw: String) -> String {

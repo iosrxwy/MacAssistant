@@ -112,6 +112,7 @@ struct DesktopIconView: View {
                 Label(L("desktopicon.refresh"), systemImage: "arrow.clockwise")
             }
             .disabled(busy)
+            .softActionButtonStyle(.secondary)
         }
         .task {
             reloadBrowser()
@@ -129,21 +130,14 @@ struct DesktopIconView: View {
     private var statusCard: some View {
         Group {
             if !statusText.isEmpty {
-                Card {
-                    HStack(alignment: .top, spacing: 10) {
-                        if busy { ProgressView().controlSize(.small) }
-                        StatusBadge(ok: statusOK)
-                        Text(statusText)
-                            .font(.footnote)
-                            .textSelection(.enabled)
-                        Spacer(minLength: 8)
-                        Button {
-                            statusText = ""
-                            statusOK = nil
-                        } label: {
-                            Image(systemName: "xmark")
-                        }
-                        .buttonStyle(.borderless)
+                let tint: Color = statusOK == false ? .red : (statusOK == true ? .green : .appAccent)
+                let icon = statusOK == false ? "exclamationmark.triangle.fill" : (statusOK == true ? "checkmark.circle.fill" : "info.circle.fill")
+                NoticeBanner(text: statusText, icon: icon, tint: tint) {
+                    statusText = ""
+                    statusOK = nil
+                } accessory: {
+                    if busy {
+                        ProgressView().controlSize(.small)
                     }
                 }
                 .accessibilityIdentifier("desktopicon.status")
@@ -202,6 +196,7 @@ struct DesktopIconView: View {
                         Label(L("desktopicon.apply"), systemImage: "paintbrush.pointed")
                     }
                     .disabled(!canApply)
+                    .softActionButtonStyle(.prominent)
                     .accessibilityIdentifier("desktopicon.apply")
 
                     Button {
@@ -210,6 +205,7 @@ struct DesktopIconView: View {
                         Label(L("desktopicon.alias"), systemImage: "arrow.up.doc")
                     }
                     .disabled(!canMakeAlias)
+                    .softActionButtonStyle(.secondary)
                     .help(L("desktopicon.alias.help"))
 
                     Button {
@@ -218,6 +214,7 @@ struct DesktopIconView: View {
                         Label(L("desktopicon.restore"), systemImage: "arrow.uturn.backward")
                     }
                     .disabled(!canRestore)
+                    .softActionButtonStyle(.secondary)
 
                     Button {
                         refreshDock()
@@ -225,6 +222,7 @@ struct DesktopIconView: View {
                         Label(L("desktopicon.refreshDock"), systemImage: "macwindow")
                     }
                     .disabled(busy)
+                    .softActionButtonStyle(.secondary)
                     .help(L("desktopicon.refreshDock.help"))
 
                     if let target {
@@ -532,8 +530,9 @@ struct DesktopIconView: View {
                     .frame(maxWidth: 360)
                 }
 
-                HStack {
+                HStack(spacing: 8) {
                     ForEach(BrowserSource.allCases) { source in
+                        let active = browser == source
                         Button {
                             if source == .folder {
                                 pickBrowserFolder()
@@ -542,17 +541,28 @@ struct DesktopIconView: View {
                             }
                         } label: {
                             Text(source.title)
+                                .font(.caption.weight(active ? .semibold : .medium))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
                         }
-                        .buttonStyle(.bordered)
-                        .tint(browser == source ? Color.appAccent : Color.secondary)
+                        .buttonStyle(.plain)
+                        .insetSurfaceBackground(
+                            Capsule(),
+                            legacyFill: active ? Color.appAccent.opacity(0.16) : Color.primary.opacity(0.05),
+                            glassFill: AnyShapeStyle(active ? Color.appAccent.opacity(0.20) : Color.primary.opacity(0.06)),
+                            stroke: active ? Color.appAccent.opacity(0.42) : Color.primary.opacity(0.08)
+                        )
+                        .foregroundStyle(active ? Color.appAccent : Color.primary)
                     }
                     if browser == .folder, let folderRoot {
                         PathBadge(url: folderRoot)
                     }
                 }
 
-                TextField(L("desktopicon.search"), text: $query)
-                    .textFieldStyle(.soft)
+                SoftSearchField(
+                    placeholder: L("desktopicon.search"),
+                    text: $query
+                )
 
                 if listingDenied {
                     Text(L("desktopicon.listing.denied"))
@@ -658,16 +668,16 @@ struct DesktopIconView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, minHeight: 148)
-        .foregroundStyle(targeted ? Color.accentColor : .primary)
+        .foregroundStyle(targeted ? Color.appAccent : .primary)
         .contentShape(Rectangle())
         .insetSurfaceBackground(
-            RoundedRectangle(cornerRadius: 12),
+            RoundedRectangle(cornerRadius: 12, style: .continuous),
             legacyFill: Color.primary.opacity(targeted ? 0.10 : 0.04)
         )
         .overlay {
-            RoundedRectangle(cornerRadius: 12)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(
-                    targeted ? Color.accentColor : Color.secondary.opacity(0.35),
+                    targeted ? Color.appAccent : Color.secondary.opacity(0.35),
                     style: StrokeStyle(lineWidth: 1.5, dash: [7])
                 )
         }

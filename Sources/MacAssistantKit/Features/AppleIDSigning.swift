@@ -441,12 +441,13 @@ public enum AppleIDSigningService {
         guard let password = AppleIDAccountStore.password(for: job.appleID) else {
             throw AppleIDSigningError.noAccount
         }
-        let ipa = try resolveIPA(for: job)
+        let resolved = try resolveIPA(for: job)
+        defer { resolved.stopAccess() }
         let devices = (try? ConnectedDeviceService.listDevices()) ?? []
         let device = devices.first { $0.udid.caseInsensitiveCompare(job.deviceUDID) == .orderedSame }
             ?? ConnectedDevice(udid: job.deviceUDID, name: job.deviceName)
         return try sign(AppleIDSignRequest(
-            ipaURL: ipa,
+            ipaURL: resolved.url,
             appleID: job.appleID,
             password: password,
             twoFactorCode: twoFactorCode,
@@ -469,7 +470,7 @@ public enum AppleIDSigningService {
             }
     }
 
-    private static func resolveIPA(for job: AppleIDRenewalJob) throws -> URL {
+    private static func resolveIPA(for job: AppleIDRenewalJob) throws -> (url: URL, stopAccess: () -> Void) {
         if let bookmark = job.ipaBookmark {
             var stale = false
             if let url = try? URL(
@@ -478,13 +479,18 @@ public enum AppleIDSigningService {
                 relativeTo: nil,
                 bookmarkDataIsStale: &stale
             ) {
-                _ = url.startAccessingSecurityScopedResource()
-                if FileManager.default.fileExists(atPath: url.path) { return url }
+                let accessed = url.startAccessingSecurityScopedResource()
+                if FileManager.default.fileExists(atPath: url.path) {
+                    return (url, {
+                        if accessed { url.stopAccessingSecurityScopedResource() }
+                    })
+                }
+                if accessed { url.stopAccessingSecurityScopedResource() }
             }
         }
         let url = URL(fileURLWithPath: job.ipaPath)
         guard FileManager.default.fileExists(atPath: url.path) else { throw AppleIDSigningError.noIPA }
-        return url
+        return (url, {})
     }
 
     private static func signWithXTool(

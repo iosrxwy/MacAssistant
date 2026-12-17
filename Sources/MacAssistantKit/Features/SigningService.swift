@@ -176,7 +176,7 @@ public enum SigningService {
         var exported: CFData?
         let status = SecItemExport(
             reference,
-            SecExternalFormat(rawValue: 12)!, // kSecFormatPKCS12
+            .formatPKCS12,
             [],
             &parameters,
             &exported
@@ -522,23 +522,22 @@ public enum SigningService {
         guard let expectedTeam = profile.teamID, !expectedTeam.isEmpty else {
             throw SigningError.profileParse(L("signing.profileParse.missingTeamIdentifier"))
         }
-        let identityTeam = identityName.range(
-            of: #"\(([A-Z0-9]{5,})\)\s*$"#,
-            options: .regularExpression
-        ).map { range in
-            String(identityName[range]).dropFirst().dropLast()
-                .trimmingCharacters(in: .whitespaces)
-        } ?? ""
+        let identityTeam = teamID(fromIdentityName: identityName) ?? ""
         guard identityTeam == expectedTeam else {
-            throw SigningError.teamMismatch(expected: expectedTeam, actual: String(identityTeam))
+            throw SigningError.teamMismatch(expected: expectedTeam, actual: identityTeam)
         }
         guard let appID = profile.appID, let dot = appID.firstIndex(of: ".") else {
             throw SigningError.profileParse(L("signing.profileParse.missingApplicationIdentifier"))
         }
         let allowedBundle = String(appID[appID.index(after: dot)...])
-        let matches = allowedBundle.hasSuffix(".*")
-            ? bundleID.hasPrefix(String(allowedBundle.dropLast()))
-            : bundleID == allowedBundle
+        let matches: Bool
+        if allowedBundle == "*" {
+            matches = true
+        } else if allowedBundle.hasSuffix(".*") {
+            matches = bundleID.hasPrefix(String(allowedBundle.dropLast()))
+        } else {
+            matches = bundleID == allowedBundle
+        }
         guard matches else {
             throw SigningError.bundleIDMismatch(profile: appID, bundleID: bundleID)
         }
@@ -699,25 +698,26 @@ public enum SigningService {
         for dir in FileSystemHelper.allFiles(in: app, where: { $0.lastPathComponent == "_CodeSignature" && FileSystemHelper.isDirectory($0) }) {
             try FileManager.default.removeItem(at: dir)
         }
-        let rootSignature = app.appendingPathComponent("_CodeSignature")
+        let contentsRoot = FileSystemHelper.isDirectory(app.appendingPathComponent("Contents"))
+            ? app.appendingPathComponent("Contents")
+            : app
+        let rootSignature = contentsRoot.appendingPathComponent("_CodeSignature")
         if FileManager.default.fileExists(atPath: rootSignature.path) {
             try FileManager.default.removeItem(at: rootSignature)
         }
 
         // 装描述文件
-        let embedded = app.appendingPathComponent("embedded.mobileprovision")
+        let embeddedName = contentsRoot == app ? "embedded.mobileprovision" : "embedded.provisionprofile"
+        let embedded = contentsRoot.appendingPathComponent(embeddedName)
         if FileManager.default.fileExists(atPath: embedded.path) {
             try FileManager.default.removeItem(at: embedded)
         }
         try FileManager.default.copyItem(at: options.profileURL, to: embedded)
         log.append(L("signing.log.embeddedWritten"))
 
-        // 可选改 bundle id
+        // 可选改 bundle id（使用进程内 PropertyListSerialization，避免 PlistBuddy 命令拼接并兼容 macOS Contents/Info.plist）
         if let bid = options.overrideBundleID {
-            guard ExternalTool.plistBuddy.isAvailable else { throw SigningError.toolMissing("PlistBuddy") }
-            let update = try ExternalTool.plistBuddy.run(["-c", "Set :CFBundleIdentifier \(bid)",
-                                                          app.appendingPathComponent("Info.plist").path])
-            try requireSuccess(update, step: L("signing.step.updateBundleID"))
+            try updateInfoPlist(in: app, values: ["CFBundleIdentifier": bid])
             log.append(L("signing.log.bundleIDSet", bid))
         }
 
@@ -1023,7 +1023,9 @@ public enum SigningService {
 
     @discardableResult
     static func codesign(identity: SigningIdentity, fileAt url: URL, entitlements: URL?) throws -> CommandResult {
-        var args = ["-f", "-s", identity.name]
+        // 优先用 SHA-1 指纹（identity.id），避免钥匙串存在同名续期证书时 codesign 报 ambiguous。
+        let signer = identity.id.isEmpty ? identity.name : identity.id
+        var args = ["-f", "-s", signer]
         if let entitlements { args += ["--entitlements", entitlements.path] }
         args.append(url.path)
         return try ExternalTool.codesign.run(args)
@@ -1246,15 +1248,9 @@ public enum SigningService {
         guard let expectedTeam = profile.teamID, !expectedTeam.isEmpty else {
             throw SigningError.profileParse(L("signing.profileParse.missingTeamIdentifier"))
         }
-        let identityTeam = identityName.range(
-            of: #"\(([A-Z0-9]{5,})\)\s*$"#,
-            options: .regularExpression
-        ).map { range in
-            String(identityName[range]).dropFirst().dropLast()
-                .trimmingCharacters(in: .whitespaces)
-        } ?? ""
+        let identityTeam = teamID(fromIdentityName: identityName) ?? ""
         if !identityTeam.isEmpty, identityTeam != expectedTeam {
-            throw SigningError.teamMismatch(expected: expectedTeam, actual: String(identityTeam))
+            throw SigningError.teamMismatch(expected: expectedTeam, actual: identityTeam)
         }
     }
 

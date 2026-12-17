@@ -187,7 +187,12 @@ struct DylibView: View {
                             acceptExtractSources(urls)
                         }
                         if !extractSources.isEmpty {
-                            Button(L("dylibview.extract")) { extract(extractSources) }.disabled(extractBusy)
+                            Button(L("dylibview.extract")) { extract(extractSources) }
+                                .softActionButtonStyle(.prominent)
+                                .disabled(extractBusy)
+                            Button(L("tweaktab.clear")) { extractSources = [] }
+                                .softActionButtonStyle(.secondary)
+                                .disabled(extractBusy)
                         }
                         Spacer()
                     }

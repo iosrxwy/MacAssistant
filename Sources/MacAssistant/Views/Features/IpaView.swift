@@ -129,7 +129,7 @@ struct IpaView: View {
 
                 Group {
                     switch tab {
-                    case .transfer: IpaTransferTab()
+                    case .transfer: IpaTransferTab(workspace: workspace)
                     case .tweak: TweakInjectionContainer(job: injectionJob, workspace: workspace)
                     case .slim: SlimTab()
                     case .headers: ClassDumpTab(session: classDumpSession)
@@ -313,7 +313,7 @@ struct InjectDylibTab: View {
                         }
                         .frame(minWidth: IpaLayout.navigationButtonWidth)
                     }
-                    .glassActionButtonStyle()
+                    .softActionButtonStyle(.secondary)
                     .disabled(step == Step.allCases.first || busy || job.running)
 
                     Spacer(minLength: 16)
@@ -327,7 +327,7 @@ struct InjectDylibTab: View {
                         }
                         .frame(minWidth: IpaLayout.navigationButtonWidth)
                     }
-                    .glassActionButtonStyle(prominent: true)
+                    .softActionButtonStyle(.prominent)
                     .disabled(step == Step.allCases.last || busy || job.running)
                 }
                 .controlSize(.large)
@@ -431,14 +431,14 @@ struct InjectDylibTab: View {
             VStack(alignment: .leading, spacing: IpaLayout.formSpacing) {
                 Text(L("ipaview.section.payloads")).font(.headline)
                 HStack {
-                    IpaMultiFilePickerButton(
+                    MultiFilePickerButton(
                         title: L("ipaview.addDylibs"),
                         systemImage: "syringe",
                         types: [.dylibFile, .debPackage, .item]
                     ) { urls in
                         addPayloads(urls)
                     }
-                    IpaMultiFilePickerButton(
+                    MultiFilePickerButton(
                         title: L("ipaview.addResources"),
                         systemImage: "folder.badge.plus",
                         types: [.item]
@@ -721,7 +721,7 @@ struct InjectDylibTab: View {
                 Text(L("workbench.recipe.minimumOS.note"))
                     .font(.caption).foregroundStyle(.secondary)
                 TextField(L("ipaview.outputName"), text: $outputName).textFieldStyle(.soft)
-                IpaMultiFilePickerButton(
+                MultiFilePickerButton(
                     title: L("ipaview.replaceIcon"),
                     systemImage: "photo",
                     types: inputMode == .ipa ? [.png] : [.png, .icns]
@@ -777,7 +777,7 @@ struct InjectDylibTab: View {
             VStack(alignment: .leading, spacing: IpaLayout.formSpacing) {
                 Text(L("ipaview.section.signing")).font(.headline)
                 Picker(L("ipaview.signMethod"), selection: $signMethod) {
-                    ForEach(SignMethod.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    ForEach(SignMethod.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
                 .frame(maxWidth: 320)
                 if inputMode == .ipa {
@@ -816,7 +816,7 @@ struct InjectDylibTab: View {
                 Label(busy ? L("ipaview.running") : L("ipaview.executeDirectly"), systemImage: "syringe.fill")
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
+            .softActionButtonStyle(.prominent)
             .controlSize(.large)
             .disabled(busy || job.running || inputURL == nil || dylibs.isEmpty)
         }
@@ -1232,66 +1232,6 @@ private struct StepRail: View {
         }
         .frame(width: 18, height: 18)
         .accessibilityHidden(true)
-    }
-}
-
-private struct AdaptiveSegmentedPicker<SelectionValue: Hashable, Content: View>: View {
-    let title: String
-    @Binding var selection: SelectionValue
-    let minimumSegmentedWidth: CGFloat
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 0) {
-                Picker(title, selection: $selection) {
-                    content()
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                Spacer(minLength: 0)
-            }
-            .frame(minWidth: minimumSegmentedWidth, maxWidth: .infinity)
-
-            HStack(spacing: 0) {
-                Picker(title, selection: $selection) {
-                    content()
-                }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .fixedSize(horizontal: true, vertical: false)
-                Spacer(minLength: 0)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityLabel(title)
-    }
-}
-
-private struct IpaMultiFilePickerButton: View {
-    let title: String
-    let systemImage: String
-    let types: [UTType]
-    let onPick: ([URL]) -> Void
-    @State private var presented = false
-
-    var body: some View {
-        Button {
-            presented = true
-        } label: {
-            Label(title, systemImage: systemImage)
-        }
-        .fileImporter(
-            isPresented: $presented,
-            allowedContentTypes: types,
-            allowsMultipleSelection: true
-        ) { result in
-            guard case let .success(urls) = result else { return }
-            FileSystemHelper.withSecurityScopedAccess(to: urls) {
-                onPick(urls)
-            }
-        }
-        .filePickerDrop(multiple: true, onPick: onPick)
     }
 }
 

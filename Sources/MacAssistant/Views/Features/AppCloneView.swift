@@ -116,7 +116,9 @@ struct AppCloneView: View {
     private var emptyCard: some View {
         Card {
             VStack(spacing: 8) {
-                Image(systemName: "app.dashed").font(.title)
+                Image(systemName: "app.dashed")
+                    .font(.title)
+                    .foregroundStyle(dropTargeted ? Color.appAccent : .secondary)
                 Text(L("appcloneview.noSelection")).font(.headline)
                 Text(L("appcloneview.noSelectionDetail"))
                     .font(.caption)
@@ -124,6 +126,12 @@ struct AppCloneView: View {
             }
             .frame(maxWidth: .infinity, minHeight: 220)
             .fileURLDropTarget(isTargeted: $dropTargeted, onDrop: selectDropped)
+        }
+        .overlay {
+            if dropTargeted {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(Color.appAccent, style: StrokeStyle(lineWidth: 2, dash: [7]))
+            }
         }
     }
 
@@ -150,9 +158,15 @@ struct AppCloneView: View {
                         }
                         HStack(spacing: 8) {
                             Button(L("appcloneview.open")) { open(source, newInstance: false) }
+                                .softActionButtonStyle(.secondary)
+                                .controlSize(.small)
                             Button(L("appcloneview.newInstance")) { open(source, newInstance: true) }
+                                .softActionButtonStyle(.secondary)
+                                .controlSize(.small)
                                 .help(L("appcloneview.newInstance.help"))
                             Button(L("appcloneview.reveal")) { revealInFinder(source) }
+                                .softActionButtonStyle(.secondary)
+                                .controlSize(.small)
                             Spacer(minLength: 0)
                         }
                         Text(L("appcloneview.newInstance.hint"))
@@ -164,10 +178,11 @@ struct AppCloneView: View {
                 }
 
                 if !probeError.isEmpty {
-                    Text(probeError).font(.caption).foregroundStyle(.red)
+                    NoticeBanner(text: probeError, icon: "exclamationmark.triangle.fill", tint: .red)
                 }
 
                 if probe != nil {
+                    Divider().opacity(0.45)
                     Text(L("appcloneview.create.title")).font(.headline)
                     formFields
                     HStack {
@@ -179,31 +194,61 @@ struct AppCloneView: View {
                                 systemImage: "rectangle.badge.plus"
                             )
                         }
-                        .buttonStyle(.borderedProminent)
+                        .softActionButtonStyle(.prominent)
                         .disabled(!canCreate)
                         if let statusOK {
                             StatusBadge(ok: statusOK)
                         }
                     }
                     if !statusText.isEmpty {
-                        Text(statusText)
-                            .font(.caption)
-                            .foregroundStyle(statusOK == false ? Color.red : Color.secondary)
-                            .textSelection(.enabled)
+                        NoticeBanner(
+                            text: statusText,
+                            icon: statusOK == false ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                            tint: statusOK == false ? .red : .green
+                        ) {
+                            statusText = ""
+                            statusOK = nil
+                        }
                     }
                 }
+            }
+        }
+        .overlay {
+            if dropTargeted {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(Color.appAccent, style: StrokeStyle(lineWidth: 2, dash: [7]))
             }
         }
     }
 
     private var formFields: some View {
         VStack(alignment: .leading, spacing: 10) {
-            TextField(L("appcloneview.name"), text: $cloneName)
-                .textFieldStyle(.soft)
-            TextField(L("appcloneview.displayName"), text: $displayName)
-                .textFieldStyle(.soft)
-            TextField(L("appcloneview.bundleID"), text: $bundleID)
-                .textFieldStyle(.soft)
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+                GridRow {
+                    Text(L("appcloneview.name"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 84, alignment: .trailing)
+                    TextField(L("appcloneview.name"), text: $cloneName)
+                        .textFieldStyle(.soft)
+                }
+                GridRow {
+                    Text(L("appcloneview.displayName"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 84, alignment: .trailing)
+                    TextField(L("appcloneview.displayName"), text: $displayName)
+                        .textFieldStyle(.soft)
+                }
+                GridRow {
+                    Text(L("appcloneview.bundleID"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 84, alignment: .trailing)
+                    TextField(L("appcloneview.bundleID"), text: $bundleID)
+                        .textFieldStyle(.soft)
+                }
+            }
             Picker(L("appcloneview.strategy"), selection: $strategy) {
                 ForEach(AppCloneStrategy.allCases, id: \.self) { item in
                     Text(item.label).tag(item)
@@ -317,16 +362,23 @@ struct AppCloneView: View {
                 }
             }
             Spacer(minLength: 8)
-            Button(L("appcloneview.open")) { open(record.cloneURL, newInstance: false) }
-                .disabled(!record.cloneExists)
-            Button(L("appcloneview.reveal")) { revealInFinder(record.cloneURL) }
-                .disabled(!record.cloneExists)
-            Button(L("appcloneview.update")) { update(record) }
-                .disabled(busy || !record.sourceExists)
-            Button(L("appcloneview.remove"), role: .destructive) {
-                pendingRemoval = record
+            HStack(spacing: 6) {
+                Button(L("appcloneview.open")) { open(record.cloneURL, newInstance: false) }
+                    .softActionButtonStyle(.secondary)
+                    .disabled(!record.cloneExists)
+                Button(L("appcloneview.reveal")) { revealInFinder(record.cloneURL) }
+                    .softActionButtonStyle(.secondary)
+                    .disabled(!record.cloneExists)
+                Button(L("appcloneview.update")) { update(record) }
+                    .softActionButtonStyle(.secondary)
+                    .disabled(busy || !record.sourceExists)
+                Button(L("appcloneview.remove"), role: .destructive) {
+                    pendingRemoval = record
+                }
+                .softActionButtonStyle(.destructive)
+                .disabled(busy)
             }
-            .disabled(busy)
+            .controlSize(.small)
         }
         .padding(.vertical, 4)
     }

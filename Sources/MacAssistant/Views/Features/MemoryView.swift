@@ -50,31 +50,31 @@ struct MemoryView: View {
             pressureSection
             processSection
             if !statusText.isEmpty {
-                Card {
-                    Text(statusText)
-                        .font(.footnote)
-                        .textSelection(.enabled)
-                        .accessibilityIdentifier("memory.status")
+                NoticeBanner(text: statusText, icon: "info.circle.fill", tint: .appAccent) {
+                    statusText = ""
                 }
+                .accessibilityIdentifier("memory.status")
             }
         } trailing: {
-            Toggle(isOn: $live) {
-                Label(L("dashboard.live"), systemImage: "dot.radiowaves.left.and.right")
+            HStack(spacing: 10) {
+                Toggle(isOn: $live) {
+                    Label(L("dashboard.live"), systemImage: "dot.radiowaves.left.and.right")
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .help(L("memoryview.live.help"))
+                .accessibilityIdentifier("memory.live")
+
+                Button {
+                    Task { await refresh(markBusy: true, force: true) }
+                } label: {
+                    Label(L("memoryview.refresh"), systemImage: "arrow.clockwise")
+                }
+                .keyboardShortcut("r", modifiers: [.command])
+                .disabled(busy)
+                .softActionButtonStyle(.secondary)
+                .accessibilityIdentifier("memory.refresh")
             }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .help(L("memoryview.live.help"))
-            .accessibilityIdentifier("memory.live")
-        }
-        .toolbar {
-            Button {
-                Task { await refresh(markBusy: true, force: true) }
-            } label: {
-                Label(L("memoryview.refresh"), systemImage: "arrow.clockwise")
-            }
-            .keyboardShortcut("r", modifiers: [.command])
-            .disabled(busy)
-            .accessibilityIdentifier("memory.refresh")
         }
         .task(id: live) {
             if !live {
@@ -179,6 +179,8 @@ struct MemoryView: View {
                     } label: {
                         Label(L("memoryview.showTopProcess"), systemImage: "list.number")
                     }
+                    .softActionButtonStyle(.secondary)
+                    .controlSize(.small)
                     .disabled(busy || processes.isEmpty)
                     .accessibilityHint(L("memoryview.showTopProcess.hint"))
                     .accessibilityIdentifier("memory.quickRelease")
@@ -195,6 +197,8 @@ struct MemoryView: View {
                         } label: {
                             Label(L("memoryview.runPurge"), systemImage: "externaldrive.badge.xmark")
                         }
+                        .softActionButtonStyle(.destructive)
+                        .controlSize(.small)
                         .disabled(busy || !MemoryService.purgeAvailable)
                         .accessibilityIdentifier("memory.developerPurge")
                     }
@@ -220,11 +224,13 @@ struct MemoryView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     Spacer()
-                    TextField(L("memoryview.search"), text: $query)
-                        .textFieldStyle(.soft)
-                        .frame(width: 220)
-                        .accessibilityLabel(L("memoryview.search.accessibility"))
-                        .accessibilityIdentifier("memory.search")
+                    SoftSearchField(
+                        placeholder: L("memoryview.search"),
+                        text: $query
+                    )
+                    .frame(width: 240)
+                    .accessibilityLabel(L("memoryview.search.accessibility"))
+                    .accessibilityIdentifier("memory.search")
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 14)
@@ -262,16 +268,18 @@ struct MemoryView: View {
                 .frame(minHeight: 270, idealHeight: 360)
                 .accessibilityIdentifier("memory.processList")
             }
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
     }
 
     private var processActions: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Button {
                 openDetail()
             } label: {
                 Label(L("memoryview.detail"), systemImage: "info.circle")
             }
+            .softActionButtonStyle(.secondary)
             .disabled(selectedProcess == nil || detailLoading || busy)
             .help(L("memoryview.detail.help"))
             .accessibilityIdentifier("memory.detail")
@@ -280,6 +288,7 @@ struct MemoryView: View {
             } label: {
                 Label(L("memoryview.front"), systemImage: "macwindow.on.rectangle")
             }
+            .softActionButtonStyle(.secondary)
             .disabled(selectedProcess == nil || busy)
             .help(L("memoryview.front.help"))
             .accessibilityIdentifier("memory.front")
@@ -288,6 +297,7 @@ struct MemoryView: View {
             } label: {
                 Label(L("memoryview.sample"), systemImage: "waveform.path.ecg")
             }
+            .softActionButtonStyle(.secondary)
             .disabled(selectedProcess == nil || sampling || busy)
             .help(L("memoryview.sample.help"))
             .accessibilityIdentifier("memory.sample")
@@ -310,22 +320,25 @@ struct MemoryView: View {
                     statusText = error.localizedDescription
                 }
             }
+            .softActionButtonStyle(.secondary)
             .disabled(selectedProcess == nil || busy)
             .help(selectedProcess?.isStopped == true ? L("memoryview.resume.hint") : L("memoryview.freeze.hint"))
             .accessibilityHint(selectedProcess?.isStopped == true ? L("memoryview.resume.hint") : L("memoryview.freeze.hint"))
             .accessibilityIdentifier(selectedProcess?.isStopped == true ? "memory.resume" : "memory.freeze")
-            Button(L("memoryview.quit")) {
+            Button(L("memoryview.quit"), role: .destructive) {
                 if let selectedProcess {
                     pendingSignal = PendingSignal(process: selectedProcess, signal: .terminate)
                 }
             }
+            .softActionButtonStyle(.secondary)
             .disabled(selectedProcess == nil || busy)
             .accessibilityHint(L("memoryview.quit.hint"))
-            Button(L("memoryview.forceQuit")) {
+            Button(L("memoryview.forceQuit"), role: .destructive) {
                 if let selectedProcess {
                     pendingSignal = PendingSignal(process: selectedProcess, signal: .kill)
                 }
             }
+            .softActionButtonStyle(.destructive)
             .disabled(selectedProcess == nil || busy)
             .accessibilityHint(L("memoryview.forceQuit.hint"))
         }
@@ -349,7 +362,7 @@ struct MemoryView: View {
         } label: {
             Text(title)
                 .font(.caption.weight(sort == kind ? .semibold : .regular))
-                .foregroundStyle(sort == kind ? Color.accentColor : Color.secondary)
+                .foregroundStyle(sort == kind ? Color.appAccent : Color.secondary)
         }
         .buttonStyle(.borderless)
         .help(help ?? title)
@@ -864,7 +877,12 @@ private struct ProcessMemoryRow: View {
             .foregroundStyle(color)
             .padding(.horizontal, 5)
             .padding(.vertical, 1)
-            .background(color.opacity(0.15), in: Capsule())
+            .insetSurfaceBackground(
+                Capsule(),
+                legacyFill: color.opacity(0.15),
+                glassFill: AnyShapeStyle(color.opacity(0.22)),
+                stroke: color.opacity(0.30)
+            )
     }
 }
 
@@ -1052,12 +1070,7 @@ private struct ProcessSampleSheet: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            ScrollView {
-                Text(result.text)
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            ConsoleView(text: result.text, minHeight: 420)
         }
         .padding(20)
         .frame(width: 760, height: 560)

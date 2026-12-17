@@ -33,6 +33,7 @@ struct DashboardView: View {
             } label: {
                 Label(L("dashboard.refresh"), systemImage: "arrow.clockwise")
             }
+            .softActionButtonStyle(.secondary)
         }
         .task(id: live) {
             apply(tick())
@@ -91,50 +92,79 @@ struct DashboardView: View {
                         pressure: snapshot.memoryPressure
                     )
                 }
-                usageBar(
-                    title: L("dashboard.disk"),
-                    fraction: snapshot.diskUsedFraction,
-                    text: snapshot.diskUsedText,
-                    tint: .purple,
-                    sparkline: history.map(\.diskFraction),
-                    footnote: snapshot.diskPurgeableBytes > 0
-                        ? L("dashboard.disk.purgeable", snapshot.diskPurgeableText)
-                        : nil
-                )
+                DashboardJumpButton(
+                    workspace: workspace,
+                    destination: .diskSpace,
+                    identifier: "dashboard.link.diskspace.usage",
+                    accessibilityTitle: L("dashboard.disk"),
+                    accessibilityValueText: snapshot.diskUsedText
+                ) {
+                    usageBar(
+                        title: L("dashboard.disk"),
+                        fraction: snapshot.diskUsedFraction,
+                        text: snapshot.diskUsedText,
+                        tint: .purple,
+                        sparkline: history.map(\.diskFraction),
+                        footnote: snapshot.diskPurgeableBytes > 0
+                            ? L("dashboard.disk.purgeable", snapshot.diskPurgeableText)
+                            : nil
+                    )
+                }
 
                 if snapshot.battery.level != nil || snapshot.battery.state != nil {
-                    usageBar(
-                        title: L("dashboard.battery"),
-                        fraction: snapshot.battery.level ?? 0,
-                        text: snapshot.battery.shortText,
-                        tint: (snapshot.battery.level ?? 1) < 0.2 ? .red : .green,
-                        footnote: snapshot.battery.detailText.isEmpty ? nil : snapshot.battery.detailText
-                    )
+                    DashboardJumpButton(
+                        workspace: workspace,
+                        destination: .battery,
+                        identifier: "dashboard.link.battery.usage",
+                        accessibilityTitle: L("dashboard.battery"),
+                        accessibilityValueText: snapshot.battery.shortText
+                    ) {
+                        usageBar(
+                            title: L("dashboard.battery"),
+                            fraction: snapshot.battery.level ?? 0,
+                            text: snapshot.battery.shortText,
+                            tint: (snapshot.battery.level ?? 1) < 0.2 ? .red : .green,
+                            footnote: snapshot.battery.detailText.isEmpty ? nil : snapshot.battery.detailText
+                        )
+                    }
                 }
 
-                HStack {
-                    Label(L("dashboard.network"), systemImage: "arrow.up.arrow.down")
-                    Spacer()
-                    Text(
-                        L(
-                            "dashboard.network.rates",
-                            NetworkService.formatBytesPerSecond(networkRate.bytesInPerSecond),
-                            NetworkService.formatBytesPerSecond(networkRate.bytesOutPerSecond)
+                DashboardJumpButton(
+                    workspace: workspace,
+                    destination: .network,
+                    identifier: "dashboard.link.network.usage",
+                    accessibilityTitle: L("dashboard.network"),
+                    accessibilityValueText: L(
+                        "dashboard.network.rates",
+                        NetworkService.formatBytesPerSecond(networkRate.bytesInPerSecond),
+                        NetworkService.formatBytesPerSecond(networkRate.bytesOutPerSecond)
+                    )
+                ) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Label(L("dashboard.network"), systemImage: "arrow.up.arrow.down")
+                            Spacer()
+                            Text(
+                                L(
+                                    "dashboard.network.rates",
+                                    NetworkService.formatBytesPerSecond(networkRate.bytesInPerSecond),
+                                    NetworkService.formatBytesPerSecond(networkRate.bytesOutPerSecond)
+                                )
+                            )
+                            .font(.caption.monospacedDigit())
+                        }
+                        .font(.subheadline.weight(.medium))
+                        Text(
+                            L(
+                                "dashboard.network.session",
+                                FileSystemHelper.humanReadableSize(Int64(clamping: networkRate.sessionBytesIn)),
+                                FileSystemHelper.humanReadableSize(Int64(clamping: networkRate.sessionBytesOut))
+                            )
                         )
-                    )
-                    .font(.caption.monospacedDigit())
-                    .textSelection(.enabled)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
                 }
-                .font(.subheadline.weight(.medium))
-                Text(
-                    L(
-                        "dashboard.network.session",
-                        FileSystemHelper.humanReadableSize(Int64(clamping: networkRate.sessionBytesIn)),
-                        FileSystemHelper.humanReadableSize(Int64(clamping: networkRate.sessionBytesOut))
-                    )
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
             }
         }
     }

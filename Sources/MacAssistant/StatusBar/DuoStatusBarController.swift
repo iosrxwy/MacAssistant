@@ -50,6 +50,7 @@ final class DuoStatusBarController: NSObject, ObservableObject {
 
     func prepareForTermination() {
         panel.close()
+        stopMonitoring()
         actions.releaseTransient()
         DuoMenuBarItems.restoreForQuit()
     }
@@ -73,6 +74,7 @@ final class DuoStatusBarController: NSObject, ObservableObject {
     }
 
     func refresh() {
+        guard isEnabled || isPanelShown else { return }
         let next = DuoStatusReader.snapshot(path: pathFlags)
         if next != status {
             status = next
@@ -191,11 +193,30 @@ final class DuoStatusBarController: NSObject, ObservableObject {
             object: nil
         )
 
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+        let scheduled = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.refresh()
             }
         }
+        scheduled.tolerance = 0.5
+        timer = scheduled
+    }
+
+    private func stopMonitoring() {
+        guard monitoring else { return }
+        monitoring = false
+        timer?.invalidate()
+        timer = nil
+        chargeWatch?.invalidate()
+        chargeWatch = nil
+        pathMonitor.stop()
+        if let source = powerSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            powerSource = nil
+        }
+        NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        DistributedNotificationCenter.default().removeObserver(self)
     }
 
     /// 电源通知一到就重画。若这时还读不到正在充电，短轮询最多 8 秒，稳了就回到 2 秒定时器。

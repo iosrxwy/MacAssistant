@@ -12,6 +12,12 @@ public final class PrivilegedEnergySession {
         case failed
     }
 
+    public enum BatteryHelperOutcome: Equatable, Sendable {
+        case ok(String)
+        case cancelled
+        case failed
+    }
+
     private let lock = NSLock()
     private var launcher: Process?
     private var client: Int32 = -1
@@ -21,6 +27,13 @@ public final class PrivilegedEnergySession {
 
     private init() {}
 
+    /// 常驻 root 辅助进程当前是否已授权并在线。
+    public var isAuthorized: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isReady
+    }
+
     /// 改当前电源的能耗模式。0 自动，1 低电量，2 高电量。
     public func apply(onBattery: Bool, mode: Int) -> Outcome {
         lock.lock()
@@ -28,9 +41,50 @@ public final class PrivilegedEnergySession {
         guard let line = Self.commandLine(onBattery: onBattery, mode: mode) else {
             return .failed
         }
+        switch sendLocked(line, prompt: L("energy.auth.once")) {
+        case .ok:
+            return .applied
+        case .cancelled:
+            return .cancelled
+        case .failed:
+            return .failed
+        }
+    }
+
+    /// 执行电池充电控制白名单 SMC 指令（复用同一个常驻 root 辅助进程，只弹一次授权框）。
+    public func applyBatterySMC(_ command: String, prompt: String? = nil) -> BatteryHelperOutcome {
+        lock.lock()
+        defer { lock.unlock() }
+        guard Self.isAllowedBatterySMCCommand(command) else {
+            return .failed
+        }
+        return sendLocked(command, prompt: prompt ?? L("battery.auth.once"))
+    }
+
+    /// 仅在已授权时发指令（不会弹出系统授权框），用于退出/休眠时的清理恢复。
+    public func applyBatterySMCIfAuthorized(_ command: String) -> BatteryHelperOutcome {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isReady, Self.isAllowedBatterySMCCommand(command) else {
+            return .failed
+        }
+        return sendOnExistingSocketLocked(command)
+    }
+
+    /// 退出应用时关掉 root 辅助进程，避免它留在后台。
+    public func stop() {
+        lock.lock()
+        defer { lock.unlock() }
+        if client >= 0 {
+            _ = PrivilegedEnergyIO.writeLine(client, "quit")
+        }
+        invalidate()
+    }
+
+    private func sendLocked(_ line: String, prompt: String) -> BatteryHelperOutcome {
         if !isReady {
             invalidate()
-            switch openSession() {
+            switch openSession(prompt: prompt) {
             case .ready:
                 break
             case .cancelled:
@@ -40,32 +94,60 @@ public final class PrivilegedEnergySession {
                 return .failed
             }
         }
+        return sendOnExistingSocketLocked(line)
+    }
+
+    private func sendOnExistingSocketLocked(_ line: String) -> BatteryHelperOutcome {
         drainPipes()
         guard client >= 0, PrivilegedEnergyIO.writeLine(client, line) else {
             invalidate()
             return .failed
         }
         do {
-            switch try PrivilegedEnergyIO.readLine(client, timeout: 20) {
-            case "ok":
-                return .applied
-            case "no":
-                return .failed
-            default:
-                invalidate()
+            let reply = try PrivilegedEnergyIO.readLine(client, timeout: 20)
+            if reply == "ok" {
+                return .ok("")
+            }
+            if reply.hasPrefix("ok ") {
+                return .ok(String(reply.dropFirst(3)))
+            }
+            if reply == "no" {
                 return .failed
             }
+            invalidate()
+            return .failed
         } catch {
             invalidate()
             return .failed
         }
     }
 
-    /// 退出应用时关掉 root 辅助进程，避免它留在后台。
-    public func stop() {
-        lock.lock()
-        defer { lock.unlock() }
-        invalidate()
+    /// 电池 SMC 白名单，与 `MacAssistantEnergyHelper/main.c` 里的 `apply_smc_line` 一一对应。
+    public static func isAllowedBatterySMCCommand(_ command: String) -> Bool {
+        switch command {
+        case "smc probe",
+             "smc charge pause",
+             "smc charge resume",
+             "smc adapter disable",
+             "smc adapter enable",
+             "smc led auto",
+             "smc led off",
+             "smc led green",
+             "smc led amber",
+             "smc reset":
+            return true
+        default:
+            if command.hasPrefix("smc bclm ") {
+                let raw = String(command.dropFirst("smc bclm ".count))
+                guard !raw.isEmpty, raw.allSatisfy(\.isASCII), raw.allSatisfy(\.isNumber),
+                      let value = Int(raw), (20...100).contains(value)
+                else {
+                    return false
+                }
+                return true
+            }
+            return false
+        }
     }
 
     /// 和 `MacAssistantEnergyHelper` 里的 `strcmp` 是同一组指令。改文案时两边一起改。
@@ -119,7 +201,7 @@ public final class PrivilegedEnergySession {
         case failed
     }
 
-    private func openSession() -> Start {
+    private func openSession(prompt: String) -> Start {
         guard let helper = Self.helperPath(),
               let listener = PrivilegedEnergyIO.makeListener()
         else { return .failed }
@@ -130,7 +212,7 @@ public final class PrivilegedEnergySession {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", AdminRunner.makeScript(for: command, prompt: L("energy.auth.once"))]
+        process.arguments = ["-e", AdminRunner.makeScript(for: command, prompt: prompt)]
         let output = Pipe()
         let errors = Pipe()
         process.standardOutput = output
@@ -306,7 +388,7 @@ enum PrivilegedEnergyIO {
     static func readLine(_ fd: Int32, timeout: TimeInterval?) throws -> String {
         var data = Data()
         let deadline = timeout.map { Date().addingTimeInterval($0) }
-        while data.count <= 32 {
+        while data.count <= 256 {
             if let deadline {
                 let left = deadline.timeIntervalSinceNow
                 if left <= 0 { throw EnergyPipeError.timeout }

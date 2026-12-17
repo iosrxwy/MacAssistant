@@ -26,6 +26,7 @@ final class AIQuotaCenter: ObservableObject {
     private let status = AIQuotaStatusController()
     private let dock = DockQuotaOverlay()
     private var refreshTimer: Timer?
+    private var refreshTask: Task<Void, Never>?
     private var generation = 0
 
     private enum Keys {
@@ -63,6 +64,8 @@ final class AIQuotaCenter: ObservableObject {
         refreshTimer?.invalidate()
         refreshTimer = nil
         generation += 1
+        refreshTask?.cancel()
+        refreshTask = nil
         dock.stop()
         status.setVisible(false, snapshots: snapshots)
     }
@@ -72,15 +75,47 @@ final class AIQuotaCenter: ObservableObject {
         let ticket = generation
         refreshing = true
         status.render(snapshots, refreshing: true)
-        Task {
-            let loaded = await AIQuotaClient.load(interactiveKeychain: interactive)
-            guard ticket == self.generation else { return }
-            snapshots = loaded
-            refreshing = false
-            accessibilityTrusted = AXIsProcessTrusted()
-            status.render(snapshots, refreshing: false)
-            pushDock()
+        refreshTask?.cancel()
+        refreshTask = Task { @MainActor in
+            let stream = AIQuotaClient.load(interactiveKeychain: interactive)
+            for await snapshot in stream {
+                if Task.isCancelled || ticket != self.generation { break }
+                self.apply(snapshot)
+            }
+            guard !Task.isCancelled, ticket == self.generation else { return }
+            self.refreshing = false
+            self.accessibilityTrusted = AXIsProcessTrusted()
+            self.status.render(self.snapshots, refreshing: false)
+            self.pushDock()
         }
+    }
+
+    /// 一家返回就换上。网络抖动时留着上次读到的数字，不要把整行抹掉。
+    private func apply(_ incoming: AIQuotaSnapshot) {
+        if incoming.state == .loading,
+           snapshots.contains(where: { $0.id == incoming.id && $0.state == .ready && $0.headline != nil }) {
+            return
+        }
+        let show: Bool
+        if incoming.state == .ready {
+            show = !incoming.windows.isEmpty
+        } else {
+            show = incoming.state == .loading || incoming.state == .needsKeychain
+        }
+        var next = snapshots.filter { $0.id != incoming.id }
+        if show {
+            next.append(incoming)
+        } else if incoming.state == .failed || incoming.state == .unavailable,
+                  let previous = snapshots.first(where: {
+                      $0.id == incoming.id && $0.state == .ready && !$0.windows.isEmpty
+                  }) {
+            next.append(previous)
+        }
+        snapshots = AIQuotaProviderID.displayOrder.compactMap { id in
+            next.first { $0.id == id }
+        }
+        status.render(snapshots, refreshing: refreshing)
+        pushDock()
     }
 
     func requestAccessibility() {
@@ -378,6 +413,7 @@ final class DockQuotaOverlay {
         case .cursor: return NSColor(srgbRed: 0.45, green: 0.38, blue: 0.95, alpha: 1)
         case .codex: return NSColor(srgbRed: 0.18, green: 0.72, blue: 0.48, alpha: 1)
         case .gemini: return NSColor(srgbRed: 0.22, green: 0.48, blue: 0.96, alpha: 1)
+        case .antigravity: return NSColor(srgbRed: 0.16, green: 0.64, blue: 0.88, alpha: 1)
         case .claude: return NSColor(srgbRed: 0.86, green: 0.48, blue: 0.32, alpha: 1)
         case .grok: return NSColor(srgbRed: 0.20, green: 0.45, blue: 0.95, alpha: 1)
         case .grokBot: return NSColor(srgbRed: 0.95, green: 0.55, blue: 0.20, alpha: 1)

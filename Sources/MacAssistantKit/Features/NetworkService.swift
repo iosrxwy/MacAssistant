@@ -127,7 +127,9 @@ public enum NetworkService {
         interval: TimeInterval,
         sessionStart: [NetworkLinkCounter]
     ) -> NetworkRateSnapshot {
-        let names = Set(previous.map(\.name)).union(current.map(\.name))
+        let currentByName = Dictionary(uniqueKeysWithValues: current.map { ($0.name, $0) })
+        let previousByName = Dictionary(uniqueKeysWithValues: previous.map { ($0.name, $0) })
+        let startByName = Dictionary(uniqueKeysWithValues: sessionStart.map { ($0.name, $0) })
         let measuredInterval = interval >= 0.15 ? interval : nil
         var interfaces: [NetworkInterfaceRate] = []
         var totalIn: Double = 0
@@ -135,13 +137,15 @@ public enum NetworkService {
         var sessionIn: UInt64 = 0
         var sessionOut: UInt64 = 0
 
-        for name in names.sorted() {
-            let currentIn = current.first { $0.name == name }?.bytesIn ?? 0
-            let currentOut = current.first { $0.name == name }?.bytesOut ?? 0
-            let previousIn = previous.first { $0.name == name }?.bytesIn ?? currentIn
-            let previousOut = previous.first { $0.name == name }?.bytesOut ?? currentOut
-            let startIn = sessionStart.first { $0.name == name }?.bytesIn ?? currentIn
-            let startOut = sessionStart.first { $0.name == name }?.bytesOut ?? currentOut
+        // 仅统计当前仍存在的网卡；已断开网卡（如 VPN/热点）不再以 0 做 32 位回绕差值，避免产生 ~4.29GB 伪尖峰。
+        for name in currentByName.keys.sorted() {
+            guard let cur = currentByName[name] else { continue }
+            let currentIn = cur.bytesIn
+            let currentOut = cur.bytesOut
+            let previousIn = previousByName[name]?.bytesIn ?? currentIn
+            let previousOut = previousByName[name]?.bytesOut ?? currentOut
+            let startIn = startByName[name]?.bytesIn ?? currentIn
+            let startOut = startByName[name]?.bytesOut ?? currentOut
 
             let deltaIn = wrappingDelta32(previousIn, currentIn)
             let deltaOut = wrappingDelta32(previousOut, currentOut)
@@ -257,7 +261,14 @@ public enum NetworkService {
     }
 
     public static func ping(host: String, count: Int = 4) throws -> CommandResult {
-        try Shell.run("/sbin/ping", ["-c", "\(count)", host])
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("-"),
+              trimmed.range(of: #"^[A-Za-z0-9._:%-]+$"#, options: .regularExpression) != nil else {
+            return CommandResult(exitCode: 2, stdout: "", stderr: "Invalid host: \(host)")
+        }
+        let clampedCount = max(1, min(count, 20))
+        return try Shell.run("/sbin/ping", ["-c", "\(clampedCount)", "--", trimmed])
     }
 
     /// 刷新 DNS 缓存需要管理员权限。

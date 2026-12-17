@@ -272,7 +272,7 @@ public enum SystemInfoService {
 
         let battery = batteryInfo()
         if battery.level != nil || battery.state != nil {
-            items.append(InfoItem("battery", L("sysinfo.battery"), battery.shortText, "battery.100"))
+            items.append(InfoItem("battery", L("sysinfo.battery"), battery.shortText, "battery.100", destination: .battery))
         }
 
         return SystemSnapshot(
@@ -585,14 +585,17 @@ public enum SystemInfoService {
     }
 
     /// 距开机的墙钟时间。`ProcessInfo.systemUptime` 不含睡眠，合盖几天后会比 `uptime` 少一截。
-    static func secondsSinceBoot(now: Date = Date(), boot: timeval? = copyBootTime()) -> TimeInterval {
+    /// 实时采样时若遇 NTP 墙钟轻微回拨，仍保证不低于单调运行时间 `systemUptime`。
+    static func secondsSinceBoot(now: Date? = nil, boot: timeval? = copyBootTime()) -> TimeInterval {
+        let awake = ProcessInfo.processInfo.systemUptime
         guard let boot, boot.tv_sec > 0 else {
-            return ProcessInfo.processInfo.systemUptime
+            return awake
         }
         let bootDate = Date(
             timeIntervalSince1970: TimeInterval(boot.tv_sec) + TimeInterval(boot.tv_usec) / 1_000_000
         )
-        return max(0, now.timeIntervalSince(bootDate))
+        let wallClock = max(0, (now ?? Date()).timeIntervalSince(bootDate))
+        return now == nil ? max(wallClock, awake) : wallClock
     }
 
     static func copyBootTime() -> timeval? {

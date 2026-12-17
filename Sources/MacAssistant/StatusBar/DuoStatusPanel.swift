@@ -100,7 +100,14 @@ final class DuoStatusPanelController: NSObject {
 
     private func installMonitors() {
         guard localMonitor == nil else { return }
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+            if event.type == .keyDown {
+                if event.keyCode == 53 {
+                    self?.close()
+                    return nil
+                }
+                return event
+            }
             self?.closeIfOutside()
             return event
         }
@@ -243,7 +250,7 @@ private final class DuoGlassBackdrop: NSView {
             let glass = NSGlassEffectView()
             glass.style = .regular
             glass.cornerRadius = DuoPanelMetrics.cornerRadius
-            glass.tintColor = NSColor(srgbRed: 0.55, green: 0.78, blue: 0.96, alpha: 0.38)
+            glass.tintColor = NSColor.appAccent.withAlphaComponent(0.14)
             glass.contentView = host
             return glass
         }
@@ -307,7 +314,7 @@ struct DuoStatusDetail: View {
                 }
             }
         }
-        .tint(Color(nsColor: .systemBlue))
+        .tint(Color.appAccent)
         .id(language)
         .onAppear {
             actions.refreshForDisplay(onBattery: model.status.powerSource == .battery)
@@ -316,9 +323,13 @@ struct DuoStatusDetail: View {
                 quota.refresh(interactive: false)
             }
         }
-        .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
+        .task(id: placement) {
             guard placement == .page else { return }
-            bluetooth.refresh()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { break }
+                bluetooth.refresh()
+            }
         }
     }
 
@@ -377,7 +388,7 @@ struct DuoStatusDetail: View {
                     }
                     .buttonStyle(.plain)
                     .font(DuoRowMetrics.subtitle)
-                    .foregroundStyle(Color(nsColor: .systemBlue))
+                    .foregroundStyle(Color.appAccent)
                     .accessibilityIdentifier("duo.quota.authorize")
                 }
             } else {
@@ -538,7 +549,7 @@ struct DuoStatusDetail: View {
             VStack(spacing: 3) {
                 ZStack {
                     Circle()
-                        .fill(selected ? Color(nsColor: .systemBlue) : Color.primary.opacity(0.08))
+                        .fill(selected ? Color.appAccent : Color.primary.opacity(0.08))
                         .frame(width: 28, height: 28)
                     Image(systemName: energySymbol(mode))
                         .font(.system(size: 13, weight: .semibold))
@@ -546,7 +557,7 @@ struct DuoStatusDetail: View {
                 }
                 Text(energyTitle(mode))
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(selected ? Color(nsColor: .systemBlue) : Color.primary)
+                    .foregroundStyle(selected ? Color.appAccent : Color.primary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
             }
@@ -587,7 +598,7 @@ struct DuoStatusDetail: View {
                     .toggleStyle(.switch)
                     .labelsHidden()
                     .controlSize(.small)
-                    .tint(Color(nsColor: .systemBlue))
+                    .tint(Color.appAccent)
                     .disabled(model.status.wifiPowerOn == nil)
                     .accessibilityLabel(L("duo.wifi.menuTitle"))
                     .accessibilityIdentifier("duo.wifi.power")
@@ -708,7 +719,7 @@ struct DuoStatusDetail: View {
         HStack(spacing: 10) {
             ZStack {
                 Circle()
-                    .fill(Color(nsColor: .systemBlue))
+                    .fill(Color.appAccent)
                     .frame(width: 24, height: 24)
                 Image(systemName: "wifi")
                     .font(.system(size: 12, weight: .bold))
@@ -944,7 +955,7 @@ struct DuoStatusDetail: View {
             )
             .disabled(model.status.volumeScalar == nil)
             .controlSize(.small)
-            .tint(Color(nsColor: .systemBlue))
+            .tint(Color.appAccent)
             .accessibilityLabel(L("duo.volume"))
         }
     }
@@ -1375,15 +1386,9 @@ struct DuoStatusDetail: View {
         .accessibilityIdentifier(identifier)
     }
 
-    /// 标题按字数从短到长。字数相同的保持原来的先后。
+    /// 保持用户在「自定义」中拖拽调整的工具顺序。
     private func shortcutTools(onlyVisible: Bool) -> [DuoToolID] {
-        let tools = actions.toolsInOrder().filter { !onlyVisible || actions.toolIsShown($0) }
-        return tools.enumerated().sorted { lhs, rhs in
-            let left = toolTitle(lhs.element).count
-            let right = toolTitle(rhs.element).count
-            if left != right { return left < right }
-            return lhs.offset < rhs.offset
-        }.map(\.element)
+        actions.toolsInOrder().filter { !onlyVisible || actions.toolIsShown($0) }
     }
 
     private func actionRow(
@@ -1456,7 +1461,7 @@ private struct DuoSwitchRow: View {
                 .toggleStyle(.switch)
                 .labelsHidden()
                 .controlSize(.small)
-                .tint(Color(nsColor: .systemBlue))
+                .tint(Color.appAccent)
                 .disabled(!enabled)
                 .frame(width: DuoRowMetrics.toggleWidth, alignment: .trailing)
                 .accessibilityLabel(title)
@@ -1507,7 +1512,7 @@ private struct DuoModuleHeader: View {
                 .labelsHidden()
                 .controlSize(.small)
                 .disabled(!enabled)
-                .tint(Color(nsColor: .systemBlue))
+                .tint(Color.appAccent)
                 .frame(width: DuoRowMetrics.toggleWidth, alignment: .trailing)
                 .accessibilityLabel(title)
                 .accessibilityIdentifier(toggleID)
@@ -1520,7 +1525,7 @@ private struct DuoModuleHeader: View {
                     .frame(width: 22, height: 18)
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color(nsColor: .systemBlue))
+                            .fill(Color.appAccent)
                     )
                     .frame(width: 28, height: 24)
                     .contentShape(Rectangle())

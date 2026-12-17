@@ -21,23 +21,45 @@ public enum MachOIdentifier {
 
     /// 读取 Mach-O 的 filetype 字段(瘦二进制或胖二进制首切片)。
     public static func machOFileType(fileAt url: URL) -> UInt32? {
-        guard let data = try? readPrefix(url, count: 4096), data.count >= 32 else { return nil }
-        let b = [UInt8](data)
-        var sliceOffset = 0
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? fh.close() }
+        guard let header = try? fh.read(upToCount: 64), header.count >= 16 else { return nil }
+        let b = [UInt8](header)
         let mBE = u32(b, 0, le: false)
-        if mBE == 0xCAFE_BABE || mBE == 0xCAFE_BABF {
-            // 胖二进制:取第一个 arch 的 offset。
-            sliceOffset = mBE == 0xCAFE_BABF ? Int(u64(b, 16, le: false)) : Int(u32(b, 12, le: false))
+        let mLE = u32(b, 0, le: true)
+        let sliceHeader: [UInt8]
+        if mBE == 0xCAFE_BABE || mBE == 0xCAFE_BABF || mLE == 0xCAFE_BABE || mLE == 0xCAFE_BABF {
+            let fatLE = (mLE == 0xCAFE_BABE || mLE == 0xCAFE_BABF)
+            let isFat64 = fatLE ? (mLE == 0xCAFE_BABF) : (mBE == 0xCAFE_BABF)
+            let nfat = u32(b, 4, le: fatLE)
+            guard nfat > 0 else { return nil }
+            let sliceOffset: UInt64
+            if isFat64 {
+                guard b.count >= 40 else { return nil }
+                // fat_arch_64: cputype(8), cpusubtype(12), offset(16..24)
+                sliceOffset = u64(b, 16, le: fatLE)
+            } else {
+                guard b.count >= 28 else { return nil }
+                // fat_arch: cputype(8), cpusubtype(12), offset(16..20)
+                sliceOffset = UInt64(u32(b, 16, le: fatLE))
+            }
+            guard (try? fh.seek(toOffset: sliceOffset)) != nil,
+                  let data = try? fh.read(upToCount: 16),
+                  data.count >= 16 else {
+                return nil
+            }
+            sliceHeader = [UInt8](data)
+        } else {
+            sliceHeader = b
         }
-        guard sliceOffset + 16 <= b.count else { return nil }
-        let magic = u32(b, sliceOffset, le: true)
+        let magic = u32(sliceHeader, 0, le: true)
         let le: Bool
         switch magic {
         case 0xFEED_FACF, 0xFEED_FACE: le = true
         case 0xCFFA_EDFE, 0xCEFA_EDFE: le = false
         default: return nil
         }
-        return u32(b, sliceOffset + 12, le: le) // filetype
+        return u32(sliceHeader, 12, le: le) // filetype
     }
 
     // MARK: - 私有

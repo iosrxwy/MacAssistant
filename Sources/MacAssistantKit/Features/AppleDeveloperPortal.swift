@@ -221,7 +221,9 @@ enum DevelopmentCertificateStore {
     }
 
     static func directory(teamID: String) -> URL {
-        root.appendingPathComponent(teamID, isDirectory: true)
+        let safe = teamID.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
+        let folder = safe.isEmpty ? "unknown" : String(String.UnicodeScalarView(safe))
+        return root.appendingPathComponent(folder, isDirectory: true)
     }
 
     static func load(teamID: String) -> StoredDevelopmentCertificate? {
@@ -240,7 +242,12 @@ enum DevelopmentCertificateStore {
         certificate: AppleDeveloperServices.RemoteCertificate
     ) {
         let dir = directory(teamID: teamID)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         let storedKey = dir.appendingPathComponent("key.pem")
         let storedCert = dir.appendingPathComponent("dev.cer")
         try? FileManager.default.removeItem(at: storedKey)

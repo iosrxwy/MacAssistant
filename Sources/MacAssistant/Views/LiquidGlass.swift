@@ -35,17 +35,40 @@ private struct ContentSurfaceBackground<S: InsettableShape>: ViewModifier {
     func body(content: Content) -> some View {
         let decorative = scene.isDecorative && !reduceTransparency
         let recipe = scene.recipe(dark: colorScheme == .dark || scene.prefersDarkAppearance)
-        let opacity = min(0.18, recipe.cardOpacity * 0.36)
+        let tintOpacity = decorative ? min(0.24, recipe.cardOpacity * 0.34) : 0
         content
-            .background(shape.fill(decorative ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(fill)))
             .background {
                 if decorative {
-                    shape.fill(fill.opacity(opacity))
+                    // 材质在下、轻度语义底色在上，既保留透色层次，又稳住卡片文字对比度。
+                    ZStack {
+                        shape.fill(.ultraThinMaterial)
+                        shape.fill(fill.opacity(tintOpacity))
+                    }
+                } else {
+                    shape.fill(fill)
                 }
             }
             .overlay {
                 if decorative {
-                    shape.strokeBorder(Color.primary.opacity(0.12))
+                    // 顶部轻高光描边，提升玻璃卡片层次而不增加滚动阴影开销。
+                    shape.strokeBorder(
+                        LinearGradient(
+                            stops: recipe.looksDark
+                                ? [
+                                    .init(color: Color.white.opacity(0.18), location: 0.0),
+                                    .init(color: Color.white.opacity(0.08), location: 0.35),
+                                    .init(color: Color.white.opacity(0.05), location: 1.0)
+                                ]
+                                : [
+                                    .init(color: Color.white.opacity(0.72), location: 0.0),
+                                    .init(color: Color.primary.opacity(0.08), location: 0.35),
+                                    .init(color: Color.primary.opacity(0.12), location: 1.0)
+                                ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1
+                    )
                 } else if let stroke {
                     shape.strokeBorder(stroke)
                 }
@@ -140,7 +163,8 @@ extension View {
 #endif
     }
 
-    /// 主操作按钮样式。macOS 26 用系统玻璃按钮,旧系统保持调用方原有样式。
+    /// 主操作按钮样式。macOS 26 用系统玻璃按钮，旧系统回落到统一的 `softActionButtonStyle`，
+    /// 避免在 macOS 13–15 上主操作按钮静默退化为普通默认按钮。
     @ViewBuilder
     func glassActionButtonStyle(prominent: Bool = false) -> some View {
 #if compiler(>=6.2)
@@ -151,11 +175,17 @@ extension View {
                 buttonStyle(.glass)
             }
         } else {
-            self
+            softActionButtonStyle(prominent ? .prominent : .secondary)
         }
 #else
-        self
+        softActionButtonStyle(prominent ? .prominent : .secondary)
 #endif
+    }
+
+    /// 统一的操作按钮样式：保证次要/主操作/危险操作在高度、圆角与视觉权重上保持一致，
+    /// 避免全局 `.tint(.appAccent)` 覆盖危险态语义或导致相邻按钮高矮不一。
+    func softActionButtonStyle(_ role: SoftActionButtonRole = .secondary) -> some View {
+        buttonStyle(SoftActionButtonStyle(role: role))
     }
 
     /// 装饰背景下去掉 List 自带的不透明底板，让场景透出来。
@@ -168,13 +198,148 @@ extension View {
     }
 }
 
+// MARK: - 统一操作按钮
+
+enum SoftActionButtonRole {
+    case secondary
+    case prominent
+    case destructive
+}
+
+struct SoftActionButtonStyle: ButtonStyle {
+    let role: SoftActionButtonRole
+
+    func makeBody(configuration: Configuration) -> some View {
+        SoftActionButtonBody(
+            configuration: configuration,
+            role: role
+        )
+    }
+}
+
+private struct SoftActionButtonBody: View {
+    let configuration: ButtonStyle.Configuration
+    let role: SoftActionButtonRole
+
+    @SwiftUI.Environment(\.isEnabled) private var isEnabled
+    @SwiftUI.Environment(\.colorScheme) private var colorScheme
+    @SwiftUI.Environment(\.sceneBackdrop) private var scene
+    @SwiftUI.Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @SwiftUI.Environment(\.controlSize) private var controlSize
+    @State private var isHovering = false
+
+    private var cornerRadius: CGFloat {
+        switch controlSize {
+        case .mini, .small: return 7
+        case .large: return 10
+        default: return 8
+        }
+    }
+
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    }
+
+    private var labelFont: Font {
+        switch controlSize {
+        case .mini: return .caption2.weight(.medium)
+        case .small: return .caption.weight(.medium)
+        case .large: return .body.weight(.semibold)
+        default: return .callout.weight(.medium)
+        }
+    }
+
+    private var horizontalPadding: CGFloat {
+        switch controlSize {
+        case .mini: return 8
+        case .small: return 10
+        case .large: return 16
+        default: return 12
+        }
+    }
+
+    private var verticalPadding: CGFloat {
+        switch controlSize {
+        case .mini: return 3
+        case .small: return 4
+        case .large: return 9
+        default: return 6
+        }
+    }
+
+    var body: some View {
+        configuration.label
+            .font(labelFont)
+            .lineLimit(1)
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, verticalPadding)
+            .foregroundStyle(foregroundColor)
+            .background { backgroundFill }
+            .overlay {
+                shape.strokeBorder(borderColor, lineWidth: 1)
+            }
+            .contentShape(shape)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.84 : 1.0) : 0.48)
+            .scaleEffect(configuration.isPressed && isEnabled ? 0.985 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: isHovering)
+            .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
+            .onHover { isHovering = $0 }
+    }
+
+    private var foregroundColor: Color {
+        switch role {
+        case .secondary:
+            return .primary
+        case .prominent, .destructive:
+            return .white
+        }
+    }
+
+    @ViewBuilder
+    private var backgroundFill: some View {
+        switch role {
+        case .secondary:
+            let dark = colorScheme == .dark
+            let hoverBoost = isHovering && isEnabled ? (dark ? 0.06 : 0.05) : 0
+            if reduceTransparency {
+                shape.fill(Color(nsColor: .controlBackgroundColor))
+            } else if scene.isDecorative {
+                shape.fill(.ultraThinMaterial)
+                    .overlay(shape.fill(Color.primary.opacity((dark ? 0.08 : 0.04) + hoverBoost)))
+            } else {
+                shape.fill(Color.primary.opacity((dark ? 0.11 : 0.06) + hoverBoost))
+            }
+        case .prominent:
+            shape.fill(Color.appAccent.opacity(isHovering && isEnabled ? 0.90 : 1.0))
+        case .destructive:
+            let base = Color(nsColor: .systemRed)
+            shape.fill(base.opacity(isHovering && isEnabled ? 0.88 : 0.94))
+        }
+    }
+
+    private var borderColor: Color {
+        switch role {
+        case .secondary:
+            let dark = colorScheme == .dark
+            return Color.primary.opacity(isHovering && isEnabled ? (dark ? 0.22 : 0.18) : (dark ? 0.14 : 0.11))
+        case .prominent:
+            return Color.white.opacity(0.16)
+        case .destructive:
+            return Color.white.opacity(0.16)
+        }
+    }
+}
+
 // MARK: - 输入框
 
-/// 卡片里的输入框。系统 `.roundedBorder` 会自己铺一块不透明白，所以这里关掉原生 bezel，
-/// 改用薄材质，装饰背景才能透出来。
+/// 卡片里的输入框。macOS 自定义 `TextFieldStyle` 的 `configuration` 默认仍带原生方框 bezel 与不透明白底，
+/// 必须显式叠加 `.textFieldStyle(.plain)` 关掉原生底板，再用薄材质承接装饰背景。
 struct SoftTextFieldStyle: TextFieldStyle {
     func _body(configuration: TextField<Self._Label>) -> some View {
-        SoftFieldBody { configuration }
+        SoftFieldBody {
+            configuration
+                .textFieldStyle(.plain)
+        }
     }
 }
 
@@ -200,78 +365,30 @@ enum NativeFieldChrome {
             field.layer?.backgroundColor = CGColor.clear
         }
     }
-
-    static func stripNearby(from probe: NSView) {
-        var node: NSView? = probe.superview
-        var depth = 0
-        while let current = node, depth < 12 {
-            if let field = current as? NSTextField {
-                stripBezel(field)
-                return
-            }
-            for sub in current.subviews {
-                if let field = sub as? NSTextField {
-                    stripBezel(field)
-                }
-                for inner in sub.subviews {
-                    if let field = inner as? NSTextField {
-                        stripBezel(field)
-                    }
-                }
-            }
-            node = current.superview
-            depth += 1
-        }
-    }
 }
 
-private struct NativeFieldChromeProbe: NSViewRepresentable {
-    func makeNSView(context: Context) -> Probe { Probe() }
-
-    func updateNSView(_ view: Probe, context: Context) {
-        view.apply()
-    }
-
-    final class Probe: NSView {
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            apply()
-        }
-
-        override func viewDidMoveToSuperview() {
-            super.viewDidMoveToSuperview()
-            apply()
-        }
-
-        func apply() {
-            NativeFieldChrome.stripNearby(from: self)
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                NativeFieldChrome.stripNearby(from: self)
-            }
-        }
-    }
-}
-
-private struct SoftFieldBody<Content: View>: View {
-    @ViewBuilder var content: Content
+/// 与 `SoftTextFieldStyle` 完全同源的输入底板，供组合搜索框（图标 + 输入框 + 清除键）复用。
+struct SoftFieldSurface<Content: View>: View {
+    var cornerRadius: CGFloat = 8
+    var horizontalPadding: CGFloat = 8
+    var verticalPadding: CGFloat = 5
+    @ViewBuilder var content: () -> Content
     @SwiftUI.Environment(\.sceneBackdrop) private var scene
     @SwiftUI.Environment(\.colorScheme) private var colorScheme
     @SwiftUI.Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-    private let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    }
 
     var body: some View {
-        content
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
+        content()
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, verticalPadding)
             .background { fill }
             .overlay {
                 shape.strokeBorder(Color.primary.opacity(strokeOpacity), lineWidth: 1)
             }
-            .background(NativeFieldChromeProbe())
     }
 
     @ViewBuilder
@@ -290,6 +407,16 @@ private struct SoftFieldBody<Content: View>: View {
     private var strokeOpacity: Double {
         if reduceTransparency { return 0.16 }
         return scene.isDecorative ? 0.14 : 0.12
+    }
+}
+
+private struct SoftFieldBody<Content: View>: View {
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        SoftFieldSurface {
+            content
+        }
     }
 }
 
@@ -313,8 +440,8 @@ private struct SceneListRowFill: ViewModifier {
 
     func body(content: Content) -> some View {
         if scene.isDecorative && !reduceTransparency {
-            let dark = scene.recipe(dark: colorScheme == .dark).looksDark
-            content.listRowBackground(Color.white.opacity(dark ? 0.05 : 0.14))
+            let dark = scene.recipe(dark: colorScheme == .dark || scene.prefersDarkAppearance).looksDark
+            content.listRowBackground(Color.white.opacity(dark ? 0.055 : 0.16))
         } else {
             content
         }

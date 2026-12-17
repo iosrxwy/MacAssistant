@@ -88,6 +88,16 @@ func performTask(_ state: TaskState, _ work: @escaping @Sendable () throws -> St
 
 // MARK: - 页面骨架
 
+/// 右侧各功能页统一的页头留白常量。
+/// 窗口顶栏已由系统 safe area 承接（~52pt），这里只需轻度呼吸边距，
+/// 让右侧页面主标题与左侧侧栏「Mac 小助手」品牌区处于同一视觉起跑线，
+/// 同时确保所有滚动页与固定页头页切页时主标题零跳动。
+enum PageHeaderLayout {
+    static let horizontalPadding: CGFloat = 24
+    static let topPadding: CGFloat = 4
+    static let bottomPadding: CGFloat = 24
+}
+
 struct FeatureScaffold<Content: View, Trailing: View>: View {
     let title: String
     let subtitle: String
@@ -97,17 +107,19 @@ struct FeatureScaffold<Content: View, Trailing: View>: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                HStack(alignment: .firstTextBaseline) {
+                HStack(alignment: .center, spacing: 16) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(title).font(.largeTitle.bold())
                         Text(subtitle).font(.callout).foregroundStyle(.secondary)
                     }
-                    Spacer()
+                    Spacer(minLength: 12)
                     trailing()
                 }
                 content()
             }
-            .padding(24)
+            .padding(.horizontal, PageHeaderLayout.horizontalPadding)
+            .padding(.top, PageHeaderLayout.topPadding)
+            .padding(.bottom, PageHeaderLayout.bottomPadding)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .softScrollEdgeEffect()
@@ -116,6 +128,397 @@ struct FeatureScaffold<Content: View, Trailing: View>: View {
         // 重入 runloop 时必现。初始锚点交给系统 API。
         .defaultScrollAnchorTopIfAvailable()
         .featureSurfaceBackground()
+    }
+}
+
+/// 固定顶栏 + 自适应工作区骨架：与 `FeatureScaffold` 保持相同的 `.largeTitle.bold()`、
+/// `.callout` 副标题和 `PageHeaderLayout` 边距，切页时主标题不跳动。
+struct FixedHeaderScaffold<Subtitle: View, Trailing: View, Toolbar: View, Content: View>: View {
+    let title: String
+    var headerBottomPadding: CGFloat = 12
+    var contentSpacing: CGFloat = 12
+    var contentBottomPadding: CGFloat = 16
+    @ViewBuilder var subtitle: () -> Subtitle
+    @ViewBuilder var trailing: () -> Trailing
+    @ViewBuilder var toolbar: () -> Toolbar
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(title).font(.largeTitle.bold())
+                        subtitle()
+                    }
+                    Spacer(minLength: 12)
+                    trailing()
+                }
+                toolbar()
+            }
+            .padding(.horizontal, PageHeaderLayout.horizontalPadding)
+            .padding(.top, PageHeaderLayout.topPadding)
+            .padding(.bottom, headerBottomPadding)
+
+            VStack(alignment: .leading, spacing: contentSpacing) {
+                content()
+            }
+            .padding(.horizontal, 24)
+            .padding(.bottom, contentBottomPadding)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .featureSurfaceBackground()
+    }
+}
+
+extension FixedHeaderScaffold where Subtitle == AnyView, Toolbar == EmptyView {
+    init(
+        title: String,
+        subtitle: String,
+        headerBottomPadding: CGFloat = 12,
+        contentSpacing: CGFloat = 12,
+        contentBottomPadding: CGFloat = 16,
+        @ViewBuilder trailing: @escaping () -> Trailing,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.init(
+            title: title,
+            headerBottomPadding: headerBottomPadding,
+            contentSpacing: contentSpacing,
+            contentBottomPadding: contentBottomPadding,
+            subtitle: {
+                AnyView(
+                    Text(subtitle)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                )
+            },
+            trailing: trailing,
+            toolbar: { EmptyView() },
+            content: content
+        )
+    }
+}
+
+extension FixedHeaderScaffold where Subtitle == AnyView {
+    init(
+        title: String,
+        subtitle: String,
+        headerBottomPadding: CGFloat = 12,
+        contentSpacing: CGFloat = 12,
+        contentBottomPadding: CGFloat = 16,
+        @ViewBuilder trailing: @escaping () -> Trailing,
+        @ViewBuilder toolbar: @escaping () -> Toolbar,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.init(
+            title: title,
+            headerBottomPadding: headerBottomPadding,
+            contentSpacing: contentSpacing,
+            contentBottomPadding: contentBottomPadding,
+            subtitle: {
+                AnyView(
+                    Text(subtitle)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                )
+            },
+            trailing: trailing,
+            toolbar: toolbar,
+            content: content
+        )
+    }
+}
+
+extension FixedHeaderScaffold where Subtitle == AnyView, Trailing == EmptyView, Toolbar == EmptyView {
+    init(
+        title: String,
+        subtitle: String,
+        headerBottomPadding: CGFloat = 12,
+        contentSpacing: CGFloat = 12,
+        contentBottomPadding: CGFloat = 16,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.init(
+            title: title,
+            subtitle: subtitle,
+            headerBottomPadding: headerBottomPadding,
+            contentSpacing: contentSpacing,
+            contentBottomPadding: contentBottomPadding,
+            trailing: { EmptyView() },
+            content: content
+        )
+    }
+}
+
+// MARK: - 统一搜索框、通知横幅、拖拽区与自适应分段控件
+
+/// 一体化搜索框：内嵌放大镜图标与一键清空按钮，复用 `SoftFieldSurface` 材质底板。
+struct SoftSearchField: View {
+    let placeholder: String
+    @Binding var text: String
+    var font: Font = .callout
+    var focus: FocusState<Bool>.Binding? = nil
+
+    var body: some View {
+        SoftFieldSurface(cornerRadius: 8, horizontalPadding: 9, verticalPadding: 5) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                field
+                if !text.isEmpty {
+                    Button {
+                        text = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var field: some View {
+        if let focus {
+            TextField(placeholder, text: $text)
+                .textFieldStyle(.plain)
+                .font(font)
+                .focused(focus)
+        } else {
+            TextField(placeholder, text: $text)
+                .textFieldStyle(.plain)
+                .font(font)
+        }
+    }
+}
+
+/// 统一的状态/提示横幅，兼容普通底板、装饰场景与 macOS 26 Liquid Glass。
+struct NoticeBanner<Accessory: View>: View {
+    let text: String
+    var title: String? = nil
+    var icon: String = "info.circle.fill"
+    var tint: Color = .appAccent
+    var onDismiss: (() -> Void)? = nil
+    @ViewBuilder var accessory: () -> Accessory
+
+    var body: some View {
+        HStack(alignment: title == nil ? .center : .top, spacing: 10) {
+            Image(systemName: icon)
+                .font(title == nil ? .callout : .title3)
+                .foregroundStyle(tint)
+                .padding(.top, title == nil ? 0 : 1)
+
+            VStack(alignment: .leading, spacing: 2) {
+                if let title, !title.isEmpty {
+                    Text(title)
+                        .font(.callout.weight(.semibold))
+                }
+                Text(text)
+                    .font(title == nil ? .callout : .caption)
+                    .foregroundStyle(title == nil ? .primary : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            accessory()
+
+            if let onDismiss {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .insetSurfaceBackground(
+            RoundedRectangle(cornerRadius: 10, style: .continuous),
+            legacyFill: tint.opacity(0.10),
+            glassFill: AnyShapeStyle(tint.opacity(0.16)),
+            stroke: tint.opacity(0.28)
+        )
+    }
+}
+
+extension NoticeBanner where Accessory == EmptyView {
+    init(
+        text: String,
+        title: String? = nil,
+        icon: String = "info.circle.fill",
+        tint: Color = .appAccent,
+        onDismiss: (() -> Void)? = nil
+    ) {
+        self.init(text: text, title: title, icon: icon, tint: tint, onDismiss: onDismiss) {
+            EmptyView()
+        }
+    }
+}
+
+/// 统一的文件虚线拖拽区，内部使用 `fileURLsDropTarget` 兼容 Finder 各类后缀拖入。
+struct FileDropZone<Footer: View>: View {
+    let title: String
+    var subtitle: String? = nil
+    var systemImage: String = "tray.and.arrow.down"
+    var minHeight: CGFloat = 112
+    var compact: Bool = false
+    var onTap: (() -> Void)? = nil
+    let onDropFiles: ([URL]) -> Void
+    @ViewBuilder var footer: () -> Footer
+
+    @State private var isTargeted = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        VStack(spacing: compact ? 6 : 8) {
+            Image(systemName: systemImage)
+                .font(compact ? .title2 : .largeTitle)
+                .foregroundStyle(isTargeted ? Color.appAccent : .secondary)
+            Text(title)
+                .font(compact ? .callout.weight(.medium) : .headline)
+                .foregroundStyle(isTargeted ? Color.appAccent : .primary)
+            if let subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            footer()
+        }
+        .frame(maxWidth: .infinity, minHeight: minHeight)
+        .padding(compact ? 12 : 16)
+        .insetSurfaceBackground(
+            shape,
+            legacyFill: isTargeted ? Color.appAccent.opacity(0.10) : Color.primary.opacity(0.03),
+            glassFill: AnyShapeStyle(isTargeted ? Color.appAccent.opacity(0.16) : Color.primary.opacity(0.04))
+        )
+        .overlay(
+            shape.stroke(
+                isTargeted ? Color.appAccent : Color.secondary.opacity(0.35),
+                style: StrokeStyle(lineWidth: 1.5, dash: [7])
+            )
+        )
+        .contentShape(shape)
+        .onTapGesture {
+            onTap?()
+        }
+        .fileURLsDropTarget(isTargeted: $isTargeted, onDrop: onDropFiles)
+    }
+}
+
+extension FileDropZone where Footer == EmptyView {
+    init(
+        title: String,
+        subtitle: String? = nil,
+        systemImage: String = "tray.and.arrow.down",
+        minHeight: CGFloat = 112,
+        compact: Bool = false,
+        onTap: (() -> Void)? = nil,
+        onDropFiles: @escaping ([URL]) -> Void
+    ) {
+        self.init(
+            title: title,
+            subtitle: subtitle,
+            systemImage: systemImage,
+            minHeight: minHeight,
+            compact: compact,
+            onTap: onTap,
+            onDropFiles: onDropFiles
+        ) {
+            EmptyView()
+        }
+    }
+}
+
+/// 宽屏走分段控件，窄屏自动折成下拉菜单，避免 4–5 档 Tab 文本被挤压截断。
+struct AdaptiveSegmentedPicker<SelectionValue: Hashable, Content: View>: View {
+    let title: String
+    @Binding var selection: SelectionValue
+    var minimumSegmentedWidth: CGFloat = 520
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) {
+                Picker(title, selection: $selection) {
+                    content()
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                Spacer(minLength: 0)
+            }
+            .frame(minWidth: minimumSegmentedWidth, maxWidth: .infinity)
+
+            HStack(spacing: 0) {
+                Picker(title, selection: $selection) {
+                    content()
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 0)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityLabel(title)
+    }
+}
+
+/// 统一的胶囊模式切换器（用于工作台主次模式或视图风格切换）。
+struct CapsuleModePicker<Option: Hashable & Identifiable>: View {
+    let options: [Option]
+    @Binding var selection: Option
+    var title: (Option) -> String
+    var systemImage: ((Option) -> String)? = nil
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(options) { item in
+                let active = selection == item
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        selection = item
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if let icon = systemImage?(item) {
+                            Image(systemName: icon)
+                                .font(.caption)
+                        }
+                        Text(title(item))
+                            .font(.callout.weight(active ? .semibold : .regular))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .foregroundStyle(active ? Color.appAccent : Color.secondary)
+                    .insetSurfaceBackground(
+                        Capsule(),
+                        legacyFill: active ? Color.appAccent.opacity(0.15) : .clear,
+                        glassFill: AnyShapeStyle(active ? Color.appAccent.opacity(0.20) : Color.clear),
+                        stroke: active ? Color.appAccent.opacity(0.35) : nil
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .insetSurfaceBackground(
+            Capsule(),
+            legacyFill: Color.primary.opacity(0.045),
+            glassFill: AnyShapeStyle(Color.primary.opacity(0.055)),
+            stroke: Color.primary.opacity(0.08)
+        )
     }
 }
 
@@ -280,8 +683,13 @@ extension SidebarItem {
         switch self {
         case .dashboard: return .teal
         case .menuBar: return .green
+        case .menuBarManager: return .cyan
+        case .finderRightClick: return .blue
         case .repair: return .orange
         case .cleanup: return .red
+        case .diskSpace: return .purple
+        case .launchItems: return .indigo
+        case .battery: return .green
         case .appUninstall: return .pink
         case .desktopIcons: return .blue
         case .defaultApps: return .yellow
@@ -293,6 +701,9 @@ extension SidebarItem {
         case .recipes: return .mint
         case .deb: return .brown
         case .dylib: return .orange
+        #if DEV_APP_DECRYPT
+        case .appDecrypt: return .mint
+        #endif
         case .ipa: return .pink
         case .macApp: return .blue
         case .binary: return .purple
@@ -446,7 +857,7 @@ struct ToolFinderCard: View {
 
 struct UsageSparkline: View {
     let values: [Double]
-    var tint: Color = .accentColor
+    var tint: Color = .appAccent
 
     var body: some View {
         Canvas { context, size in
@@ -621,7 +1032,7 @@ struct ConsoleView: View {
         }
         .frame(minHeight: minHeight)
         .insetSurfaceBackground(
-            RoundedRectangle(cornerRadius: 10),
+            RoundedRectangle(cornerRadius: 10, style: .continuous),
             legacyFill: Color.black.opacity(0.04),
             stroke: Color.primary.opacity(0.08)
         )
@@ -665,10 +1076,10 @@ struct PathBadge: View {
     var body: some View {
         let row = HStack(spacing: 6) {
             Image(systemName: "doc")
-                .foregroundStyle(highlighted ? Color.accentColor : .secondary)
+                .foregroundStyle(highlighted ? Color.appAccent : .secondary)
             Text(url?.path ?? placeholder)
                 .font(.footnote)
-                .foregroundStyle(url == nil && !highlighted ? .secondary : (highlighted ? Color.accentColor : .primary))
+                .foregroundStyle(url == nil && !highlighted ? .secondary : (highlighted ? Color.appAccent : .primary))
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .textSelection(.enabled)
@@ -677,14 +1088,14 @@ struct PathBadge: View {
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
         .insetSurfaceBackground(
-            RoundedRectangle(cornerRadius: 8),
+            RoundedRectangle(cornerRadius: 8, style: .continuous),
             legacyFill: Color.primary.opacity(highlighted ? 0.10 : 0.05)
         )
         .overlay {
             if chrome || highlighted {
-                RoundedRectangle(cornerRadius: 8)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .stroke(
-                        highlighted ? Color.accentColor : Color.secondary.opacity(0.35),
+                        highlighted ? Color.appAccent : Color.secondary.opacity(0.35),
                         style: StrokeStyle(lineWidth: 1.5, dash: [7])
                     )
                     .allowsHitTesting(false)
@@ -718,7 +1129,7 @@ private struct FilePickerDropModifier: ViewModifier {
             .overlay {
                 if targeted {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1.5, dash: [4]))
+                        .stroke(Color.appAccent, style: StrokeStyle(lineWidth: 1.5, dash: [4]))
                         .allowsHitTesting(false)
                 }
             }

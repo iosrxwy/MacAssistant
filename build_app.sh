@@ -26,6 +26,34 @@ esac
 SCRATCH_ARGS=()
 [[ -n "${MA_SCRATCH_PATH:-}" ]] && SCRATCH_ARGS=(--scratch-path "$MA_SCRATCH_PATH")
 
+# 默认一律构建公开 / 开源版（不包含应用脱壳与内嵌 unfairplay/ipatool）。
+# 仅在显式传入 MA_DEV_DECRYPT=1 且非 Developer ID 发行构建时，才启用本机开发者内部版。
+DEV_INTERNAL_MODE=0
+if [[ -n "${MA_SIGN_IDENTITY:-}" ]]; then
+  if [[ "${MA_DEV_DECRYPT:-0}" == "1" ]]; then
+    echo "错误:Developer ID 公开版发行禁止启用 MA_DEV_DECRYPT=1" >&2
+    exit 1
+  fi
+  export MA_DEV_DECRYPT=0
+  export MA_PUBLIC_BUILD=1
+elif [[ "${MA_DEV_DECRYPT:-0}" == "1" && "${MA_PUBLIC_BUILD:-0}" != "1" ]]; then
+  if [[ ! -d "Sources/MacAssistantKit/DevDecrypt" || ! -d "Sources/MacAssistant/Views/DevDecrypt" ]]; then
+    echo "错误:未找到本地 DevDecrypt 目录，无法构建开发者内部版" >&2
+    exit 1
+  fi
+  DEV_INTERNAL_MODE=1
+  export MA_DEV_DECRYPT=1
+else
+  export MA_DEV_DECRYPT=0
+  export MA_PUBLIC_BUILD=1
+fi
+
+if [[ "$DEV_INTERNAL_MODE" -eq 1 ]]; then
+  echo "==> 功能开关：本机开发者内部版（启用应用脱壳及内嵌 unfairplay/ipatool，禁止公开分发）"
+else
+  echo "==> 功能开关：公开 / 开源版（默认，不含应用脱壳与内嵌 unfairplay/ipatool）"
+fi
+
 # 统一入口,保证「构建」与「取产物路径」使用完全相同的参数。
 # `${arr[@]+"${arr[@]}"}` 是空数组在 set -u 下的安全展开写法:macOS 自带 bash 3.2 直接展开
 # 空数组的 "${arr[@]}" 会报 unbound variable。
@@ -106,6 +134,12 @@ cp "Resources/more-mac-commands.md" "$CONTENTS/Resources/more-mac-commands.md"
 for BUNDLE in "${RESOURCE_BUNDLES[@]}"; do
   cp -R "$BUNDLE" "$CONTENTS/Resources/"
 done
+if [[ "$DEV_INTERNAL_MODE" -ne 1 ]]; then
+  if find "$APP" \( -name "unfairplay" -o -name "ipatool" \) -print -quit | grep -q .; then
+    echo "错误:公开版产物中检测到开发测试专用工具（unfairplay / ipatool），已中止构建" >&2
+    exit 1
+  fi
+fi
 for LANG_CODE in $APP_LOCALIZATIONS; do
   for BUNDLE in "${RESOURCE_BUNDLES[@]}"; do
     BUNDLE_NAME="$(basename "$BUNDLE")"
@@ -157,6 +191,76 @@ clang -O2 "${CLONE_ARCHS[@]}" -framework Foundation \
 clang -dynamiclib -O2 "${CLONE_ARCHS[@]}" -framework Foundation \
   -install_name @executable_path/../Frameworks/libMacAssistantCloneEnv.dylib \
   -o "$HELPERS/libMacAssistantCloneEnv.dylib" "$CLONE_SRC/clone_env.m"
+
+echo "==> 编译访达右键增强扩展（FinderSync.appex）…"
+FINDER_SYNC_SRC="Sources/MacAssistantFinderSync/FinderSync.swift"
+FINDER_SYNC_ENTITLEMENTS="Resources/MacAssistantFinderSync.entitlements"
+FINDER_SYNC_NAME="MacAssistantFinderSync"
+FINDER_SYNC_BUNDLE_ID="${BUNDLE_ID}.FinderSync"
+FINDER_SYNC_APPEX="$CONTENTS/PlugIns/${FINDER_SYNC_NAME}.appex"
+FINDER_SYNC_CONTENTS="$FINDER_SYNC_APPEX/Contents"
+FINDER_SYNC_BIN="$FINDER_SYNC_CONTENTS/MacOS/${FINDER_SYNC_NAME}"
+[[ -f "$FINDER_SYNC_SRC" ]] || { echo "错误:缺少访达右键扩展源码 $FINDER_SYNC_SRC" >&2; exit 1; }
+[[ -f "$FINDER_SYNC_ENTITLEMENTS" ]] || { echo "错误:缺少访达右键扩展权限文件 $FINDER_SYNC_ENTITLEMENTS" >&2; exit 1; }
+mkdir -p "$FINDER_SYNC_CONTENTS/MacOS" "$FINDER_SYNC_CONTENTS/Resources"
+SDK_PATH="$(xcrun --show-sdk-path)"
+FINDER_SYNC_TMP="$(mktemp -d)"
+if [[ "$ARCH_MODE" == "universal" ]]; then
+  swiftc -O -parse-as-library -application-extension \
+    -target arm64-apple-macosx13.0 -sdk "$SDK_PATH" \
+    -module-name "$FINDER_SYNC_NAME" \
+    -framework Cocoa -framework FinderSync -framework UniformTypeIdentifiers \
+    -Xlinker -e -Xlinker _NSExtensionMain \
+    -o "$FINDER_SYNC_TMP/${FINDER_SYNC_NAME}_arm64" "$FINDER_SYNC_SRC"
+  swiftc -O -parse-as-library -application-extension \
+    -target x86_64-apple-macosx13.0 -sdk "$SDK_PATH" \
+    -module-name "$FINDER_SYNC_NAME" \
+    -framework Cocoa -framework FinderSync -framework UniformTypeIdentifiers \
+    -Xlinker -e -Xlinker _NSExtensionMain \
+    -o "$FINDER_SYNC_TMP/${FINDER_SYNC_NAME}_x86_64" "$FINDER_SYNC_SRC"
+  lipo -create \
+    "$FINDER_SYNC_TMP/${FINDER_SYNC_NAME}_arm64" \
+    "$FINDER_SYNC_TMP/${FINDER_SYNC_NAME}_x86_64" \
+    -output "$FINDER_SYNC_BIN"
+else
+  HOST_ARCH="$(uname -m)"
+  [[ "$HOST_ARCH" == "arm64" || "$HOST_ARCH" == "x86_64" ]] || HOST_ARCH="arm64"
+  swiftc -O -parse-as-library -application-extension \
+    -target "${HOST_ARCH}-apple-macosx13.0" -sdk "$SDK_PATH" \
+    -module-name "$FINDER_SYNC_NAME" \
+    -framework Cocoa -framework FinderSync -framework UniformTypeIdentifiers \
+    -Xlinker -e -Xlinker _NSExtensionMain \
+    -o "$FINDER_SYNC_BIN" "$FINDER_SYNC_SRC"
+fi
+chmod +x "$FINDER_SYNC_BIN"
+rm -rf "$FINDER_SYNC_TMP"
+sips -z 64 64 "$ICON_SRC" --out "$FINDER_SYNC_CONTENTS/Resources/MenuAppIcon.png" >/dev/null
+
+cat > "$FINDER_SYNC_CONTENTS/Info.plist" <<EXTPLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>${DEVELOPMENT_REGION}</string>
+    <key>CFBundleDisplayName</key><string>${APP_NAME}右键增强</string>
+    <key>CFBundleExecutable</key><string>${FINDER_SYNC_NAME}</string>
+    <key>CFBundleIdentifier</key><string>${FINDER_SYNC_BUNDLE_ID}</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>${FINDER_SYNC_NAME}</string>
+    <key>CFBundlePackageType</key><string>XPC!</string>
+    <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+    <key>CFBundleVersion</key><string>${VERSION}</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSExtension</key>
+    <dict>
+        <key>NSExtensionAttributes</key><dict/>
+        <key>NSExtensionPointIdentifier</key><string>com.apple.FinderSync</string>
+        <key>NSExtensionPrincipalClass</key><string>${FINDER_SYNC_NAME}</string>
+    </dict>
+</dict>
+</plist>
+EXTPLIST
 
 echo "==> 生成 AppIcon.icns …"
 python3 scripts/render_app_icon.py "$ICON_SRC" --inspect
@@ -219,6 +323,27 @@ accessibility_usage() {
     *) printf '%s' '在程序坞图标上显示 AI 剩余额度。只读取程序坞图标的位置，不会操作其他 App。' ;;
   esac
 }
+# 访达右键导航（返回上一级 / 上级目录直达）需要通过 AppleEvents 控制访达窗口。
+apple_events_usage() {
+  case "$1" in
+    zh-Hant) printf '%s' '用於訪達右鍵「返回上一層資料夾」與常用目錄原地導覽，不會存取其他 App 資料。' ;;
+    en) printf '%s' 'Navigates the active Finder window to parent or pinned folders from the right-click menu.' ;;
+    es) printf '%s' 'Navega la ventana activa de Finder a carpetas superiores o fijadas desde el menú contextual.' ;;
+    ko) printf '%s' '우클릭 메뉴에서 현재 Finder 창의 상위 폴더 또는 즐겨찾기 폴더로 이동합니다.' ;;
+    ru) printf '%s' 'Переходит в родительскую или закреплённую папку в текущем окне Finder из контекстного меню.' ;;
+    *) printf '%s' '用于访达右键「返回上一级文件夹」与常用目录原地导航，不会访问其他 App 数据。' ;;
+  esac
+}
+finder_sync_display_name() {
+  case "$1" in
+    zh-Hant) printf '%s' 'Mac小助手右鍵增強' ;;
+    en) printf '%s' 'Mac Assistant Right-Click' ;;
+    es) printf '%s' 'Menú contextual de Mac Assistant' ;;
+    ko) printf '%s' 'Mac 도우미 우클릭 확장' ;;
+    ru) printf '%s' 'Контекстное меню Mac Assistant' ;;
+    *) printf '%s' 'Mac小助手右键增强' ;;
+  esac
+}
 LOCALIZATIONS_XML=""
 for LANG_CODE in $APP_LOCALIZATIONS; do
   mkdir -p "$CONTENTS/Resources/$LANG_CODE.lproj"
@@ -226,7 +351,12 @@ for LANG_CODE in $APP_LOCALIZATIONS; do
 "CFBundleDisplayName" = "$(localized_display_name "$LANG_CODE")";
 "NSBluetoothAlwaysUsageDescription" = "$(bluetooth_usage "$LANG_CODE")";
 "NSAccessibilityUsageDescription" = "$(accessibility_usage "$LANG_CODE")";
+"NSAppleEventsUsageDescription" = "$(apple_events_usage "$LANG_CODE")";
 STRINGS
+  mkdir -p "$FINDER_SYNC_CONTENTS/Resources/$LANG_CODE.lproj"
+  cat > "$FINDER_SYNC_CONTENTS/Resources/$LANG_CODE.lproj/InfoPlist.strings" <<EXTSTRINGS
+"CFBundleDisplayName" = "$(finder_sync_display_name "$LANG_CODE")";
+EXTSTRINGS
   LOCALIZATIONS_XML="$LOCALIZATIONS_XML
         <string>$LANG_CODE</string>"
 done
@@ -366,11 +496,19 @@ if [[ -n "$SIGN_IDENTITY" ]]; then
 else
   RELEASE_MODE=0
   if [[ "${MA_ADHOC:-0}" != "1" ]] && setup_local_signing; then
-    BUILD_KIND="Development (local certificate, not notarized)"
+    if [[ "$DEV_INTERNAL_MODE" -eq 1 ]]; then
+      BUILD_KIND="Developer Internal (local certificate, DO NOT DISTRIBUTE)"
+    else
+      BUILD_KIND="Development (local certificate, not notarized)"
+    fi
   else
     restore_local_signing_keychain
     LOCAL_SIGN_IDENTITY=""
-    BUILD_KIND="Development (ad-hoc, not notarized)"
+    if [[ "$DEV_INTERNAL_MODE" -eq 1 ]]; then
+      BUILD_KIND="Developer Internal (ad-hoc, DO NOT DISTRIBUTE)"
+    else
+      BUILD_KIND="Development (ad-hoc, not notarized)"
+    fi
     if [[ "${MA_ADHOC:-0}" != "1" ]]; then
       echo "⚠️ 本机稳定证书不可用，回退 ad-hoc。覆盖安装会失去完全磁盘访问等 TCC 授权。" >&2
     fi
@@ -398,6 +536,17 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key><true/>
     <key>NSBluetoothAlwaysUsageDescription</key><string>$(bluetooth_usage "$DEVELOPMENT_REGION")</string>
     <key>NSAccessibilityUsageDescription</key><string>$(accessibility_usage "$DEVELOPMENT_REGION")</string>
+    <key>NSAppleEventsUsageDescription</key><string>$(apple_events_usage "$DEVELOPMENT_REGION")</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key><string>${BUNDLE_ID}.url</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>macassistant</string>
+            </array>
+        </dict>
+    </array>
     <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
     <key>NSHumanReadableCopyright</key><string>GNU GPL-3.0 · Open Source</string>
     <key>MacAssistantBuildKind</key><string>${BUILD_KIND}</string>
@@ -415,11 +564,15 @@ if [[ "$RELEASE_MODE" -eq 1 ]]; then
   codesign --force --options runtime --timestamp \
     --sign "$SIGN_IDENTITY" "$HELPERS/libMacAssistantCloneEnv.dylib"
   codesign --force --options runtime --timestamp \
+    --entitlements "$FINDER_SYNC_ENTITLEMENTS" \
+    --sign "$SIGN_IDENTITY" "$FINDER_SYNC_APPEX"
+  codesign --force --options runtime --timestamp \
     --entitlements "$ENTITLEMENTS" \
     --sign "$SIGN_IDENTITY" "$CONTENTS/MacOS/MacAssistant"
   codesign --force --options runtime --timestamp \
     --entitlements "$ENTITLEMENTS" \
     --sign "$SIGN_IDENTITY" "$APP"
+  codesign --verify --strict --verbose=4 "$FINDER_SYNC_APPEX"
   codesign --verify --strict --verbose=4 "$APP"
 
   echo "==> 提交 Apple 公证服务（notarytool，阻塞等待结果）…"
@@ -460,23 +613,31 @@ elif [[ -n "$LOCAL_SIGN_IDENTITY" ]]; then
   local_codesign "$HELPERS/MacAssistantCloneLauncher"
   local_codesign "$HELPERS/MacAssistantEnergyHelper"
   local_codesign "$HELPERS/libMacAssistantCloneEnv.dylib"
+  local_codesign --entitlements "$FINDER_SYNC_ENTITLEMENTS" "$FINDER_SYNC_APPEX"
   local_codesign "$CONTENTS/MacOS/MacAssistant"
   local_codesign "$APP"
+  codesign --verify --strict --verbose=4 "$FINDER_SYNC_APPEX"
   codesign --verify --strict --verbose=4 "$APP"
 else
   echo "==> ad-hoc 开发签名（非 Developer ID、未公证）…"
   codesign --force --sign - "$HELPERS/MacAssistantCloneLauncher"
   codesign --force --sign - "$HELPERS/MacAssistantEnergyHelper"
   codesign --force --sign - "$HELPERS/libMacAssistantCloneEnv.dylib"
+  codesign --force --sign - --entitlements "$FINDER_SYNC_ENTITLEMENTS" "$FINDER_SYNC_APPEX"
   codesign --force --sign - "$CONTENTS/MacOS/MacAssistant"
   codesign --force --sign - "$APP"
+  codesign --verify --strict --verbose=4 "$FINDER_SYNC_APPEX"
   codesign --verify --strict --verbose=4 "$APP"
 fi
 
 echo "==> 计算产物 SHA-256 …"
 shasum -a 256 "$CONTENTS/MacOS/MacAssistant"
 # 同时产出可分发 zip 及其校验值,供发布页公布,便于用户核对下载内容。
-RELEASE_ZIP="$DIST/$APP_NAME-$VERSION.zip"
+if [[ "$DEV_INTERNAL_MODE" -eq 1 ]]; then
+  RELEASE_ZIP="$DIST/$APP_NAME-$VERSION-dev-internal.zip"
+else
+  RELEASE_ZIP="$DIST/$APP_NAME-$VERSION.zip"
+fi
 /usr/bin/ditto -c -k --keepParent "$APP" "$RELEASE_ZIP"
 shasum -a 256 "$RELEASE_ZIP" | tee "$RELEASE_ZIP.sha256"
 
@@ -485,4 +646,7 @@ echo "✅ 完成:$APP"
 echo "   构建种类:$BUILD_KIND"
 echo "   架构:$BUILT_ARCHS"
 echo "   分发包:$RELEASE_ZIP"
+if [[ "$DEV_INTERNAL_MODE" -eq 1 ]]; then
+  echo "   ⚠️ 注意：当前为本机开发者内部版（含脱壳工具），仅限本机测试，切勿公开发布。"
+fi
 echo "   运行:open \"$APP\""

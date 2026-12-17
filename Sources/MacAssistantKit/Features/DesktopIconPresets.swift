@@ -127,7 +127,8 @@ public enum DesktopIconPresets {
         ai("doubao", 0.78, 0.88, 0.96),
         ai("workbuddy", 0.18, 0.78, 0.62),
         ai("glm", 0.18, 0.18, 0.18),
-        ai("muse", 0.45, 0.50, 0.86)
+        ai("muse", 0.45, 0.50, 0.86),
+        ai("antigravity", 0.96, 0.96, 0.97)
     ]
 
     /// 文件夹外形的造型。资源在 `Resources/FolderCostumes/<key>.png`。

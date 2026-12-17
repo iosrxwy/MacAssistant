@@ -23,6 +23,16 @@ public enum AdminRunner {
                 throw AdminRunnerError.notAllowed(executable)
             }
         }
+        if executable == "/bin/cp" {
+            guard AdminRunner.isAllowedHostsCopyInvocation(arguments) else {
+                throw AdminRunnerError.notAllowed(executable)
+            }
+        }
+        if executable == "/bin/launchctl" {
+            guard AdminRunner.isAllowedLaunchctlInvocation(arguments) else {
+                throw AdminRunnerError.notAllowed(executable)
+            }
+        }
         self.executable = executable
         self.arguments = arguments
     }
@@ -35,7 +45,7 @@ public enum AdminRunner {
     public static let allowedExecutables: Set<String> = [
         "/usr/bin/xattr", "/usr/bin/dscacheutil", "/usr/bin/killall", "/bin/kill",
         "/usr/bin/tmutil", "/usr/sbin/softwareupdate", "/usr/bin/purge", "/usr/bin/defaults",
-        "/usr/bin/pmset"
+        "/usr/bin/pmset", "/bin/cp", "/bin/launchctl"
     ]
 
     /// 只允许改系统 Software Update 这一份偏好，避免提权后 `defaults` 写到任意域。
@@ -72,6 +82,41 @@ public enum AdminRunner {
             && (arguments[0] == "-b" || arguments[0] == "-c")
             && arguments[1] == "powermode"
             && (arguments[2] == "0" || arguments[2] == "1" || arguments[2] == "2")
+    }
+
+    /// `/bin/cp` 仅放行把已生成的临时 hosts 文件覆盖写入 `/etc/hosts`，绝不允许写其他路径。
+    public static func isAllowedHostsCopyInvocation(_ arguments: [String]) -> Bool {
+        guard arguments.count == 2 else { return false }
+        let source = arguments[0]
+        let destination = arguments[1]
+        return destination == "/etc/hosts"
+            && source.hasPrefix("/")
+            && !source.contains("..")
+    }
+
+    /// `/bin/launchctl` 仅放行对 `system` / `gui/<uid>` 域的启停与禁用，且 plist 路径限于 `/Library/Launch*`。
+    public static func isAllowedLaunchctlInvocation(_ arguments: [String]) -> Bool {
+        guard arguments.count == 2 || arguments.count == 3 else { return false }
+        let sub = arguments[0]
+        let target = arguments[1]
+        let validTarget = target == "system"
+            || target.hasPrefix("system/")
+            || target.hasPrefix("gui/")
+        guard validTarget else { return false }
+        switch sub {
+        case "enable", "disable":
+            return arguments.count == 2 && (target.hasPrefix("system/") || target.hasPrefix("gui/"))
+        case "bootout", "bootstrap":
+            if arguments.count == 2 {
+                return sub == "bootout" && (target.hasPrefix("system/") || target.hasPrefix("gui/"))
+            }
+            let plistPath = arguments[2]
+            return plistPath.hasSuffix(".plist")
+                && !plistPath.contains("..")
+                && (plistPath.hasPrefix("/Library/LaunchAgents/") || plistPath.hasPrefix("/Library/LaunchDaemons/"))
+        default:
+            return false
+        }
     }
 
     /// `defaults write|delete` 仅放行 Software Update 域里已知的键和固定参数形态。

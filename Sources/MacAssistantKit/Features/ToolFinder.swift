@@ -95,6 +95,22 @@ public enum ToolFinder {
 
     private static let features: [FeatureEntry] = [
         FeatureEntry(
+            id: "menuBarManager",
+            destination: .menuBarManager,
+            keywords: [
+                "导航管理", "菜单栏", "图标管理", "隐藏图标", "折叠图标", "分隔符", "刘海", "间距",
+                "bartender", "ice", "hidden bar", "barbee", "menu bar", "status bar", "hide icons", "spacing"
+            ]
+        ),
+        FeatureEntry(
+            id: "finderRightClick",
+            destination: .finderRightClick,
+            keywords: [
+                "右键", "超级右键", "访达右键", "右键增强", "右键菜单", "返回上一级", "上级文件夹", "新建文件", "打开终端", "复制路径", "剪切",
+                "irightmouse", "rclick", "finder", "context menu", "right click", "parent folder", "new file", "open in terminal", "findersync"
+            ]
+        ),
+        FeatureEntry(
             id: "desktopIcons",
             destination: .desktopIcons,
             keywords: [
@@ -127,11 +143,43 @@ public enum ToolFinder {
             ]
         ),
         FeatureEntry(
+            id: "diskSpace",
+            destination: .diskSpace,
+            keywords: [
+                "磁盘", "空间", "透视", "大文件", "硬盘", "占用", "目录大小", "分析",
+                "disk", "space", "storage", "large files", "analyzer", "folder size"
+            ]
+        ),
+        FeatureEntry(
+            id: "launchItems",
+            destination: .launchItems,
+            keywords: [
+                "启动项", "开机自启", "后台", "守护进程", "代理", "孤儿", "launchagent", "launchdaemon",
+                "startup", "login items", "background", "plist", "launchctl"
+            ]
+        ),
+        FeatureEntry(
+            id: "battery",
+            destination: .battery,
+            keywords: [
+                "电池", "电池管理", "充电", "充电限制", "电量上限", "健康度", "循环次数", "电压", "温度", "航行模式", "高温保护", "放电",
+                "battery", "charge limit", "aldente", "batt", "smc", "sailing", "health", "cycle", "power"
+            ]
+        ),
+        FeatureEntry(
             id: "macApp",
             destination: .macApp,
             keywords: [
                 "注入", "卸载", "卸除", "插件", "卸载插件", "卸除插件",
                 "dylib", "wechat", "微信插件", "inject", "uninject", "plugin", "tweak"
+            ]
+        ),
+        FeatureEntry(
+            id: "binary",
+            destination: .binary,
+            keywords: [
+                "程序解析", "二进制", "mach-o", "macho", "entitlements", "权限", "签名", "头文件",
+                "class-dump", "strings", "字符串", "符号", "diff", "对比", "frida", "hook", "lipo", "otool"
             ]
         )
     ]

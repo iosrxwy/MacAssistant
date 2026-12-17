@@ -13,11 +13,17 @@ struct MacAssistantApp: App {
                 .frame(minWidth: 940, minHeight: 620)
                 .tint(.appAccent)
         }
+        .handlesExternalEvents(matching: [])
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(replacing: .newItem) {}
             CommandGroup(before: .toolbar) {
+                Button(L("palette.menuTitle")) {
+                    NotificationCenter.default.post(name: .openCommandPalette, object: nil)
+                }
+                .keyboardShortcut("k", modifiers: [.command])
+                Divider()
                 Picker(L("about.scene.title"), selection: sceneBinding) {
                     ForEach(SceneBackdropID.allCases) { scene in
                         Text(scene.title).tag(scene.rawValue)
@@ -54,7 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 关掉后侧栏贴窗边、拉满高度，接近 Codex / Finder 的通栏做法。
         UserDefaults.standard.set(false, forKey: "NSSplitViewItemSidebarDefaultsToFloatingAppearance")
         UserDefaults.standard.set(0.0, forKey: "NSSplitViewItemGlassMinimumCornerRadius")
-        AppIconLoader.install()
+        AppIconManager.shared.installOnLaunch()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -69,7 +75,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         DuoStatusBarController.shared.install()
+        MenuBarManagerController.shared.install()
+        FinderRightClickController.shared.install()
         AIQuotaCenter.shared.install()
+        BatteryChargeController.shared.install()
 
         Task.detached(priority: .utility) {
             _ = AppleIDSigningService.renewDueJobs()
@@ -77,12 +86,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        BatteryChargeController.shared.prepareForTermination()
         DuoStatusBarController.shared.prepareForTermination()
+        MenuBarManagerController.shared.prepareForTermination()
+        FinderRightClickController.shared.prepareForTermination()
         AIQuotaCenter.shared.prepareForTermination()
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            _ = FinderRightClickController.shared.handleIncomingURL(url)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         !DuoStatusBarController.shared.isEnabled
+            && !MenuBarManagerController.shared.isEnabled
+            && !BatteryChargeController.shared.settings.limitEnabled
+            && !FinderRightClickController.shared.shouldKeepAliveInBackground
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -90,21 +111,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DuoStatusBarController.shared.showMainWindow()
         }
         return true
-    }
-}
-
-private enum AppIconLoader {
-    static func install() {
-        // 发布 .app 由 Info.plist + AppIcon.icns 提供图标；裸 SwiftPM 运行才读取 Bundle.module。
-        guard Bundle.main.bundleURL.pathExtension.lowercased() != "app" else { return }
-        guard let url = Bundle.module.url(forResource: "AppIcon", withExtension: "png"),
-              let image = NSImage(contentsOf: url),
-              image.size.width > 0,
-              image.size.height > 0
-        else {
-            assertionFailure("SwiftPM AppIcon.png resource is missing or invalid")
-            return
-        }
-        NSApplication.shared.applicationIconImage = image
     }
 }

@@ -114,28 +114,6 @@ cd MacAssistant
 ./build_app.sh release universal
 ```
 
-## 기여자
-
-<table>
-  <tr>
-    <td align="center" width="120">
-      <a href="https://github.com/iosrxwy"><img src="https://github.com/iosrxwy.png?size=120" width="72" height="72" alt="iosrxwy"></a><br>
-      <a href="https://github.com/iosrxwy"><b>iosrxwy</b></a><br>
-      <sub>작성자</sub>
-    </td>
-    <td align="center" width="120">
-      <a href="https://github.com/codex"><img src="https://github.com/codex.png?size=120" width="72" height="72" alt="Codex"></a><br>
-      <a href="https://github.com/codex"><b>Codex</b></a><br>
-      <sub>개발</sub>
-    </td>
-    <td align="center" width="120">
-      <a href="https://x.ai/grok"><img src="https://github.com/xai-org.png?size=120" width="72" height="72" alt="Grok Build"></a><br>
-      <a href="https://x.ai/grok"><b>Grok Build</b></a><br>
-      <sub>개발</sub>
-    </td>
-  </tr>
-</table>
-
 Thanks: [AltSign](https://github.com/rileytestut/AltSign) / [AltStore](https://github.com/altstoreio/AltStore) · [xtool](https://github.com/xtool-org/xtool) · [libimobiledevice](https://libimobiledevice.org) · [Theos](https://github.com/theos/theos) · [zsign](https://github.com/zhlynn/zsign) · [ATBClone](https://github.com/aitobox/ATBClone)
 
 [GNU GPL-3.0](../LICENSE). 배포하는 수정본은 같은 라이선스로 완전한 대응 소스와 함께 제공해야 합니다.

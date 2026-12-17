@@ -107,37 +107,102 @@ enum CleanupProjectArtifacts {
             requiresPyvenvCfg: false,
             kindKey: "cleanup.project-artifact.kind.flutter",
             reinstallKey: "cleanup.project-artifact.reinstall.flutter"
+        ),
+        Rule(
+            kind: "flutter-build",
+            folder: "build",
+            markers: ["pubspec.yaml"],
+            lockfiles: ["pubspec.lock"],
+            refuseNames: [],
+            requiresPyvenvCfg: false,
+            kindKey: "cleanup.project-artifact.kind.flutter-build",
+            reinstallKey: "cleanup.project-artifact.reinstall.flutter-build"
+        ),
+        Rule(
+            kind: "swiftpm",
+            folder: ".build",
+            markers: ["Package.swift"],
+            lockfiles: [],
+            refuseNames: [],
+            requiresPyvenvCfg: false,
+            kindKey: "cleanup.project-artifact.kind.swiftpm",
+            reinstallKey: "cleanup.project-artifact.reinstall.swiftpm"
+        ),
+        Rule(
+            kind: "nextjs",
+            folder: ".next",
+            markers: ["package.json"],
+            lockfiles: [
+                "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+                "bun.lock", "bun.lockb", "npm-shrinkwrap.json"
+            ],
+            refuseNames: [],
+            requiresPyvenvCfg: false,
+            kindKey: "cleanup.project-artifact.kind.nextjs",
+            reinstallKey: "cleanup.project-artifact.reinstall.nextjs"
+        ),
+        Rule(
+            kind: "nuxt",
+            folder: ".nuxt",
+            markers: ["nuxt.config.ts", "nuxt.config.js", "nuxt.config.mjs"],
+            lockfiles: [],
+            refuseNames: [],
+            requiresPyvenvCfg: false,
+            kindKey: "cleanup.project-artifact.kind.nuxt",
+            reinstallKey: "cleanup.project-artifact.reinstall.nuxt"
+        ),
+        Rule(
+            kind: "turbo",
+            folder: ".turbo",
+            markers: ["turbo.json"],
+            lockfiles: [],
+            refuseNames: [],
+            requiresPyvenvCfg: false,
+            kindKey: "cleanup.project-artifact.kind.turbo",
+            reinstallKey: "cleanup.project-artifact.reinstall.turbo"
         )
     ]
 
     /// 这些名字出现在主目录下才扫描。Documents、Desktop、Downloads 不在其中。
     static let rootNames = [
-        "Developer", "Projects", "src", "code", "repos", "workspace", "dev", "Work", "work"
+        "Developer", "Projects", "src", "code", "repos", "workspace", "Workspace",
+        "dev", "Work", "work", "GitHub", "Sites", "IdeaProjects", "AndroidStudioProjects"
     ]
 
     private static let skippedDirectoryNames: Set<String> = [
         "node_modules", "Pods", "target", ".git", ".gradle", ".venv", "venv",
-        ".dart_tool", "DerivedData", "Carthage", "vendor", ".build", "dist", "build"
+        ".dart_tool", ".next", ".nuxt", ".turbo", ".svelte-kit",
+        "DerivedData", "Carthage", "vendor", ".build", "dist", "build"
     ]
 
     private static let maxDepth = 5
     private static let visitLimit = 4_000
     private static let resultLimit = 200
 
-    static func definitions(home: URL, activity: Activity) -> [CleanupTargetDefinition] {
+    static func definitions(
+        home: URL,
+        activity: Activity,
+        customRoots: [URL] = [],
+        minimumAgeDays: Int = 0,
+        referenceDate: Date = Date()
+    ) -> [CleanupTargetDefinition] {
         guard let workingDirectories = activity.workingDirectories else { return [] }
         let home = home.standardizedFileURL
+        let cutoffDate: Date? = minimumAgeDays > 0
+            ? referenceDate.addingTimeInterval(-TimeInterval(minimumAgeDays) * 86_400)
+            : nil
         var found: [CleanupTargetDefinition] = []
         var seenPaths = Set<String>()
         var seenInodes = Set<String>()
         var visits = 0
 
-        for root in scanRoots(home: home) {
+        for root in scanRoots(home: home, customRoots: customRoots) {
             walk(
                 directory: root,
                 depth: 0,
                 home: home,
                 workingDirectories: workingDirectories,
+                cutoffDate: cutoffDate,
                 found: &found,
                 seenPaths: &seenPaths,
                 seenInodes: &seenInodes,
@@ -166,13 +231,14 @@ enum CleanupProjectArtifacts {
         return dir.hasPrefix(prefix)
     }
 
-    private static func scanRoots(home: URL) -> [URL] {
+    private static func scanRoots(home: URL, customRoots: [URL]) -> [URL] {
         var roots: [URL] = []
         var seen = Set<String>()
-        for name in rootNames {
-            let candidate = home.appendingPathComponent(name, isDirectory: true)
+        let candidates = rootNames.map { home.appendingPathComponent($0, isDirectory: true) } + customRoots
+        for candidate in candidates {
             guard let real = CleanupDiscovery.realDirectory(candidate) else { continue }
-            guard real.standardizedFileURL.path != home.path else { continue }
+            let path = real.standardizedFileURL.path
+            guard path != home.path, path.hasPrefix(home.path + "/") else { continue }
             guard !CleanupDeniedPaths.contains(real, homeDirectory: home) else { continue }
             guard let key = inodeKey(real), seen.insert(key).inserted else { continue }
             roots.append(real)
@@ -185,6 +251,7 @@ enum CleanupProjectArtifacts {
         depth: Int,
         home: URL,
         workingDirectories: Set<String>,
+        cutoffDate: Date?,
         found: inout [CleanupTargetDefinition],
         seenPaths: inout Set<String>,
         seenInodes: inout Set<String>,
@@ -204,6 +271,7 @@ enum CleanupProjectArtifacts {
                     rule: rule,
                     project: project,
                     home: home,
+                    cutoffDate: cutoffDate,
                     seenPaths: &seenPaths
                 ) else { continue }
                 found.append(item)
@@ -220,6 +288,7 @@ enum CleanupProjectArtifacts {
                 depth: depth + 1,
                 home: home,
                 workingDirectories: workingDirectories,
+                cutoffDate: cutoffDate,
                 found: &found,
                 seenPaths: &seenPaths,
                 seenInodes: &seenInodes,
@@ -232,6 +301,7 @@ enum CleanupProjectArtifacts {
         rule: Rule,
         project: URL,
         home: URL,
+        cutoffDate: Date?,
         seenPaths: inout Set<String>
     ) -> CleanupTargetDefinition? {
         guard rule.markers.contains(where: { regularFile(relativeURL(project, $0)) }) else {
@@ -252,6 +322,9 @@ enum CleanupProjectArtifacts {
             return nil
         }
         if rule.requiresPyvenvCfg, !regularFile(real.appendingPathComponent("pyvenv.cfg")) {
+            return nil
+        }
+        if let cutoffDate, isProjectRecentlyActive(project: project, artifact: real, cutoff: cutoffDate) {
             return nil
         }
         guard !isEmptyDirectory(real) else { return nil }
@@ -277,6 +350,25 @@ enum CleanupProjectArtifacts {
             ),
             activityRoot: project
         )
+    }
+
+    private static func isProjectRecentlyActive(project: URL, artifact: URL, cutoff: Date) -> Bool {
+        let probes = [
+            project,
+            artifact,
+            project.appendingPathComponent(".git/index"),
+            project.appendingPathComponent(".git/HEAD")
+        ]
+        for probe in probes {
+            var info = stat()
+            if lstat(probe.path, &info) == 0 {
+                let mtime = Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec))
+                if mtime > cutoff {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private static func isUserGradleHome(_ url: URL, home: URL) -> Bool {

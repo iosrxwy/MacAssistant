@@ -23,20 +23,25 @@ final class DefaultAppModel: ObservableObject {
         }
     }
 
+    deinit {
+        reloadTask?.cancel()
+    }
+
     func reload() {
         reloadTask?.cancel()
         loading = true
-        reloadTask = Task { [service] in
-            let loaded: Result<[DefaultAppRowModel], Error> = Result {
-                try service.rows()
-            }
-            guard !Task.isCancelled else { return }
-            loading = false
+        let service = self.service
+        reloadTask = Task { [weak self] in
+            let loaded: Result<[DefaultAppRowModel], Error> = await Task.detached(priority: .userInitiated) {
+                Result { try service.rows() }
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.loading = false
             switch loaded {
             case .success(let rows):
                 self.rows = rows
             case .failure(let error):
-                show(error)
+                self.show(error)
             }
         }
     }
@@ -234,20 +239,25 @@ struct DefaultAppView: View {
         ) {
             controls
             if !model.status.isEmpty {
-                Text(model.status)
-                    .font(.callout)
-                    .foregroundStyle(model.statusIsError ? Color.red : Color.secondary)
-                    .textSelection(.enabled)
-                    .accessibilityIdentifier("defaultapp.status")
+                NoticeBanner(
+                    text: model.status,
+                    icon: model.statusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                    tint: model.statusIsError ? .red : .appAccent
+                )
+                .accessibilityIdentifier("defaultapp.status")
             }
             if model.loading && model.rows.isEmpty {
-                ProgressView(L("defaultapp.status.loading"))
-                    .frame(maxWidth: .infinity, minHeight: 120)
+                Card(padding: 32) {
+                    ProgressView(L("defaultapp.status.loading"))
+                        .frame(maxWidth: .infinity, minHeight: 80)
+                }
             } else if sections.isEmpty {
-                Text(L("defaultapp.empty"))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 80)
+                Card(padding: 32) {
+                    Text(L("defaultapp.empty"))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 60)
+                }
             } else {
                 ForEach(sections, id: \.title) { section in
                     sectionCard(section.title, rows: section.rows)
@@ -266,6 +276,7 @@ struct DefaultAppView: View {
                 }
                 .disabled(model.loading)
                 .keyboardShortcut("r", modifiers: [.command])
+                .softActionButtonStyle(.secondary)
                 .accessibilityIdentifier("defaultapp.refresh")
                 Button {
                     confirmRestoreAll = true
@@ -273,6 +284,7 @@ struct DefaultAppView: View {
                     Label(L("defaultapp.restoreAll"), systemImage: "arrow.uturn.backward")
                 }
                 .disabled(!model.canRestoreAny || model.loading)
+                .softActionButtonStyle(.secondary)
                 .accessibilityIdentifier("defaultapp.restoreAll")
             }
         }
@@ -323,36 +335,24 @@ struct DefaultAppView: View {
 
     private var controls: some View {
         Card {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                    TextField(L("defaultapp.search"), text: $query)
-                        .textFieldStyle(.plain)
-                        .accessibilityLabel(L("defaultapp.search.accessibility"))
-                        .accessibilityIdentifier("defaultapp.search")
-                    if !query.isEmpty {
-                        Button {
-                            query = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(L("defaultapp.clearSearch"))
-                    }
-                }
+            HStack(spacing: 12) {
+                SoftSearchField(
+                    placeholder: L("defaultapp.search"),
+                    text: $query
+                )
+                .accessibilityLabel(L("defaultapp.search.accessibility"))
+                .accessibilityIdentifier("defaultapp.search")
+
                 HStack(spacing: 8) {
                     TextField(L("defaultapp.add.prompt"), text: $draft)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 180)
+                        .textFieldStyle(.soft)
+                        .frame(width: 160)
                         .onSubmit(addDraft)
                         .accessibilityIdentifier("defaultapp.addField")
                     Button(L("defaultapp.add"), action: addDraft)
                         .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .softActionButtonStyle(.prominent)
                         .accessibilityIdentifier("defaultapp.add")
-                    Spacer(minLength: 0)
                 }
             }
         }
@@ -446,12 +446,14 @@ struct DefaultAppView: View {
                 model.beginChange(row.fileExtension)
             }
             .disabled(!row.canChange || model.loading)
+            .softActionButtonStyle(.secondary)
             .controlSize(.small)
             .accessibilityIdentifier("defaultapp.change.\(row.fileExtension)")
             Button(L("defaultapp.restore")) {
                 model.restore(row.fileExtension, allowShared: false)
             }
             .disabled(!row.canRestore || model.loading)
+            .softActionButtonStyle(.secondary)
             .controlSize(.small)
             .help(restoreHelp(row))
             .accessibilityIdentifier("defaultapp.restore.\(row.fileExtension)")

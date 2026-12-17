@@ -53,6 +53,9 @@ public final class IpaWorkbenchController: ObservableObject {
     @Published public var acknowledgedFilterMismatch = false
 
     // MARK: 目标上下文
+    #if DEV_APP_DECRYPT
+    @Published public private(set) var targetEncryption: IpaEncryptionSummary?
+    #endif
     @Published public private(set) var targetIdentity: TweakFilterTargetIdentity?
     @Published public private(set) var requiredProfileBundleIDs: [String] = []
     /// 当前目标包 Info.plist 里的显示名 / 包名 / 版本，供预设输入框自动填充。
@@ -167,8 +170,21 @@ public final class IpaWorkbenchController: ObservableObject {
         self.artifactState = nil
         self.audit = nil
         sourceAppMetadata = nil
+        #if DEV_APP_DECRYPT
+        targetEncryption = nil
+        #endif
         clearIdentityOverrides()
     }
+
+    #if DEV_APP_DECRYPT
+    /// 用脱壳后的 IPA 替换当前目标快照，并清掉执行态以便重新预检。
+    public func replaceTargetWithDecryptedIPA(at url: URL) throws {
+        adoptSnapshot(try ImmutableSourceSnapshot.make(of: url))
+        phase = .sourceSnapshot
+        preflightReport = nil
+        executionResult = nil
+    }
+    #endif
 
     /// 从源快照读取目标身份与需覆盖的 profile bundle ID(同步版,便于测试)。
     public func loadTargetContext() throws {
@@ -178,7 +194,16 @@ public final class IpaWorkbenchController: ObservableObject {
         let required = (try? SigningService.profileBundleIDs(in: session.appURL)) ?? []
         applyTargetContext(identity: identity, requiredBundleIDs: required)
         applySourceMetadata(try AppBundleMetadataSummary.read(from: session.appURL))
+        #if DEV_APP_DECRYPT
+        targetEncryption = try IpaDecryptionService.encryptionSummary(for: snapshot.injectionInput)
+        #endif
     }
+
+    #if DEV_APP_DECRYPT
+    public func applyTargetEncryption(_ summary: IpaEncryptionSummary?) {
+        targetEncryption = summary
+    }
+    #endif
 
     /// 登记后台读到的目标上下文。仅做赋值。
     public func applyTargetContext(identity: TweakFilterTargetIdentity?, requiredBundleIDs: [String]) {

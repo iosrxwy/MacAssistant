@@ -114,28 +114,6 @@ cd MacAssistant
 ./build_app.sh release universal
 ```
 
-## Участники
-
-<table>
-  <tr>
-    <td align="center" width="120">
-      <a href="https://github.com/iosrxwy"><img src="https://github.com/iosrxwy.png?size=120" width="72" height="72" alt="iosrxwy"></a><br>
-      <a href="https://github.com/iosrxwy"><b>iosrxwy</b></a><br>
-      <sub>Автор</sub>
-    </td>
-    <td align="center" width="120">
-      <a href="https://github.com/codex"><img src="https://github.com/codex.png?size=120" width="72" height="72" alt="Codex"></a><br>
-      <a href="https://github.com/codex"><b>Codex</b></a><br>
-      <sub>Разработка</sub>
-    </td>
-    <td align="center" width="120">
-      <a href="https://x.ai/grok"><img src="https://github.com/xai-org.png?size=120" width="72" height="72" alt="Grok Build"></a><br>
-      <a href="https://x.ai/grok"><b>Grok Build</b></a><br>
-      <sub>Разработка</sub>
-    </td>
-  </tr>
-</table>
-
 Thanks: [AltSign](https://github.com/rileytestut/AltSign) / [AltStore](https://github.com/altstoreio/AltStore) · [xtool](https://github.com/xtool-org/xtool) · [libimobiledevice](https://libimobiledevice.org) · [Theos](https://github.com/theos/theos) · [zsign](https://github.com/zhlynn/zsign) · [ATBClone](https://github.com/aitobox/ATBClone)
 
 [GNU GPL-3.0](../LICENSE). Распространяемые изменения должны оставаться свободным ПО под той же лицензией, с полным соответствующим исходным кодом.

@@ -42,6 +42,16 @@ public enum FileSystemHelper {
         return try body()
     }
 
+    public static func withSecurityScopedAccess<T>(
+        to urls: [URL],
+        _ body: () async throws -> T
+    ) async rethrows -> T {
+        let uniqueURLs = Array(Set(urls))
+        let accessed = uniqueURLs.filter { $0.startAccessingSecurityScopedResource() }
+        defer { accessed.forEach { $0.stopAccessingSecurityScopedResource() } }
+        return try await body()
+    }
+
     /// 把沙盒/TCC 的笼统错误转成包含具体路径和系统设置入口的提示。
     public static func userFacingAccessError(_ error: Error, paths: [URL]) -> String {
         let listedPaths = Array(Set(paths.map(\.standardizedFileURL.path))).sorted()

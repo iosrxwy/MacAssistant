@@ -78,7 +78,8 @@ struct SlimTab: View {
             } label: {
                 Label(busy ? L("slimtab.slimming") : L("slimtab.start"), systemImage: "scissors").frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent).controlSize(.large)
+            .softActionButtonStyle(.prominent)
+            .controlSize(.large)
             .disabled(busy || ipaURL == nil || (stripSymbols && !stripConfirmed))
 
             if !summary.isEmpty {

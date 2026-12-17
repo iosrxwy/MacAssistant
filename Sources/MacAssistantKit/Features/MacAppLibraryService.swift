@@ -7,6 +7,18 @@ import AppKit
 
 /// 扫描本机 Applications 目录，并按显示名 / 文件名做搜索。
 public enum MacAppLibrary {
+    public struct InstalledAppEntry: Identifiable, Hashable, Sendable {
+        public let url: URL
+        public let installDate: Date
+
+        public var id: URL { url }
+
+        public init(url: URL, installDate: Date) {
+            self.url = url
+            self.installDate = installDate
+        }
+    }
+
     public static var defaultSearchDirectories: [URL] {
         [
             URL(fileURLWithPath: "/Applications", isDirectory: true),
@@ -24,6 +36,55 @@ public enum MacAppLibrary {
         return Array(Set(found)).sorted {
             displayName(of: $0).localizedStandardCompare(displayName(of: $1)) == .orderedAscending
         }
+    }
+
+    /// 扫描已安装应用并按安装时间（加入目录时间优先）逆序排列，最新安装的排在最前。
+    public static func discoverRecentEntries(
+        in directories: [URL] = defaultSearchDirectories
+    ) -> [InstalledAppEntry] {
+        let keys: [URLResourceKey] = [
+            .isDirectoryKey,
+            .addedToDirectoryDateKey,
+            .creationDateKey,
+            .contentModificationDateKey
+        ]
+        var seen = Set<URL>()
+        var entries: [InstalledAppEntry] = []
+        for directory in directories {
+            let children = (try? FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: keys,
+                options: [.skipsHiddenFiles]
+            )) ?? []
+            for child in children where isAppBundle(child) {
+                let standardized = child.standardizedFileURL
+                guard seen.insert(standardized).inserted else { continue }
+                entries.append(InstalledAppEntry(url: standardized, installDate: installDate(of: child)))
+            }
+        }
+        return sortByRecentInstall(entries)
+    }
+
+    public static func sortByRecentInstall(_ entries: [InstalledAppEntry]) -> [InstalledAppEntry] {
+        entries.sorted { lhs, rhs in
+            if lhs.installDate != rhs.installDate {
+                return lhs.installDate > rhs.installDate
+            }
+            return displayName(of: lhs.url)
+                .localizedStandardCompare(displayName(of: rhs.url)) == .orderedAscending
+        }
+    }
+
+    public static func installDate(of app: URL) -> Date {
+        let values = try? app.resourceValues(forKeys: [
+            .addedToDirectoryDateKey,
+            .creationDateKey,
+            .contentModificationDateKey
+        ])
+        return values?.addedToDirectoryDate
+            ?? values?.creationDate
+            ?? values?.contentModificationDate
+            ?? .distantPast
     }
 
     private static func apps(in directory: URL) -> [URL] {

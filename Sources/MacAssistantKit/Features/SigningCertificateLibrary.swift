@@ -90,7 +90,12 @@ public enum SigningCertificateLibrary {
         p12At url: URL,
         password: String
     ) throws -> StoredSigningCertificate {
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: root,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
         var index = readIndex()
         let expiration = identity.expiration ?? SigningService.certificateExpiration(for: identity.id)
         var entry = index.certificates.first { $0.identityID.caseInsensitiveCompare(identity.id) == .orderedSame }

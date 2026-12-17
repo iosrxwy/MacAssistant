@@ -76,7 +76,18 @@ public final class WorkspaceStore: ObservableObject {
     @Published public private(set) var pendingSearchQuery: String?
     @Published public private(set) var pendingDylibItemID: WorkspaceItem.ID?
     @Published public private(set) var pendingDebDraft: DebDraft?
+    @Published public private(set) var pendingDebInspectURL: URL?
+    @Published public private(set) var pendingDebConvertURL: URL?
+    @Published public private(set) var pendingDebRepackDirectoryURL: URL?
+    @Published public private(set) var pendingBinaryInspectURL: URL?
     @Published public private(set) var pendingAppCloneURL: URL?
+    #if DEV_APP_DECRYPT
+    /// 脱壳页把工作台目标交接到 IPA 插件注入。
+    @Published public private(set) var pendingIPATargetHandoff: URL?
+    @Published public private(set) var pendingIPASubtab: String?
+    /// 从工作台 / 安装页跳到「应用脱壳」时预填的 IPA。
+    @Published public private(set) var pendingDecryptPrefillIPA: URL?
+    #endif
     private var managedRoots: [URL] = []
 
     public init() {}
@@ -211,6 +222,46 @@ public final class WorkspaceStore: ObservableObject {
         return items[id]
     }
 
+    public func openDebInspector(fileURL: URL) {
+        pendingDebInspectURL = fileURL
+        requestedDestination = .deb
+    }
+
+    public func consumePendingDebInspectURL() -> URL? {
+        defer { pendingDebInspectURL = nil }
+        return pendingDebInspectURL
+    }
+
+    public func openDebConverter(fileURL: URL) {
+        pendingDebConvertURL = fileURL
+        requestedDestination = .deb
+    }
+
+    public func consumePendingDebConvertURL() -> URL? {
+        defer { pendingDebConvertURL = nil }
+        return pendingDebConvertURL
+    }
+
+    public func openDebRepack(directoryURL: URL) {
+        pendingDebRepackDirectoryURL = directoryURL
+        requestedDestination = .deb
+    }
+
+    public func consumePendingDebRepackDirectoryURL() -> URL? {
+        defer { pendingDebRepackDirectoryURL = nil }
+        return pendingDebRepackDirectoryURL
+    }
+
+    public func openInBinary(fileURL: URL) {
+        pendingBinaryInspectURL = fileURL
+        requestedDestination = .binary
+    }
+
+    public func consumePendingBinaryInspectURL() -> URL? {
+        defer { pendingBinaryInspectURL = nil }
+        return pendingBinaryInspectURL
+    }
+
     public func requestAppClone(source: URL) {
         pendingAppCloneURL = source
         requestedDestination = .appClone
@@ -220,6 +271,35 @@ public final class WorkspaceStore: ObservableObject {
         defer { pendingAppCloneURL = nil }
         return pendingAppCloneURL
     }
+
+    #if DEV_APP_DECRYPT
+    /// 脱壳完成后送到 IPA 插件注入工作台。
+    public func handoffDecryptedIPAToInjection(_ url: URL, injectionSubtab: String) {
+        pendingIPATargetHandoff = url
+        pendingIPASubtab = injectionSubtab
+        requestedDestination = .ipa
+    }
+
+    public func openAppDecrypt(prefillIPA: URL? = nil) {
+        pendingDecryptPrefillIPA = prefillIPA
+        requestedDestination = .appDecrypt
+    }
+
+    public func consumePendingDecryptPrefillIPA() -> URL? {
+        defer { pendingDecryptPrefillIPA = nil }
+        return pendingDecryptPrefillIPA
+    }
+
+    public func consumePendingIPATargetHandoff() -> URL? {
+        defer { pendingIPATargetHandoff = nil }
+        return pendingIPATargetHandoff
+    }
+
+    public func consumePendingIPASubtab() -> String? {
+        defer { pendingIPASubtab = nil }
+        return pendingIPASubtab
+    }
+    #endif
 
     public func consumePendingDebDraft() -> [WorkspaceItem] {
         defer { pendingDebDraft = nil }

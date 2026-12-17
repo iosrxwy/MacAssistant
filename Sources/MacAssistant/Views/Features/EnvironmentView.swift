@@ -36,8 +36,6 @@ struct EnvironmentView: View {
                 ? L("env.checking")
                 : L("env.subtitle", availableCount, tools.count)
         ) {
-            theosCard
-
             Card {
                 if tools.isEmpty {
                     HStack(spacing: 10) {
@@ -58,12 +56,14 @@ struct EnvironmentView: View {
                 }
             }
 
+            theosCard
+
             if !installLogs.isEmpty {
                 Card {
                     VStack(alignment: .leading, spacing: 10) {
                         Text(L("env.installStatus")).font(.headline)
                         ForEach(installLogs.keys.sorted(), id: \.self) { id in
-                            VStack(alignment: .leading, spacing: 4) {
+                            VStack(alignment: .leading, spacing: 6) {
                                 HStack {
                                     Text(id).font(.callout.weight(.medium))
                                     Spacer()
@@ -73,10 +73,7 @@ struct EnvironmentView: View {
                                         StatusBadge(ok: success)
                                     }
                                 }
-                                Text(installLogs[id] ?? "")
-                                    .font(.footnote.monospaced())
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
+                                ConsoleView(text: installLogs[id] ?? "", minHeight: 96)
                             }
                         }
                     }
@@ -94,19 +91,19 @@ struct EnvironmentView: View {
             ))
             .font(.footnote)
             .foregroundStyle(.secondary)
-        }
-        .task {
-            if tools.isEmpty { await refresh() }
-        }
-        .toolbar {
+        } trailing: {
             Button {
                 Task { await refresh() }
             } label: {
                 Label(L("env.refresh"), systemImage: "arrow.clockwise")
             }
+            .softActionButtonStyle(.secondary)
             .disabled(isChecking)
             .help(L("env.refresh.help"))
             .accessibilityIdentifier("environment.refresh")
+        }
+        .task {
+            if tools.isEmpty { await refresh() }
         }
         .alert(L("env.confirmInstall"), isPresented: $showConfirmation) {
             Button(L("common.cancel"), role: .cancel) {
@@ -125,7 +122,7 @@ struct EnvironmentView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     Label("Theos 制作环境", systemImage: "hammer.fill")
-                        .font(.callout.weight(.semibold))
+                        .font(.headline)
                     Spacer(minLength: 8)
                     if let theos {
                         StatusBadge(ok: theos.isReadyToBuild)
@@ -153,17 +150,23 @@ struct EnvironmentView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     FilePickerButton(title: "选择 Theos 目录", systemImage: "folder", chooseDirectory: true) {
                         selectedTheosRoot = $0
                         Task { await refresh() }
                     }
+                    .softActionButtonStyle(.secondary)
+                    .controlSize(.small)
                     Button("安装说明") {
                         NSWorkspace.shared.open(TheosEnvironmentService.officialInstallationURL)
                     }
+                    .softActionButtonStyle(.secondary)
+                    .controlSize(.small)
                     Button(managedTheosExists ? "更新内置 Theos" : "安装内置 Theos") {
                         showTheosConfirmation = true
                     }
+                    .softActionButtonStyle(.prominent)
+                    .controlSize(.small)
                     .disabled(theosInstalling)
                     Spacer(minLength: 0)
                 }
@@ -174,10 +177,7 @@ struct EnvironmentView: View {
                     }
                 }
                 if !theosInstallLog.isEmpty {
-                    Text(theosInstallLog)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
+                    ConsoleView(text: theosInstallLog, minHeight: 96)
                 }
             }
         }
@@ -322,7 +322,9 @@ struct EnvironmentView: View {
                 var output = result.combinedOutput
                 if case let .homebrewFormula(formula) = tool.installStrategy,
                    let brewPath = ExternalTool.brew.path {
-                    let version = try Shell.run(brewPath, ["list", "--versions", formula])
+                    let version = try await Task.detached(priority: .utility) {
+                        try Shell.run(brewPath, ["list", "--versions", formula])
+                    }.value
                     if version.succeeded {
                         output += L(
                             "env.install.version",

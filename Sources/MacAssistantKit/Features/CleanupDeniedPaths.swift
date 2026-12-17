@@ -40,22 +40,49 @@ public enum CleanupDeniedPaths: Sendable {
         "com.apple.cloudkit",
         "com.apple.cloudd",
         "com.apple.FileProvider",
+        "com.google.DriveFS",
         "pypoetry"
     ]
 
-    public static func contains(_ url: URL, homeDirectory: URL) -> Bool {
+    /// 预拆分的路径分量，避免在扫描数十万文件时重复 split。
+    private static let relativePrefixComponents: [[String]] = relativePrefixes.map {
+        $0.split(separator: "/").map(String.init)
+    }
+
+    public static func contains(
+        _ url: URL,
+        homeDirectory: URL,
+        resolveSymlinks: Bool = true
+    ) -> Bool {
         let home = homeDirectory.standardizedFileURL
         let requested = url.standardizedFileURL
-        if matches(requested, home: home) { return true }
+        if matches(requested, homeComponents: home.pathComponents) { return true }
 
+        guard resolveSymlinks else { return false }
         let resolved = url.resolvingSymlinksInPath().standardizedFileURL
         if resolved.path != requested.path {
-            return matches(resolved, home: home)
+            return matches(resolved, homeComponents: home.pathComponents)
         }
         return false
     }
 
-    private static func matches(_ url: URL, home: URL) -> Bool {
+    /// 供高频枚举热路径使用：调用方预计算 `homeComponents`，并在已确认非 symlink 的子树中跳过 `realpath`。
+    static func containsFast(
+        _ url: URL,
+        homeComponents: [String],
+        resolveSymlinks: Bool
+    ) -> Bool {
+        let requested = url.standardizedFileURL
+        if matches(requested, homeComponents: homeComponents) { return true }
+        guard resolveSymlinks else { return false }
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+        if resolved.path != requested.path {
+            return matches(resolved, homeComponents: homeComponents)
+        }
+        return false
+    }
+
+    private static func matches(_ url: URL, homeComponents: [String]) -> Bool {
         let components = url.pathComponents
         if components.contains(where: { $0.contains("com~apple~") }) {
             return true
@@ -67,13 +94,11 @@ public enum CleanupDeniedPaths: Sendable {
             return true
         }
 
-        let homeComponents = home.pathComponents
         guard components.starts(with: homeComponents), components.count > homeComponents.count else {
             return false
         }
         let relative = components.dropFirst(homeComponents.count)
-        for prefix in relativePrefixes {
-            let prefixComponents = prefix.split(separator: "/").map(String.init)
+        for prefixComponents in relativePrefixComponents {
             if relative.starts(with: prefixComponents) {
                 return true
             }

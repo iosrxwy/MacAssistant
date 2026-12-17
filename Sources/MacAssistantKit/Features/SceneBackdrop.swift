@@ -395,6 +395,8 @@ public struct SceneBackdropRecipe: Sendable, Equatable {
     public let mesh: [SceneColor]
     public let cardOpacity: Double
     public let looksDark: Bool
+    /// 是否适合叠一层柔和漂浮微光粒子。纸面、点阵、极简暗夜类背景保持克制，不叠浮尘。
+    public let allowsMotes: Bool
 
     public init(
         base: SceneColor,
@@ -404,7 +406,8 @@ public struct SceneBackdropRecipe: Sendable, Equatable {
         hillColors: [SceneColor] = [],
         mesh: [SceneColor] = [],
         cardOpacity: Double,
-        looksDark: Bool
+        looksDark: Bool,
+        allowsMotes: Bool = false
     ) {
         self.base = base
         self.secondary = secondary
@@ -414,6 +417,68 @@ public struct SceneBackdropRecipe: Sendable, Equatable {
         self.mesh = mesh
         self.cardOpacity = cardOpacity
         self.looksDark = looksDark
+        self.allowsMotes = allowsMotes
+    }
+
+    /// 鼠标静止时仍需慢速推进的氛围层（星空闪烁、远山微动）。
+    public var hasAmbientMotion: Bool {
+        overlays.contains(.stars) || overlays.contains(.hills)
+    }
+
+    /// 是否有任何随时间或指针变化的元素；纯静态画布（如无边记点阵）完全零定时开销。
+    public var hasDynamicElements: Bool {
+        !blobs.isEmpty || hasAmbientMotion || overlays.contains(.spotlight) || allowsMotes
+    }
+}
+
+/// 背景动态层的统一调度策略：窗口不可见、低电量模式、减弱动态效果或无动态元素时彻底停钟并卸掉鼠标监听。
+public struct SceneBackdropMotionPolicy: Equatable, Sendable {
+    public let shouldRunTimeline: Bool
+    public let shouldTrackPointer: Bool
+    public let frameInterval: TimeInterval
+
+    /// 指针移动时的动态帧率：静态底图已拆出，单帧仅重绘光斑与少量星点，10 帧顺滑且开销极低。
+    public static let activeFrameInterval: TimeInterval = 1.0 / 10.0
+    /// 星空 / 远山在静止时的慢速呼吸节奏。
+    public static let ambientFrameInterval: TimeInterval = 1.0
+
+    public static func resolve(
+        animated: Bool,
+        reduceTransparency: Bool,
+        reduceMotion: Bool,
+        lowPowerMode: Bool,
+        appActive: Bool,
+        windowVisible: Bool,
+        windowMiniaturized: Bool,
+        displayAsleep: Bool,
+        hasDynamicContent: Bool,
+        hasAmbientMotion: Bool,
+        pointerMoving: Bool
+    ) -> SceneBackdropMotionPolicy {
+        let canAnimate = animated
+            && !reduceTransparency
+            && !reduceMotion
+            && !lowPowerMode
+            && appActive
+            && windowVisible
+            && !windowMiniaturized
+            && !displayAsleep
+            && hasDynamicContent
+
+        guard canAnimate else {
+            return SceneBackdropMotionPolicy(
+                shouldRunTimeline: false,
+                shouldTrackPointer: false,
+                frameInterval: ambientFrameInterval
+            )
+        }
+
+        let running = pointerMoving || hasAmbientMotion
+        return SceneBackdropMotionPolicy(
+            shouldRunTimeline: running,
+            shouldTrackPointer: true,
+            frameInterval: pointerMoving ? activeFrameInterval : ambientFrameInterval
+        )
     }
 }
 
@@ -425,42 +490,44 @@ extension SceneBackdropRecipe {
         looksDark: false
     )
 
-    // MARK: 晴空 — 连续天色，不用色带远山
+    // MARK: 晴空 — 晨光与澄澈天色，不用色带远山
 
     static let safariLight = SceneBackdropRecipe(
-        base: SceneColor(0.93, 0.91, 0.90),
-        secondary: SceneColor(0.82, 0.88, 0.90),
+        base: SceneColor(0.93, 0.94, 0.96),
+        secondary: SceneColor(0.80, 0.89, 0.95),
         blobs: [
-            SceneBlob(SceneColor(1.00, 0.94, 0.88), x: 0.18, y: 0.12, radius: 0.62, opacity: 0.42),
-            SceneBlob(SceneColor(0.78, 0.90, 0.96), x: 0.82, y: 0.16, radius: 0.58, opacity: 0.38),
-            SceneBlob(SceneColor(0.70, 0.84, 0.86), x: 0.48, y: 0.78, radius: 0.55, opacity: 0.28)
+            SceneBlob(SceneColor(1.00, 0.93, 0.84), x: 0.16, y: 0.12, radius: 0.60, opacity: 0.46),
+            SceneBlob(SceneColor(0.68, 0.86, 0.98), x: 0.84, y: 0.16, radius: 0.58, opacity: 0.42),
+            SceneBlob(SceneColor(0.66, 0.84, 0.90), x: 0.48, y: 0.82, radius: 0.56, opacity: 0.30)
         ],
         overlays: [.grain],
         mesh: mesh(
-            SceneColor(0.97, 0.92, 0.88), SceneColor(0.92, 0.93, 0.94), SceneColor(0.84, 0.91, 0.96),
-            SceneColor(0.92, 0.90, 0.88), SceneColor(0.86, 0.90, 0.92), SceneColor(0.78, 0.88, 0.92),
-            SceneColor(0.82, 0.86, 0.86), SceneColor(0.74, 0.84, 0.86), SceneColor(0.68, 0.82, 0.86)
+            SceneColor(0.99, 0.95, 0.90), SceneColor(0.93, 0.95, 0.98), SceneColor(0.82, 0.91, 0.98),
+            SceneColor(0.94, 0.93, 0.93), SceneColor(0.87, 0.92, 0.96), SceneColor(0.77, 0.88, 0.96),
+            SceneColor(0.84, 0.89, 0.91), SceneColor(0.76, 0.86, 0.91), SceneColor(0.70, 0.84, 0.91)
         ),
         cardOpacity: 0.36,
-        looksDark: false
+        looksDark: false,
+        allowsMotes: true
     )
 
     static let safariDark = SceneBackdropRecipe(
-        base: SceneColor(0.10, 0.14, 0.20),
-        secondary: SceneColor(0.08, 0.16, 0.22),
+        base: SceneColor(0.085, 0.13, 0.20),
+        secondary: SceneColor(0.065, 0.14, 0.22),
         blobs: [
-            SceneBlob(SceneColor(0.72, 0.48, 0.38), x: 0.20, y: 0.10, radius: 0.50, opacity: 0.22),
-            SceneBlob(SceneColor(0.28, 0.48, 0.68), x: 0.82, y: 0.18, radius: 0.55, opacity: 0.28),
-            SceneBlob(SceneColor(0.18, 0.32, 0.42), x: 0.50, y: 0.78, radius: 0.50, opacity: 0.20)
+            SceneBlob(SceneColor(0.78, 0.48, 0.38), x: 0.18, y: 0.10, radius: 0.50, opacity: 0.24),
+            SceneBlob(SceneColor(0.24, 0.52, 0.78), x: 0.84, y: 0.18, radius: 0.56, opacity: 0.32),
+            SceneBlob(SceneColor(0.16, 0.34, 0.48), x: 0.50, y: 0.80, radius: 0.52, opacity: 0.22)
         ],
         overlays: [.grain],
         mesh: mesh(
-            SceneColor(0.16, 0.14, 0.18), SceneColor(0.12, 0.16, 0.24), SceneColor(0.12, 0.18, 0.28),
-            SceneColor(0.12, 0.16, 0.22), SceneColor(0.10, 0.16, 0.24), SceneColor(0.09, 0.18, 0.26),
-            SceneColor(0.08, 0.16, 0.20), SceneColor(0.07, 0.14, 0.20), SceneColor(0.06, 0.12, 0.18)
+            SceneColor(0.16, 0.13, 0.18), SceneColor(0.10, 0.15, 0.24), SceneColor(0.10, 0.19, 0.30),
+            SceneColor(0.11, 0.15, 0.22), SceneColor(0.085, 0.15, 0.24), SceneColor(0.08, 0.18, 0.28),
+            SceneColor(0.07, 0.14, 0.20), SceneColor(0.06, 0.13, 0.20), SceneColor(0.055, 0.11, 0.18)
         ),
         cardOpacity: 0.30,
-        looksDark: true
+        looksDark: true,
+        allowsMotes: true
     )
 
     // MARK: Music — 专辑色光斑
@@ -469,100 +536,108 @@ extension SceneBackdropRecipe {
         base: SceneColor(0.96, 0.94, 0.96),
         secondary: SceneColor(0.94, 0.92, 0.95),
         blobs: [
-            SceneBlob(SceneColor(0.90, 0.22, 0.48), x: 0.12, y: 0.78, radius: 0.48, opacity: 0.42),
-            SceneBlob(SceneColor(0.12, 0.72, 0.86), x: 0.88, y: 0.28, radius: 0.42, opacity: 0.38),
-            SceneBlob(SceneColor(0.95, 0.70, 0.22), x: 0.72, y: 0.88, radius: 0.38, opacity: 0.34),
-            SceneBlob(SceneColor(0.55, 0.28, 0.86), x: 0.18, y: 0.22, radius: 0.30, opacity: 0.26)
+            SceneBlob(SceneColor(0.92, 0.24, 0.50), x: 0.12, y: 0.78, radius: 0.50, opacity: 0.40),
+            SceneBlob(SceneColor(0.12, 0.74, 0.88), x: 0.88, y: 0.26, radius: 0.44, opacity: 0.36),
+            SceneBlob(SceneColor(0.96, 0.70, 0.24), x: 0.72, y: 0.88, radius: 0.40, opacity: 0.32),
+            SceneBlob(SceneColor(0.56, 0.30, 0.88), x: 0.18, y: 0.20, radius: 0.34, opacity: 0.26)
         ],
         overlays: [.grain],
         mesh: mesh(
-            SceneColor(0.90, 0.72, 0.92), SceneColor(0.96, 0.94, 0.96), SceneColor(0.62, 0.88, 0.96),
-            SceneColor(0.96, 0.78, 0.86), SceneColor(0.95, 0.93, 0.95), SceneColor(0.78, 0.86, 0.96),
-            SceneColor(0.94, 0.62, 0.78), SceneColor(0.96, 0.86, 0.62), SceneColor(0.86, 0.78, 0.94)
+            SceneColor(0.92, 0.78, 0.94), SceneColor(0.96, 0.95, 0.97), SceneColor(0.70, 0.90, 0.97),
+            SceneColor(0.97, 0.82, 0.88), SceneColor(0.96, 0.94, 0.96), SceneColor(0.82, 0.89, 0.97),
+            SceneColor(0.95, 0.68, 0.81), SceneColor(0.97, 0.88, 0.68), SceneColor(0.88, 0.81, 0.95)
         ),
         cardOpacity: 0.62,
-        looksDark: false
+        looksDark: false,
+        allowsMotes: true
     )
 
     static let musicDark = SceneBackdropRecipe(
-        base: SceneColor(0.043, 0.043, 0.051),
-        secondary: SceneColor(0.07, 0.06, 0.09),
+        base: SceneColor(0.043, 0.043, 0.055),
+        secondary: SceneColor(0.07, 0.06, 0.095),
         blobs: [
-            SceneBlob(SceneColor(0.88, 0.12, 0.45), x: 0.16, y: 0.78, radius: 0.55, opacity: 0.55),
-            SceneBlob(SceneColor(0.10, 0.78, 0.90), x: 0.86, y: 0.26, radius: 0.48, opacity: 0.48),
-            SceneBlob(SceneColor(0.96, 0.72, 0.18), x: 0.70, y: 0.88, radius: 0.42, opacity: 0.40),
-            SceneBlob(SceneColor(0.52, 0.22, 0.90), x: 0.22, y: 0.20, radius: 0.36, opacity: 0.32)
+            SceneBlob(SceneColor(0.90, 0.14, 0.48), x: 0.16, y: 0.78, radius: 0.56, opacity: 0.52),
+            SceneBlob(SceneColor(0.10, 0.78, 0.92), x: 0.86, y: 0.24, radius: 0.50, opacity: 0.46),
+            SceneBlob(SceneColor(0.96, 0.72, 0.20), x: 0.70, y: 0.88, radius: 0.44, opacity: 0.38),
+            SceneBlob(SceneColor(0.54, 0.24, 0.92), x: 0.22, y: 0.18, radius: 0.38, opacity: 0.34)
         ],
         overlays: [.grain],
         mesh: mesh(
-            SceneColor(0.12, 0.05, 0.16), SceneColor(0.05, 0.05, 0.07), SceneColor(0.04, 0.16, 0.22),
-            SceneColor(0.18, 0.04, 0.12), SceneColor(0.05, 0.04, 0.07), SceneColor(0.06, 0.12, 0.20),
-            SceneColor(0.16, 0.04, 0.10), SceneColor(0.12, 0.08, 0.05), SceneColor(0.08, 0.06, 0.04)
+            SceneColor(0.13, 0.055, 0.18), SceneColor(0.05, 0.05, 0.075), SceneColor(0.04, 0.16, 0.24),
+            SceneColor(0.19, 0.045, 0.13), SceneColor(0.05, 0.045, 0.075), SceneColor(0.06, 0.13, 0.21),
+            SceneColor(0.17, 0.045, 0.11), SceneColor(0.13, 0.085, 0.05), SceneColor(0.08, 0.06, 0.05)
         ),
         cardOpacity: 0.48,
-        looksDark: true
+        looksDark: true,
+        allowsMotes: true
     )
 
-    // MARK: Notes — 淡黄纸
+    // MARK: Notes — 温润象牙纸与细横线
 
     static let notesLight = SceneBackdropRecipe(
-        base: SceneColor(0.996, 0.962, 0.72),
-        secondary: SceneColor(0.98, 0.92, 0.62),
+        base: SceneColor(0.988, 0.968, 0.878),
+        secondary: SceneColor(0.965, 0.928, 0.785),
         blobs: [
-            SceneBlob(SceneColor(1.0, 0.98, 0.86), x: 0.50, y: 0.08, radius: 0.70, opacity: 0.40)
+            SceneBlob(SceneColor(1.0, 0.99, 0.93), x: 0.50, y: 0.08, radius: 0.72, opacity: 0.42),
+            SceneBlob(SceneColor(0.97, 0.89, 0.66), x: 0.86, y: 0.86, radius: 0.48, opacity: 0.22)
         ],
         overlays: [.paperLines, .grain],
         mesh: mesh(
-            SceneColor(1.00, 0.98, 0.82), SceneColor(0.99, 0.96, 0.74), SceneColor(0.99, 0.95, 0.70),
-            SceneColor(0.99, 0.96, 0.74), SceneColor(0.99, 0.95, 0.70), SceneColor(0.98, 0.93, 0.66),
-            SceneColor(0.98, 0.93, 0.66), SceneColor(0.97, 0.91, 0.60), SceneColor(0.96, 0.88, 0.55)
+            SceneColor(0.996, 0.984, 0.92), SceneColor(0.990, 0.972, 0.88), SceneColor(0.985, 0.962, 0.85),
+            SceneColor(0.988, 0.968, 0.87), SceneColor(0.982, 0.958, 0.84), SceneColor(0.975, 0.944, 0.81),
+            SceneColor(0.976, 0.946, 0.82), SceneColor(0.966, 0.928, 0.78), SceneColor(0.954, 0.908, 0.74)
         ),
-        cardOpacity: 0.70,
-        looksDark: false
+        cardOpacity: 0.68,
+        looksDark: false,
+        allowsMotes: false
     )
 
     static let notesDark = SceneBackdropRecipe(
-        base: SceneColor(0.165, 0.145, 0.090),
-        secondary: SceneColor(0.22, 0.19, 0.12),
+        base: SceneColor(0.145, 0.128, 0.088),
+        secondary: SceneColor(0.185, 0.160, 0.105),
         blobs: [
-            SceneBlob(SceneColor(0.32, 0.26, 0.14), x: 0.50, y: 0.12, radius: 0.65, opacity: 0.35)
+            SceneBlob(SceneColor(0.36, 0.28, 0.14), x: 0.50, y: 0.10, radius: 0.66, opacity: 0.34),
+            SceneBlob(SceneColor(0.24, 0.18, 0.10), x: 0.85, y: 0.85, radius: 0.45, opacity: 0.20)
         ],
         overlays: [.paperLines, .grain],
         mesh: mesh(
-            SceneColor(0.20, 0.17, 0.11), SceneColor(0.17, 0.15, 0.09), SceneColor(0.16, 0.14, 0.08),
-            SceneColor(0.18, 0.16, 0.10), SceneColor(0.16, 0.14, 0.09), SceneColor(0.15, 0.13, 0.08),
-            SceneColor(0.15, 0.13, 0.08), SceneColor(0.14, 0.12, 0.07), SceneColor(0.12, 0.10, 0.06)
+            SceneColor(0.185, 0.160, 0.105), SceneColor(0.155, 0.136, 0.092), SceneColor(0.142, 0.124, 0.082),
+            SceneColor(0.165, 0.145, 0.095), SceneColor(0.145, 0.128, 0.086), SceneColor(0.132, 0.116, 0.076),
+            SceneColor(0.135, 0.118, 0.078), SceneColor(0.122, 0.106, 0.070), SceneColor(0.108, 0.092, 0.060)
         ),
-        cardOpacity: 0.55,
-        looksDark: true
+        cardOpacity: 0.54,
+        looksDark: true,
+        allowsMotes: false
     )
 
-    // MARK: Freeform — 点阵画布
+    // MARK: Freeform — 点阵画布（纯静态零重绘）
 
     static let freeformLight = SceneBackdropRecipe(
-        base: SceneColor(0.965, 0.957, 0.937),
-        secondary: SceneColor(0.94, 0.93, 0.90),
+        base: SceneColor(0.970, 0.964, 0.948),
+        secondary: SceneColor(0.946, 0.938, 0.916),
         overlays: [.dots],
         mesh: mesh(
-            SceneColor(0.98, 0.97, 0.95), SceneColor(0.97, 0.96, 0.94), SceneColor(0.96, 0.95, 0.93),
-            SceneColor(0.97, 0.96, 0.94), SceneColor(0.96, 0.95, 0.93), SceneColor(0.95, 0.94, 0.91),
-            SceneColor(0.95, 0.94, 0.91), SceneColor(0.94, 0.93, 0.90), SceneColor(0.93, 0.92, 0.88)
+            SceneColor(0.984, 0.978, 0.964), SceneColor(0.974, 0.968, 0.954), SceneColor(0.965, 0.958, 0.942),
+            SceneColor(0.974, 0.968, 0.952), SceneColor(0.966, 0.960, 0.944), SceneColor(0.956, 0.948, 0.930),
+            SceneColor(0.960, 0.952, 0.934), SceneColor(0.950, 0.942, 0.922), SceneColor(0.940, 0.930, 0.908)
         ),
         cardOpacity: 0.78,
-        looksDark: false
+        looksDark: false,
+        allowsMotes: false
     )
 
     static let freeformDark = SceneBackdropRecipe(
-        base: SceneColor(0.118, 0.118, 0.110),
-        secondary: SceneColor(0.10, 0.10, 0.09),
+        base: SceneColor(0.114, 0.115, 0.110),
+        secondary: SceneColor(0.096, 0.098, 0.092),
         overlays: [.dots],
         mesh: mesh(
-            SceneColor(0.14, 0.14, 0.13), SceneColor(0.12, 0.12, 0.11), SceneColor(0.11, 0.11, 0.10),
-            SceneColor(0.12, 0.12, 0.11), SceneColor(0.11, 0.11, 0.10), SceneColor(0.10, 0.10, 0.09),
-            SceneColor(0.10, 0.10, 0.09), SceneColor(0.09, 0.09, 0.08), SceneColor(0.08, 0.08, 0.07)
+            SceneColor(0.138, 0.140, 0.134), SceneColor(0.120, 0.122, 0.116), SceneColor(0.108, 0.110, 0.104),
+            SceneColor(0.120, 0.122, 0.116), SceneColor(0.110, 0.112, 0.106), SceneColor(0.100, 0.102, 0.096),
+            SceneColor(0.102, 0.104, 0.098), SceneColor(0.092, 0.094, 0.088), SceneColor(0.082, 0.084, 0.078)
         ),
         cardOpacity: 0.58,
-        looksDark: true
+        looksDark: true,
+        allowsMotes: false
     )
 
     // MARK: Shortcuts — 珊瑚到蓝的色块
@@ -571,31 +646,32 @@ extension SceneBackdropRecipe {
         base: SceneColor(0.996, 0.961, 0.941),
         secondary: SceneColor(0.96, 0.90, 0.94),
         blobs: [
-            SceneBlob(SceneColor(1.00, 0.42, 0.29), x: 0.12, y: 0.22, radius: 0.46, opacity: 0.42),
-            SceneBlob(SceneColor(1.00, 0.56, 0.68), x: 0.48, y: 0.78, radius: 0.44, opacity: 0.36),
-            SceneBlob(SceneColor(0.38, 0.62, 0.98), x: 0.88, y: 0.28, radius: 0.42, opacity: 0.34),
-            SceneBlob(SceneColor(0.96, 0.76, 0.22), x: 0.78, y: 0.86, radius: 0.32, opacity: 0.28),
-            SceneBlob(SceneColor(0.72, 0.48, 0.98), x: 0.22, y: 0.72, radius: 0.30, opacity: 0.22)
+            SceneBlob(SceneColor(1.00, 0.44, 0.30), x: 0.12, y: 0.22, radius: 0.48, opacity: 0.40),
+            SceneBlob(SceneColor(1.00, 0.56, 0.68), x: 0.48, y: 0.78, radius: 0.46, opacity: 0.34),
+            SceneBlob(SceneColor(0.36, 0.62, 0.98), x: 0.88, y: 0.28, radius: 0.44, opacity: 0.34),
+            SceneBlob(SceneColor(0.96, 0.76, 0.24), x: 0.78, y: 0.86, radius: 0.34, opacity: 0.26),
+            SceneBlob(SceneColor(0.72, 0.48, 0.98), x: 0.22, y: 0.72, radius: 0.32, opacity: 0.22)
         ],
         overlays: [.grain],
         mesh: mesh(
-            SceneColor(1.00, 0.62, 0.48), SceneColor(0.99, 0.86, 0.78), SceneColor(0.72, 0.82, 0.98),
-            SceneColor(0.99, 0.72, 0.70), SceneColor(0.98, 0.90, 0.88), SceneColor(0.82, 0.78, 0.96),
-            SceneColor(0.98, 0.70, 0.78), SceneColor(0.96, 0.82, 0.70), SceneColor(0.90, 0.78, 0.92)
+            SceneColor(1.00, 0.66, 0.54), SceneColor(0.99, 0.88, 0.82), SceneColor(0.74, 0.84, 0.98),
+            SceneColor(0.99, 0.76, 0.74), SceneColor(0.98, 0.92, 0.90), SceneColor(0.84, 0.81, 0.97),
+            SceneColor(0.98, 0.74, 0.80), SceneColor(0.97, 0.85, 0.74), SceneColor(0.91, 0.81, 0.94)
         ),
         cardOpacity: 0.60,
-        looksDark: false
+        looksDark: false,
+        allowsMotes: true
     )
 
     static let shortcutsDark = SceneBackdropRecipe(
         base: SceneColor(0.102, 0.071, 0.094),
         secondary: SceneColor(0.14, 0.08, 0.12),
         blobs: [
-            SceneBlob(SceneColor(0.96, 0.36, 0.24), x: 0.14, y: 0.24, radius: 0.48, opacity: 0.50),
-            SceneBlob(SceneColor(0.96, 0.42, 0.58), x: 0.50, y: 0.80, radius: 0.46, opacity: 0.42),
-            SceneBlob(SceneColor(0.32, 0.55, 0.96), x: 0.88, y: 0.26, radius: 0.44, opacity: 0.40),
-            SceneBlob(SceneColor(0.94, 0.72, 0.18), x: 0.78, y: 0.86, radius: 0.34, opacity: 0.32),
-            SceneBlob(SceneColor(0.66, 0.40, 0.96), x: 0.20, y: 0.74, radius: 0.32, opacity: 0.28)
+            SceneBlob(SceneColor(0.96, 0.36, 0.24), x: 0.14, y: 0.24, radius: 0.50, opacity: 0.48),
+            SceneBlob(SceneColor(0.96, 0.42, 0.58), x: 0.50, y: 0.80, radius: 0.48, opacity: 0.40),
+            SceneBlob(SceneColor(0.32, 0.55, 0.96), x: 0.88, y: 0.26, radius: 0.46, opacity: 0.40),
+            SceneBlob(SceneColor(0.94, 0.72, 0.18), x: 0.78, y: 0.86, radius: 0.36, opacity: 0.30),
+            SceneBlob(SceneColor(0.66, 0.40, 0.96), x: 0.20, y: 0.74, radius: 0.34, opacity: 0.26)
         ],
         overlays: [.grain],
         mesh: mesh(
@@ -604,81 +680,86 @@ extension SceneBackdropRecipe {
             SceneColor(0.22, 0.08, 0.16), SceneColor(0.18, 0.10, 0.08), SceneColor(0.16, 0.08, 0.18)
         ),
         cardOpacity: 0.48,
-        looksDark: true
+        looksDark: true,
+        allowsMotes: true
     )
 
-    // MARK: Podcasts — 紫与环形波
+    // MARK: Podcasts — 紫与声波同心环
 
     static let podcastsLight = SceneBackdropRecipe(
-        base: SceneColor(0.953, 0.910, 0.996),
-        secondary: SceneColor(0.92, 0.84, 0.98),
+        base: SceneColor(0.953, 0.914, 0.996),
+        secondary: SceneColor(0.92, 0.85, 0.98),
         blobs: [
-            SceneBlob(SceneColor(0.49, 0.23, 0.93), x: 0.78, y: 0.22, radius: 0.50, opacity: 0.32),
-            SceneBlob(SceneColor(0.86, 0.15, 0.47), x: 0.18, y: 0.78, radius: 0.42, opacity: 0.24),
-            SceneBlob(SceneColor(0.38, 0.32, 0.90), x: 0.88, y: 0.72, radius: 0.34, opacity: 0.18)
+            SceneBlob(SceneColor(0.50, 0.24, 0.94), x: 0.78, y: 0.22, radius: 0.52, opacity: 0.32),
+            SceneBlob(SceneColor(0.86, 0.18, 0.50), x: 0.18, y: 0.78, radius: 0.44, opacity: 0.24),
+            SceneBlob(SceneColor(0.38, 0.34, 0.92), x: 0.88, y: 0.72, radius: 0.36, opacity: 0.18)
         ],
-        overlays: [.grain],
+        overlays: [.rings, .grain],
         mesh: mesh(
-            SceneColor(0.94, 0.88, 0.99), SceneColor(0.90, 0.84, 0.98), SceneColor(0.82, 0.72, 0.96),
-            SceneColor(0.93, 0.86, 0.98), SceneColor(0.90, 0.82, 0.96), SceneColor(0.78, 0.68, 0.94),
-            SceneColor(0.90, 0.78, 0.92), SceneColor(0.86, 0.72, 0.90), SceneColor(0.72, 0.58, 0.88)
+            SceneColor(0.95, 0.90, 0.99), SceneColor(0.91, 0.86, 0.98), SceneColor(0.83, 0.74, 0.97),
+            SceneColor(0.94, 0.88, 0.98), SceneColor(0.91, 0.84, 0.97), SceneColor(0.80, 0.70, 0.95),
+            SceneColor(0.91, 0.80, 0.93), SceneColor(0.87, 0.75, 0.92), SceneColor(0.75, 0.62, 0.90)
         ),
         cardOpacity: 0.62,
-        looksDark: false
+        looksDark: false,
+        allowsMotes: true
     )
 
     static let podcastsDark = SceneBackdropRecipe(
-        base: SceneColor(0.102, 0.063, 0.157),
+        base: SceneColor(0.098, 0.060, 0.155),
         secondary: SceneColor(0.14, 0.06, 0.22),
         blobs: [
-            SceneBlob(SceneColor(0.66, 0.42, 0.98), x: 0.78, y: 0.22, radius: 0.52, opacity: 0.48),
-            SceneBlob(SceneColor(0.95, 0.28, 0.58), x: 0.16, y: 0.78, radius: 0.44, opacity: 0.36),
-            SceneBlob(SceneColor(0.42, 0.32, 0.90), x: 0.88, y: 0.70, radius: 0.36, opacity: 0.28)
+            SceneBlob(SceneColor(0.68, 0.42, 0.98), x: 0.78, y: 0.22, radius: 0.54, opacity: 0.48),
+            SceneBlob(SceneColor(0.95, 0.28, 0.58), x: 0.16, y: 0.78, radius: 0.46, opacity: 0.36),
+            SceneBlob(SceneColor(0.42, 0.32, 0.92), x: 0.88, y: 0.70, radius: 0.38, opacity: 0.28)
         ],
-        overlays: [.grain],
+        overlays: [.rings, .grain],
         mesh: mesh(
-            SceneColor(0.16, 0.08, 0.24), SceneColor(0.14, 0.07, 0.22), SceneColor(0.22, 0.10, 0.36),
-            SceneColor(0.14, 0.07, 0.20), SceneColor(0.12, 0.06, 0.18), SceneColor(0.20, 0.08, 0.32),
+            SceneColor(0.16, 0.08, 0.24), SceneColor(0.14, 0.07, 0.22), SceneColor(0.23, 0.11, 0.38),
+            SceneColor(0.14, 0.07, 0.20), SceneColor(0.12, 0.06, 0.18), SceneColor(0.20, 0.085, 0.33),
             SceneColor(0.16, 0.06, 0.18), SceneColor(0.18, 0.06, 0.20), SceneColor(0.12, 0.05, 0.16)
         ),
         cardOpacity: 0.48,
-        looksDark: true
+        looksDark: true,
+        allowsMotes: true
     )
 
-    // MARK: Things — 亚麻
+    // MARK: Things — 亚麻纸纹
 
     static let thingsLight = SceneBackdropRecipe(
-        base: SceneColor(0.953, 0.929, 0.894),
-        secondary: SceneColor(0.91, 0.86, 0.80),
+        base: SceneColor(0.956, 0.936, 0.904),
+        secondary: SceneColor(0.916, 0.872, 0.816),
         blobs: [
-            SceneBlob(SceneColor(0.91, 0.77, 0.66), x: 0.86, y: 0.82, radius: 0.48, opacity: 0.28),
-            SceneBlob(SceneColor(0.98, 0.94, 0.88), x: 0.18, y: 0.12, radius: 0.55, opacity: 0.40)
+            SceneBlob(SceneColor(0.91, 0.78, 0.67), x: 0.86, y: 0.82, radius: 0.50, opacity: 0.28),
+            SceneBlob(SceneColor(0.99, 0.96, 0.91), x: 0.18, y: 0.12, radius: 0.56, opacity: 0.42)
         ],
         overlays: [.grain],
         mesh: mesh(
-            SceneColor(0.97, 0.94, 0.90), SceneColor(0.95, 0.93, 0.89), SceneColor(0.94, 0.91, 0.86),
-            SceneColor(0.95, 0.92, 0.88), SceneColor(0.94, 0.91, 0.86), SceneColor(0.92, 0.88, 0.82),
-            SceneColor(0.93, 0.88, 0.82), SceneColor(0.90, 0.84, 0.76), SceneColor(0.88, 0.80, 0.70)
+            SceneColor(0.976, 0.952, 0.916), SceneColor(0.958, 0.936, 0.900), SceneColor(0.946, 0.918, 0.872),
+            SceneColor(0.956, 0.930, 0.892), SceneColor(0.944, 0.916, 0.872), SceneColor(0.926, 0.888, 0.834),
+            SceneColor(0.936, 0.892, 0.836), SceneColor(0.908, 0.852, 0.780), SceneColor(0.888, 0.816, 0.726)
         ),
         cardOpacity: 0.68,
-        looksDark: false
+        looksDark: false,
+        allowsMotes: false
     )
 
     static let thingsDark = SceneBackdropRecipe(
-        base: SceneColor(0.141, 0.122, 0.102),
-        secondary: SceneColor(0.18, 0.15, 0.12),
+        base: SceneColor(0.136, 0.118, 0.098),
+        secondary: SceneColor(0.175, 0.146, 0.116),
         blobs: [
-            SceneBlob(SceneColor(0.32, 0.24, 0.18), x: 0.84, y: 0.80, radius: 0.46, opacity: 0.32),
-            SceneBlob(SceneColor(0.22, 0.18, 0.14), x: 0.18, y: 0.14, radius: 0.50, opacity: 0.28)
+            SceneBlob(SceneColor(0.34, 0.25, 0.18), x: 0.84, y: 0.80, radius: 0.48, opacity: 0.34),
+            SceneBlob(SceneColor(0.24, 0.19, 0.14), x: 0.18, y: 0.14, radius: 0.52, opacity: 0.30)
         ],
         overlays: [.grain],
         mesh: mesh(
-            SceneColor(0.18, 0.15, 0.12), SceneColor(0.15, 0.13, 0.10), SceneColor(0.14, 0.12, 0.10),
-            SceneColor(0.16, 0.14, 0.11), SceneColor(0.14, 0.12, 0.10), SceneColor(0.13, 0.11, 0.09),
-            SceneColor(0.14, 0.12, 0.10), SceneColor(0.13, 0.11, 0.09), SceneColor(0.11, 0.09, 0.07)
+            SceneColor(0.178, 0.150, 0.120), SceneColor(0.148, 0.126, 0.100), SceneColor(0.136, 0.116, 0.094),
+            SceneColor(0.156, 0.134, 0.106), SceneColor(0.138, 0.118, 0.096), SceneColor(0.126, 0.106, 0.086),
+            SceneColor(0.136, 0.116, 0.096), SceneColor(0.124, 0.104, 0.084), SceneColor(0.106, 0.088, 0.070)
         ),
         cardOpacity: 0.52,
-        looksDark: true
+        looksDark: true,
+        allowsMotes: false
     )
 
     // MARK: Arc — Space 色块
@@ -687,31 +768,32 @@ extension SceneBackdropRecipe {
         base: SceneColor(0.992, 0.965, 0.973),
         secondary: SceneColor(0.96, 0.94, 0.98),
         blobs: [
-            SceneBlob(SceneColor(0.98, 0.45, 0.55), x: 0.18, y: 0.28, radius: 0.50, opacity: 0.38),
-            SceneBlob(SceneColor(0.40, 0.88, 0.96), x: 0.78, y: 0.22, radius: 0.46, opacity: 0.36),
-            SceneBlob(SceneColor(0.99, 0.73, 0.45), x: 0.86, y: 0.78, radius: 0.42, opacity: 0.32),
-            SceneBlob(SceneColor(0.64, 0.90, 0.42), x: 0.22, y: 0.82, radius: 0.38, opacity: 0.26),
-            SceneBlob(SceneColor(0.72, 0.58, 0.98), x: 0.52, y: 0.52, radius: 0.34, opacity: 0.18)
+            SceneBlob(SceneColor(0.98, 0.45, 0.55), x: 0.18, y: 0.28, radius: 0.52, opacity: 0.36),
+            SceneBlob(SceneColor(0.38, 0.88, 0.96), x: 0.78, y: 0.22, radius: 0.48, opacity: 0.35),
+            SceneBlob(SceneColor(0.99, 0.73, 0.45), x: 0.86, y: 0.78, radius: 0.44, opacity: 0.30),
+            SceneBlob(SceneColor(0.64, 0.90, 0.42), x: 0.22, y: 0.82, radius: 0.40, opacity: 0.25),
+            SceneBlob(SceneColor(0.72, 0.58, 0.98), x: 0.52, y: 0.52, radius: 0.36, opacity: 0.18)
         ],
         overlays: [.grain],
         mesh: mesh(
-            SceneColor(0.98, 0.72, 0.78), SceneColor(0.96, 0.88, 0.92), SceneColor(0.72, 0.90, 0.96),
-            SceneColor(0.96, 0.80, 0.82), SceneColor(0.94, 0.90, 0.94), SceneColor(0.82, 0.86, 0.96),
-            SceneColor(0.86, 0.92, 0.70), SceneColor(0.96, 0.84, 0.70), SceneColor(0.86, 0.76, 0.94)
+            SceneColor(0.98, 0.75, 0.80), SceneColor(0.96, 0.90, 0.94), SceneColor(0.74, 0.91, 0.97),
+            SceneColor(0.96, 0.82, 0.85), SceneColor(0.95, 0.92, 0.95), SceneColor(0.84, 0.88, 0.97),
+            SceneColor(0.88, 0.93, 0.74), SceneColor(0.96, 0.86, 0.74), SceneColor(0.88, 0.79, 0.95)
         ),
         cardOpacity: 0.58,
-        looksDark: false
+        looksDark: false,
+        allowsMotes: true
     )
 
     static let arcDark = SceneBackdropRecipe(
-        base: SceneColor(0.102, 0.078, 0.125),
+        base: SceneColor(0.100, 0.076, 0.124),
         secondary: SceneColor(0.12, 0.08, 0.16),
         blobs: [
-            SceneBlob(SceneColor(0.96, 0.40, 0.58), x: 0.16, y: 0.28, radius: 0.52, opacity: 0.48),
-            SceneBlob(SceneColor(0.13, 0.83, 0.93), x: 0.80, y: 0.20, radius: 0.48, opacity: 0.44),
-            SceneBlob(SceneColor(0.98, 0.58, 0.22), x: 0.86, y: 0.80, radius: 0.44, opacity: 0.40),
-            SceneBlob(SceneColor(0.54, 0.86, 0.22), x: 0.20, y: 0.84, radius: 0.40, opacity: 0.32),
-            SceneBlob(SceneColor(0.58, 0.42, 0.96), x: 0.50, y: 0.50, radius: 0.36, opacity: 0.24)
+            SceneBlob(SceneColor(0.96, 0.40, 0.58), x: 0.16, y: 0.28, radius: 0.54, opacity: 0.46),
+            SceneBlob(SceneColor(0.13, 0.83, 0.93), x: 0.80, y: 0.20, radius: 0.50, opacity: 0.42),
+            SceneBlob(SceneColor(0.98, 0.58, 0.22), x: 0.86, y: 0.80, radius: 0.46, opacity: 0.38),
+            SceneBlob(SceneColor(0.54, 0.86, 0.22), x: 0.20, y: 0.84, radius: 0.42, opacity: 0.30),
+            SceneBlob(SceneColor(0.58, 0.42, 0.96), x: 0.50, y: 0.50, radius: 0.38, opacity: 0.24)
         ],
         overlays: [.grain],
         mesh: mesh(
@@ -720,120 +802,127 @@ extension SceneBackdropRecipe {
             SceneColor(0.12, 0.16, 0.08), SceneColor(0.22, 0.12, 0.06), SceneColor(0.16, 0.08, 0.22)
         ),
         cardOpacity: 0.46,
-        looksDark: true
+        looksDark: true,
+        allowsMotes: true
     )
 
     // MARK: Linear — 暗夜与靛光
 
     static let linearLight = SceneBackdropRecipe(
-        base: SceneColor(0.969, 0.969, 0.973),
-        secondary: SceneColor(0.94, 0.94, 0.96),
+        base: SceneColor(0.966, 0.968, 0.980),
+        secondary: SceneColor(0.938, 0.942, 0.966),
         blobs: [
-            SceneBlob(SceneColor(0.39, 0.40, 0.95), x: 0.90, y: 0.08, radius: 0.48, opacity: 0.28),
-            SceneBlob(SceneColor(0.56, 0.27, 0.90), x: 0.12, y: 0.88, radius: 0.36, opacity: 0.16)
+            SceneBlob(SceneColor(0.39, 0.41, 0.96), x: 0.90, y: 0.08, radius: 0.50, opacity: 0.28),
+            SceneBlob(SceneColor(0.56, 0.28, 0.92), x: 0.12, y: 0.88, radius: 0.38, opacity: 0.16)
         ],
         overlays: [.grain, .spotlight],
         mesh: mesh(
-            SceneColor(0.94, 0.94, 0.98), SceneColor(0.96, 0.96, 0.98), SceneColor(0.78, 0.80, 0.96),
-            SceneColor(0.96, 0.96, 0.98), SceneColor(0.95, 0.95, 0.97), SceneColor(0.88, 0.88, 0.96),
-            SceneColor(0.90, 0.88, 0.96), SceneColor(0.94, 0.94, 0.96), SceneColor(0.92, 0.92, 0.96)
+            SceneColor(0.95, 0.95, 0.985), SceneColor(0.965, 0.968, 0.985), SceneColor(0.79, 0.81, 0.97),
+            SceneColor(0.96, 0.962, 0.982), SceneColor(0.955, 0.956, 0.976), SceneColor(0.88, 0.89, 0.97),
+            SceneColor(0.90, 0.89, 0.97), SceneColor(0.94, 0.944, 0.97), SceneColor(0.92, 0.924, 0.968)
         ),
         cardOpacity: 0.72,
-        looksDark: false
+        looksDark: false,
+        allowsMotes: false
     )
 
     static let linearDark = SceneBackdropRecipe(
-        base: SceneColor(0.047, 0.047, 0.055),
-        secondary: SceneColor(0.07, 0.07, 0.09),
+        base: SceneColor(0.044, 0.046, 0.060),
+        secondary: SceneColor(0.068, 0.070, 0.098),
         blobs: [
-            SceneBlob(SceneColor(0.31, 0.27, 0.90), x: 0.88, y: 0.10, radius: 0.50, opacity: 0.32),
-            SceneBlob(SceneColor(0.18, 0.12, 0.40), x: 0.12, y: 0.86, radius: 0.40, opacity: 0.22)
+            SceneBlob(SceneColor(0.34, 0.30, 0.94), x: 0.88, y: 0.10, radius: 0.54, opacity: 0.34),
+            SceneBlob(SceneColor(0.20, 0.14, 0.46), x: 0.12, y: 0.86, radius: 0.44, opacity: 0.24)
         ],
         overlays: [.grain, .spotlight],
         mesh: mesh(
-            SceneColor(0.07, 0.07, 0.10), SceneColor(0.05, 0.05, 0.07), SceneColor(0.10, 0.09, 0.22),
-            SceneColor(0.05, 0.05, 0.06), SceneColor(0.05, 0.05, 0.06), SceneColor(0.07, 0.07, 0.12),
-            SceneColor(0.06, 0.05, 0.08), SceneColor(0.05, 0.05, 0.06), SceneColor(0.04, 0.04, 0.05)
+            SceneColor(0.07, 0.072, 0.11), SceneColor(0.05, 0.052, 0.078), SceneColor(0.11, 0.10, 0.25),
+            SceneColor(0.05, 0.052, 0.068), SceneColor(0.048, 0.050, 0.066), SceneColor(0.075, 0.075, 0.14),
+            SceneColor(0.065, 0.055, 0.095), SceneColor(0.05, 0.05, 0.068), SceneColor(0.04, 0.042, 0.056)
         ),
         cardOpacity: 0.50,
-        looksDark: true
+        looksDark: true,
+        allowsMotes: false
     )
 
     // MARK: 暗夜绿
     //
-    // 参考 Linear / Raycast 暗色画布：近黑绿底、角落月光、颗粒和暗角。
+    // 参考 Linear / Raycast 暗色画布：近黑绿底、角落松翡翠月光、细腻颗粒和暗角。
     // 不用远山层——深色底上的正弦条带会看起来像一条斜丝带。
 
     static let nightGreenLight = SceneBackdropRecipe(
-        base: SceneColor(0.07, 0.11, 0.09),
-        secondary: SceneColor(0.05, 0.08, 0.07),
+        base: SceneColor(0.065, 0.108, 0.088),
+        secondary: SceneColor(0.048, 0.082, 0.068),
         blobs: [
-            SceneBlob(SceneColor(0.16, 0.38, 0.28), x: 0.92, y: 0.08, radius: 0.58, opacity: 0.28),
-            SceneBlob(SceneColor(0.08, 0.20, 0.16), x: 0.06, y: 0.92, radius: 0.50, opacity: 0.22)
+            SceneBlob(SceneColor(0.16, 0.44, 0.32), x: 0.92, y: 0.08, radius: 0.62, opacity: 0.32),
+            SceneBlob(SceneColor(0.08, 0.24, 0.19), x: 0.06, y: 0.92, radius: 0.52, opacity: 0.24)
         ],
         overlays: [.grain, .spotlight],
         mesh: mesh(
-            SceneColor(0.08, 0.13, 0.11), SceneColor(0.07, 0.11, 0.09), SceneColor(0.12, 0.20, 0.16),
-            SceneColor(0.06, 0.10, 0.08), SceneColor(0.07, 0.11, 0.09), SceneColor(0.08, 0.13, 0.10),
-            SceneColor(0.05, 0.08, 0.07), SceneColor(0.05, 0.08, 0.07), SceneColor(0.06, 0.09, 0.08)
+            SceneColor(0.078, 0.132, 0.108), SceneColor(0.068, 0.112, 0.092), SceneColor(0.125, 0.225, 0.175),
+            SceneColor(0.060, 0.100, 0.082), SceneColor(0.068, 0.110, 0.090), SceneColor(0.085, 0.145, 0.112),
+            SceneColor(0.048, 0.082, 0.068), SceneColor(0.048, 0.080, 0.066), SceneColor(0.058, 0.095, 0.080)
         ),
         cardOpacity: 0.30,
-        looksDark: true
+        looksDark: true,
+        allowsMotes: false
     )
 
     static let nightGreenDark = SceneBackdropRecipe(
-        base: SceneColor(0.035, 0.055, 0.045),
-        secondary: SceneColor(0.025, 0.04, 0.035),
+        base: SceneColor(0.032, 0.054, 0.044),
+        secondary: SceneColor(0.024, 0.040, 0.034),
         blobs: [
-            SceneBlob(SceneColor(0.10, 0.32, 0.22), x: 0.94, y: 0.06, radius: 0.62, opacity: 0.30),
-            SceneBlob(SceneColor(0.05, 0.14, 0.11), x: 0.04, y: 0.94, radius: 0.52, opacity: 0.22)
+            SceneBlob(SceneColor(0.11, 0.38, 0.26), x: 0.94, y: 0.06, radius: 0.64, opacity: 0.34),
+            SceneBlob(SceneColor(0.055, 0.17, 0.13), x: 0.04, y: 0.94, radius: 0.54, opacity: 0.24)
         ],
         overlays: [.grain, .spotlight],
         mesh: mesh(
-            SceneColor(0.04, 0.07, 0.06), SceneColor(0.035, 0.055, 0.045), SceneColor(0.08, 0.16, 0.12),
-            SceneColor(0.03, 0.05, 0.04), SceneColor(0.035, 0.055, 0.045), SceneColor(0.045, 0.08, 0.06),
-            SceneColor(0.025, 0.04, 0.035), SceneColor(0.025, 0.04, 0.035), SceneColor(0.03, 0.05, 0.04)
+            SceneColor(0.042, 0.074, 0.060), SceneColor(0.034, 0.058, 0.046), SceneColor(0.088, 0.185, 0.138),
+            SceneColor(0.030, 0.052, 0.042), SceneColor(0.034, 0.056, 0.045), SceneColor(0.050, 0.090, 0.068),
+            SceneColor(0.024, 0.040, 0.034), SceneColor(0.024, 0.040, 0.034), SceneColor(0.030, 0.052, 0.042)
         ),
         cardOpacity: 0.26,
-        looksDark: true
+        looksDark: true,
+        allowsMotes: false
     )
 
     // MARK: 星空渐变
 
     static let starfieldLight = SceneBackdropRecipe(
-        base: SceneColor(0.08, 0.09, 0.18),
-        secondary: SceneColor(0.05, 0.06, 0.14),
+        base: SceneColor(0.075, 0.088, 0.175),
+        secondary: SceneColor(0.048, 0.058, 0.135),
         blobs: [
-            SceneBlob(SceneColor(0.28, 0.22, 0.62), x: 0.78, y: 0.18, radius: 0.50, opacity: 0.40),
-            SceneBlob(SceneColor(0.18, 0.12, 0.42), x: 0.18, y: 0.72, radius: 0.46, opacity: 0.32),
-            SceneBlob(SceneColor(0.42, 0.28, 0.72), x: 0.52, y: 0.42, radius: 0.30, opacity: 0.22)
+            SceneBlob(SceneColor(0.30, 0.24, 0.66), x: 0.78, y: 0.16, radius: 0.54, opacity: 0.42),
+            SceneBlob(SceneColor(0.12, 0.32, 0.52), x: 0.16, y: 0.74, radius: 0.48, opacity: 0.32),
+            SceneBlob(SceneColor(0.44, 0.28, 0.74), x: 0.52, y: 0.42, radius: 0.34, opacity: 0.22)
         ],
         overlays: [.stars, .grain, .spotlight],
         mesh: mesh(
-            SceneColor(0.10, 0.12, 0.26), SceneColor(0.08, 0.09, 0.20), SceneColor(0.16, 0.12, 0.36),
-            SceneColor(0.07, 0.08, 0.18), SceneColor(0.06, 0.07, 0.16), SceneColor(0.12, 0.10, 0.28),
-            SceneColor(0.05, 0.05, 0.12), SceneColor(0.04, 0.05, 0.12), SceneColor(0.08, 0.06, 0.18)
+            SceneColor(0.095, 0.12, 0.26), SceneColor(0.075, 0.09, 0.20), SceneColor(0.16, 0.12, 0.38),
+            SceneColor(0.068, 0.085, 0.18), SceneColor(0.058, 0.072, 0.16), SceneColor(0.12, 0.10, 0.29),
+            SceneColor(0.048, 0.065, 0.14), SceneColor(0.042, 0.052, 0.12), SceneColor(0.08, 0.065, 0.19)
         ),
         cardOpacity: 0.28,
-        looksDark: true
+        looksDark: true,
+        allowsMotes: false
     )
 
     static let starfieldDark = SceneBackdropRecipe(
-        base: SceneColor(0.03, 0.04, 0.08),
-        secondary: SceneColor(0.02, 0.03, 0.07),
+        base: SceneColor(0.028, 0.038, 0.082),
+        secondary: SceneColor(0.018, 0.028, 0.068),
         blobs: [
-            SceneBlob(SceneColor(0.22, 0.16, 0.55), x: 0.80, y: 0.16, radius: 0.52, opacity: 0.44),
-            SceneBlob(SceneColor(0.12, 0.08, 0.32), x: 0.16, y: 0.76, radius: 0.48, opacity: 0.34),
-            SceneBlob(SceneColor(0.36, 0.22, 0.64), x: 0.50, y: 0.40, radius: 0.32, opacity: 0.24)
+            SceneBlob(SceneColor(0.24, 0.18, 0.58), x: 0.80, y: 0.15, radius: 0.54, opacity: 0.44),
+            SceneBlob(SceneColor(0.08, 0.24, 0.44), x: 0.16, y: 0.76, radius: 0.50, opacity: 0.34),
+            SceneBlob(SceneColor(0.38, 0.22, 0.66), x: 0.50, y: 0.40, radius: 0.34, opacity: 0.24)
         ],
         overlays: [.stars, .grain, .spotlight],
         mesh: mesh(
-            SceneColor(0.05, 0.06, 0.16), SceneColor(0.03, 0.04, 0.10), SceneColor(0.12, 0.08, 0.28),
-            SceneColor(0.03, 0.04, 0.09), SceneColor(0.03, 0.03, 0.08), SceneColor(0.08, 0.06, 0.18),
-            SceneColor(0.02, 0.02, 0.06), SceneColor(0.02, 0.02, 0.06), SceneColor(0.05, 0.04, 0.12)
+            SceneColor(0.048, 0.062, 0.16), SceneColor(0.030, 0.040, 0.10), SceneColor(0.12, 0.085, 0.29),
+            SceneColor(0.028, 0.040, 0.095), SceneColor(0.026, 0.032, 0.082), SceneColor(0.080, 0.062, 0.19),
+            SceneColor(0.018, 0.030, 0.072), SceneColor(0.018, 0.022, 0.062), SceneColor(0.050, 0.040, 0.125)
         ),
         cardOpacity: 0.24,
-        looksDark: true
+        looksDark: true,
+        allowsMotes: false
     )
 
     private static func mesh(

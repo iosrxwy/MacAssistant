@@ -25,7 +25,17 @@ struct DebView: View {
 
     init(workspace: WorkspaceStore) {
         self.workspace = workspace
-        _mode = State(initialValue: workspace.pendingDebDraft == nil ? .theos : .quick)
+        let initial: Mode
+        if workspace.pendingDebDraft != nil {
+            initial = .quick
+        } else if workspace.pendingDebConvertURL != nil {
+            initial = .convert
+        } else if workspace.pendingDebInspectURL != nil || workspace.pendingDebRepackDirectoryURL != nil {
+            initial = .inspect
+        } else {
+            initial = .theos
+        }
+        _mode = State(initialValue: initial)
     }
 
     var body: some View {
@@ -33,23 +43,30 @@ struct DebView: View {
             title: "DEB 工具",
             subtitle: "可靠地把 dylib / Framework / tweak 打包，并支持 rootful、rootless、roothide 转换"
         ) {
-            Picker("模式", selection: $mode) {
+            AdaptiveSegmentedPicker(title: "模式", selection: $mode, minimumSegmentedWidth: 480) {
                 ForEach(Mode.allCases, id: \.self) {
                     Label($0.rawValue, systemImage: $0.icon).tag($0)
                 }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize(horizontal: true, vertical: false)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityLabel("模式")
 
             switch mode {
             case .theos: TheosProjectMaker()
             case .quick: DebPackageWizard(workspace: workspace)
-            case .convert: DebConverter()
+            case .convert: DebConverter(workspace: workspace)
             case .inspect: DebInspector(workspace: workspace)
             }
+        }
+        .onReceive(workspace.$pendingDebDraft) { draft in
+            if draft != nil { mode = .quick }
+        }
+        .onReceive(workspace.$pendingDebInspectURL) { url in
+            if url != nil { mode = .inspect }
+        }
+        .onReceive(workspace.$pendingDebRepackDirectoryURL) { url in
+            if url != nil { mode = .inspect }
+        }
+        .onReceive(workspace.$pendingDebConvertURL) { url in
+            if url != nil { mode = .convert }
         }
     }
 }
@@ -104,7 +121,7 @@ private struct TheosProjectMaker: View {
                     }
                     Button("构建 DEB") { build() }
                         .disabled(projectURL == nil || busy || dirty)
-                        .glassActionButtonStyle(prominent: true)
+                        .softActionButtonStyle(.prominent)
                 }
                 PathBadge(url: projectURL, placeholder: "尚未选择包含 Makefile 的 Theos 项目") { urls in
                     if let url = urls.first { openProject(url) }
@@ -246,12 +263,14 @@ private struct TheosProjectMaker: View {
 
         if busy || !log.isEmpty {
             Card {
-                HStack(alignment: .top, spacing: 10) {
-                    if busy { ProgressView().controlSize(.small) }
-                    Text(log.isEmpty ? "正在构建…" : log)
-                        .font(.footnote.monospaced()).textSelection(.enabled)
-                    Spacer()
-                    StatusBadge(ok: ok)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        Text("构建输出").font(.headline)
+                        if busy { ProgressView().controlSize(.small) }
+                        Spacer()
+                        StatusBadge(ok: ok)
+                    }
+                    ConsoleView(text: log.isEmpty ? "正在构建…" : log, minHeight: 120)
                 }
             }
         }
@@ -456,6 +475,7 @@ private struct TheosProjectMaker: View {
 // MARK: - 转换
 
 private struct DebConverter: View {
+    @ObservedObject var workspace: WorkspaceStore
     @State private var sourceURL: URL?
     @State private var outputURL: URL?
     @State private var sourceLayout: DebPackageLayout = .rootless
@@ -465,74 +485,113 @@ private struct DebConverter: View {
     @State private var ok: Bool?
 
     var body: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("已有 DEB 布局转换").font(.headline)
-                        Text("源包保持不动，输出 rootful、rootless 或 roothide 转换副本。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    FilePickerButton(title: "选择 .deb", systemImage: "shippingbox", types: [.debPackage, .data]) {
-                        selectSource($0)
-                    }
-                }
-                PathBadge(url: sourceURL, placeholder: "尚未选择源 DEB") { urls in
-                    if let url = urls.first { selectSource(url) }
-                }
-
-                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
-                    GridRow {
-                        Text("来源布局").foregroundStyle(.secondary)
-                        Picker("来源布局", selection: $sourceLayout) {
-                            ForEach(DebPackageLayout.allCases, id: \.self) { Text($0.label).tag($0) }
-                        }.labelsHidden()
-                    }
-                    GridRow {
-                        Text("目标布局").foregroundStyle(.secondary)
-                        Picker("目标布局", selection: $targetLayout) {
-                            ForEach(DebPackageLayout.allCases, id: \.self) { Text($0.label).tag($0) }
-                        }.labelsHidden()
-                    }
-                    GridRow {
-                        Text("目标 Architecture").foregroundStyle(.secondary)
-                        Text(targetLayout.defaultArchitecture).font(.system(.callout, design: .monospaced))
-                    }
-                }
-
-                HStack {
-                    Button("选择输出 .deb") { chooseOutput() }
-                    PathBadge(url: outputURL, placeholder: "尚未选择输出文件")
-                    Spacer()
-                    Button("创建转换副本") { convert() }
-                        .disabled(sourceURL == nil || outputURL == nil || sourceLayout == targetLayout || busy)
-                        .glassActionButtonStyle(prominent: true)
-                }
-            }
-        }
-
-        if busy || !log.isEmpty {
+        Group {
             Card {
-                HStack(alignment: .top, spacing: 10) {
-                    if busy { ProgressView().controlSize(.small) }
-                    Text(log.isEmpty ? "正在转换…" : log)
-                        .font(.footnote.monospaced()).textSelection(.enabled)
-                    Spacer()
-                    StatusBadge(ok: ok)
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("已有 DEB 布局转换").font(.headline)
+                            Text("源包保持不动，输出 rootful、rootless 或 roothide 转换副本。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        FilePickerButton(title: "选择 .deb", systemImage: "shippingbox", types: [.debPackage, .data]) {
+                            selectSource($0)
+                        }
+                    }
+                    PathBadge(url: sourceURL, placeholder: "尚未选择源 DEB") { urls in
+                        if let url = urls.first { selectSource(url) }
+                    }
+
+                    Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
+                        GridRow {
+                            Text("来源布局").foregroundStyle(.secondary)
+                            Picker("来源布局", selection: $sourceLayout) {
+                                ForEach(DebPackageLayout.allCases, id: \.self) { Text($0.label).tag($0) }
+                            }.labelsHidden()
+                        }
+                        GridRow {
+                            Text("目标布局").foregroundStyle(.secondary)
+                            Picker("目标布局", selection: $targetLayout) {
+                                ForEach(DebPackageLayout.allCases, id: \.self) { Text($0.label).tag($0) }
+                            }.labelsHidden()
+                        }
+                        GridRow {
+                            Text("目标 Architecture").foregroundStyle(.secondary)
+                            Text(targetLayout.defaultArchitecture).font(.system(.callout, design: .monospaced))
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Button("选择输出 .deb") { chooseOutput() }
+                            .softActionButtonStyle(.secondary)
+                        PathBadge(url: outputURL, placeholder: "尚未选择输出文件")
+                        Spacer()
+                        Button("创建转换副本") { convert() }
+                            .disabled(sourceURL == nil || outputURL == nil || sourceLayout == targetLayout || busy)
+                            .softActionButtonStyle(.prominent)
+                    }
                 }
             }
-        }
 
-        Label("转换会改写 payload 路径、control Architecture 和 Mach-O 越狱路径；输出后重新执行 DEB 校验。", systemImage: "checkmark.shield")
-            .font(.caption).foregroundStyle(.secondary)
+            if busy || !log.isEmpty {
+                Card {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            Text("转换输出").font(.headline)
+                            if busy { ProgressView().controlSize(.small) }
+                            Spacer()
+                            StatusBadge(ok: ok)
+                        }
+                        ConsoleView(text: log.isEmpty ? "正在转换…" : log, minHeight: 120)
+                    }
+                }
+            }
+
+            Label("转换会改写 payload 路径、control Architecture 和 Mach-O 越狱路径；输出后重新执行 DEB 校验。", systemImage: "checkmark.shield")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .onAppear { consumePendingConvert() }
+        .onReceive(workspace.$pendingDebConvertURL) { url in
+            if url != nil { consumePendingConvert() }
+        }
+    }
+
+    private func consumePendingConvert() {
+        guard let pending = workspace.consumePendingDebConvertURL() else { return }
+        selectSource(pending)
     }
 
     private func selectSource(_ url: URL) {
         sourceURL = url
-        outputURL = nil
         log = ""
         ok = nil
+
+        // 自动识别源 DEB 当前布局（rootless / roothide / rootful），并预填合理的目标布局与输出路径
+        Task.detached(priority: .userInitiated) {
+            let detected: DebPackageLayout = {
+                guard let info = try? DebService.inspect(debAt: url) else { return .rootless }
+                let hasVarJB = info.entries.contains { entry in
+                    let p = entry.path.trimmingCharacters(in: CharacterSet(charactersIn: "./"))
+                    return p == "var/jb" || p.hasPrefix("var/jb/")
+                }
+                if hasVarJB { return .rootless }
+                if info.control.architecture == "iphoneos-arm64e" { return .roothide }
+                return .rootful
+            }()
+            let suggestedTarget: DebPackageLayout = (detected == .rootless) ? .rootful : .rootless
+            let suggestedOut = FinderRightClickTemplates.nextAvailableURL(
+                in: url.deletingLastPathComponent(),
+                baseName: "\(url.deletingPathExtension().lastPathComponent)-\(suggestedTarget.rawValue)",
+                fileExtension: "deb"
+            )
+            await MainActor.run {
+                guard self.sourceURL == url else { return }
+                self.sourceLayout = detected
+                self.targetLayout = suggestedTarget
+                self.outputURL = suggestedOut
+            }
+        }
     }
 
     private func chooseOutput() {
@@ -1363,6 +1422,7 @@ private struct DebPackageWizard: View {
     private func acceptWorkspaceDraft() {
         let items = workspace.consumePendingDebDraft()
         guard !items.isEmpty else { return }
+        let wasEmpty = dylibs.isEmpty && resources.isEmpty
         dylibs = unique(dylibs + items.map(\.fileURL).filter {
             $0.pathExtension.lowercased() == "dylib"
         })
@@ -1370,12 +1430,41 @@ private struct DebPackageWizard: View {
             ["framework", "bundle"].contains($0.pathExtension.lowercased())
         })
         for item in items {
+            if item.fileURL.pathExtension.lowercased() == "plist" {
+                companionPlists[item.fileURL.deletingPathExtension().lastPathComponent] = item.fileURL
+            }
             for plist in item.companionURLs where plist.pathExtension.lowercased() == "plist" {
                 companionPlists[plist.deletingPathExtension().lastPathComponent] = plist
             }
         }
         let automatic = DebService.autoCompanionPlists(for: dylibs)
         companionPlists = automatic.merging(companionPlists) { _, explicit in explicit }
+
+        // 从右键直接送入新鲜草稿时，自动用首个 dylib/framework 补全名称、合法 Package ID、维护者与默认输出路径
+        if wasEmpty, let first = dylibs.first ?? resources.first {
+            let stem = first.deletingPathExtension().lastPathComponent
+            if name == "My Tweak" || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                name = stem
+            }
+            if packageID == "com.example.tweak" {
+                let clean = stem.lowercased()
+                    .replacingOccurrences(of: #"[^a-z0-9+-]+"#, with: "-", options: .regularExpression)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "-+"))
+                let token = clean.first?.isLetter == true || clean.first?.isNumber == true ? clean : "tweak"
+                packageID = "com.local.\(token)"
+            }
+            if maintainer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let user = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
+                maintainer = user.isEmpty ? NSUserName() : user
+            }
+            if outputURL == nil {
+                outputURL = FinderRightClickTemplates.nextAvailableURL(
+                    in: first.deletingLastPathComponent(),
+                    baseName: "\(packageID)_\(version)_\(architecture)",
+                    fileExtension: "deb"
+                )
+            }
+        }
         invalidatePlan()
     }
 }
@@ -1409,6 +1498,22 @@ private struct DebInspector: View {
                 logCard
             }
             footnote
+        }
+        .onAppear { consumePendingWorkspaceActions() }
+        .onReceive(workspace.$pendingDebInspectURL) { url in
+            if url != nil { consumePendingWorkspaceActions() }
+        }
+        .onReceive(workspace.$pendingDebRepackDirectoryURL) { url in
+            if url != nil { consumePendingWorkspaceActions() }
+        }
+    }
+
+    private func consumePendingWorkspaceActions() {
+        if let url = workspace.consumePendingDebInspectURL() {
+            selectDeb(url)
+        }
+        if let dir = workspace.consumePendingDebRepackDirectoryURL() {
+            repackDirectory = dir
         }
     }
 
@@ -1647,6 +1752,7 @@ private struct DebInspector: View {
                     }
                     Button("重新打包") { repack() }
                         .disabled(repackDirectory == nil || busy)
+                        .softActionButtonStyle(.prominent)
                     Spacer(minLength: 0)
                 }
                 PathBadge(url: repackDirectory, placeholder: "尚未选择目录") { urls in
@@ -1658,13 +1764,14 @@ private struct DebInspector: View {
 
     private var logCard: some View {
         Card {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                if busy { ProgressView().controlSize(.small) }
-                Text(log.isEmpty ? "正在执行…" : log)
-                    .font(.footnote)
-                    .textSelection(.enabled)
-                Spacer(minLength: 12)
-                StatusBadge(ok: ok)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Text("操作输出").font(.headline)
+                    if busy { ProgressView().controlSize(.small) }
+                    Spacer(minLength: 12)
+                    StatusBadge(ok: ok)
+                }
+                ConsoleView(text: log.isEmpty ? "正在执行…" : log, minHeight: 120)
             }
         }
     }
@@ -2034,7 +2141,6 @@ private struct DebArtifactRow: View {
 
     private var detailText: String {
         var parts = [
-            FileSystemHelper.humanReadableSize(artifact.analysis.fileSize),
             artifact.analysis.architectures.joined(separator: ", "),
             "签名 \(artifact.analysis.signature.rawValue)"
         ]
@@ -2047,7 +2153,7 @@ private struct DebArtifactRow: View {
     @ViewBuilder
     private var rowBackground: some View {
         if isSelected {
-            Rectangle().fill(Color.accentColor.opacity(0.10))
+            Rectangle().fill(Color.appAccent.opacity(0.10))
         } else if isHovering {
             Rectangle().fill(Color.primary.opacity(0.045))
         } else {
@@ -2094,8 +2200,8 @@ private struct BoxedTextEditor: View {
             .padding(.vertical, 5)
             .frame(minHeight: minHeight)
             .insetSurfaceBackground(
-                RoundedRectangle(cornerRadius: 8),
-                legacyFill: Color(nsColor: .textBackgroundColor),
+                RoundedRectangle(cornerRadius: 8, style: .continuous),
+                legacyFill: Color.primary.opacity(0.05),
                 stroke: Color.primary.opacity(0.12)
             )
     }

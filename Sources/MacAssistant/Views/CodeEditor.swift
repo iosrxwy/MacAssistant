@@ -92,34 +92,68 @@ struct SyntaxCodeEditor: NSViewRepresentable {
 
             switch parent.language {
             case .logos:
-                apply(#"\b(class|struct|enum|typedef|void|id|BOOL|int|long|float|double|return|if|else|for|while|switch|case|break|self|super|nil|YES|NO|import)\b"#, color: .systemBlue, storage: storage, source: source)
-                apply(#"%(hook|end|orig|new|ctor|dtor|group|init|c|log|subclass|property)\b|#[A-Za-z_][A-Za-z0-9_]*"#, color: .systemPurple, storage: storage, source: source)
-                apply(#"//.*$|/\*[\s\S]*?\*/"#, color: .systemGreen, storage: storage, source: source, options: [.anchorsMatchLines])
+                apply(Self.logosKeywords, color: .systemBlue, storage: storage, source: source)
+                apply(Self.logosDirectives, color: .systemPurple, storage: storage, source: source)
+                apply(Self.logosComments, color: .systemGreen, storage: storage, source: source)
             case .makefile:
-                apply(#"\b(include|export|override|define|endef|ifeq|ifneq|ifdef|ifndef|else|endif)\b"#, color: .systemPurple, storage: storage, source: source)
-                apply(#"\$\([^)]+\)|^[A-Za-z_][A-Za-z0-9_]*\s*(?=[:+?]?=)"#, color: .systemBlue, storage: storage, source: source, options: [.anchorsMatchLines])
-                apply(#"#.*$"#, color: .systemGreen, storage: storage, source: source, options: [.anchorsMatchLines])
+                apply(Self.makefileKeywords, color: .systemPurple, storage: storage, source: source)
+                apply(Self.makefileVars, color: .systemBlue, storage: storage, source: source)
+                apply(Self.makefileComments, color: .systemGreen, storage: storage, source: source)
             case .control:
-                apply(#"^[A-Za-z][A-Za-z-]*(?=:)"#, color: .systemBlue, storage: storage, source: source, options: [.anchorsMatchLines])
+                apply(Self.controlKeys, color: .systemBlue, storage: storage, source: source)
             case .plist:
-                apply(#"</?[A-Za-z][^>]*>"#, color: .systemPurple, storage: storage, source: source)
+                apply(Self.plistTags, color: .systemPurple, storage: storage, source: source)
             case .plain:
                 break
             }
-            apply(#"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'"#, color: .systemRed, storage: storage, source: source)
-            apply(#"\b\d+(?:\.\d+)*\b"#, color: .systemOrange, storage: storage, source: source)
+            apply(Self.stringLiterals, color: .systemRed, storage: storage, source: source)
+            apply(Self.numberLiterals, color: .systemOrange, storage: storage, source: source)
             storage.endEditing()
             editor.typingAttributes = [.font: font, .foregroundColor: NSColor.labelColor]
         }
 
+        private static let logosKeywords = try? NSRegularExpression(
+            pattern: #"\b(class|struct|enum|typedef|void|id|BOOL|int|long|float|double|return|if|else|for|while|switch|case|break|self|super|nil|YES|NO|import)\b"#
+        )
+        private static let logosDirectives = try? NSRegularExpression(
+            pattern: #"%(hook|end|orig|new|ctor|dtor|group|init|c|log|subclass|property)\b|#[A-Za-z_][A-Za-z0-9_]*"#
+        )
+        private static let logosComments = try? NSRegularExpression(
+            pattern: #"//.*$|/\*[\s\S]*?\*/"#,
+            options: [.anchorsMatchLines]
+        )
+        private static let makefileKeywords = try? NSRegularExpression(
+            pattern: #"\b(include|export|override|define|endef|ifeq|ifneq|ifdef|ifndef|else|endif)\b"#
+        )
+        private static let makefileVars = try? NSRegularExpression(
+            pattern: #"\$\([^)]+\)|^[A-Za-z_][A-Za-z0-9_]*\s*(?=[:+?]?=)"#,
+            options: [.anchorsMatchLines]
+        )
+        private static let makefileComments = try? NSRegularExpression(
+            pattern: #"#.*$"#,
+            options: [.anchorsMatchLines]
+        )
+        private static let controlKeys = try? NSRegularExpression(
+            pattern: #"^[A-Za-z][A-Za-z-]*(?=:)"#,
+            options: [.anchorsMatchLines]
+        )
+        private static let plistTags = try? NSRegularExpression(
+            pattern: #"</?[A-Za-z][^>]*>"#
+        )
+        private static let stringLiterals = try? NSRegularExpression(
+            pattern: #"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'"#
+        )
+        private static let numberLiterals = try? NSRegularExpression(
+            pattern: #"\b\d+(?:\.\d+)*\b"#
+        )
+
         private func apply(
-            _ pattern: String,
+            _ regex: NSRegularExpression?,
             color: NSColor,
             storage: NSTextStorage,
-            source: String,
-            options: NSRegularExpression.Options = []
+            source: String
         ) {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return }
+            guard let regex else { return }
             let range = NSRange(location: 0, length: (source as NSString).length)
             for match in regex.matches(in: source, range: range) {
                 storage.addAttribute(.foregroundColor, value: color, range: match.range)

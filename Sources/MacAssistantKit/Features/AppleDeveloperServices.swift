@@ -233,31 +233,52 @@ public enum AppleDeveloperServices {
     }
 
     private static func requestAnisetteData(from controller: NSObject) throws -> NSObject {
-        let semaphore = DispatchSemaphore(value: 0)
-        var result: NSObject?
-        var caught: Error?
-        let completion: @convention(block) (NSObject?, NSError?) -> Void = { data, error in
-            result = data
-            caught = error
-            semaphore.signal()
+        func fetch(invoke: (@escaping @convention(block) (NSObject?, NSError?) -> Void) -> Void) -> (NSObject?, Error?) {
+            let semaphore = DispatchSemaphore(value: 0)
+            let lock = NSLock()
+            var result: NSObject?
+            var caught: Error?
+            var completed = false
+            let completion: @convention(block) (NSObject?, NSError?) -> Void = { data, error in
+                lock.lock()
+                if !completed {
+                    result = data
+                    caught = error
+                    completed = true
+                }
+                lock.unlock()
+                semaphore.signal()
+            }
+            invoke(completion)
+            _ = semaphore.wait(timeout: .now() + 8)
+            lock.lock()
+            completed = true
+            let snapshot = (result, caught)
+            lock.unlock()
+            return snapshot
         }
+
+        var finalResult: NSObject?
+        var finalError: Error?
         let selector = Selector(("anisetteDataWithCompletion:"))
         if controller.responds(to: selector) {
-            controller.perform(selector, with: completion)
-            _ = semaphore.wait(timeout: .now() + 8)
+            (finalResult, finalError) = fetch { completion in
+                controller.perform(selector, with: completion)
+            }
         }
-        if result == nil {
+        if finalResult == nil {
             let alt = Selector(("anisetteDataForDevice:withCompletion:"))
             if controller.responds(to: alt),
                let deviceClass = NSClassFromString("AKDevice") as? NSObject.Type {
                 let device = deviceClass.perform(Selector(("currentDevice")))?.takeUnretainedValue()
-                controller.perform(Selector(("anisetteDataForDevice:withCompletion:")), with: device, with: completion)
-                _ = semaphore.wait(timeout: .now() + 8)
+                (finalResult, finalError) = fetch { completion in
+                    controller.perform(alt, with: device, with: completion)
+                }
             }
         }
-        if let caught { throw caught }
-        guard let result else { throw AppleIDSigningError.anisetteUnavailable }
-        return result
+        if let finalError { throw finalError }
+        guard let finalResult else { throw AppleIDSigningError.anisetteUnavailable }
+        return finalResult
     }
 
     private static func stringValue(_ object: NSObject, keys: [String]) -> String? {
@@ -594,42 +615,47 @@ public enum AppleDeveloperServices {
         try registerDevice(device, token: token, log: &log)
 
         let work = try FileSystemHelper.makeTemporaryDirectory(prefix: "appleid-sign")
-        let identity = try resolveSigningIdentity(
-            token: token,
-            work: work,
-            forceRevoke: revokeExistingCertificates,
-            log: &log
-        )
+        do {
+            let identity = try resolveSigningIdentity(
+                token: token,
+                work: work,
+                forceRevoke: revokeExistingCertificates,
+                log: &log
+            )
 
-        var profiles: [String: URL] = [:]
-        var earliestExpiry = Date.distantFuture
-        for bundleID in bundleIDs {
-            let appID = try ensureAppID(bundleID: bundleID, token: token, log: &log)
-            let existing = (try? fetchProvisioningProfiles(token: token)) ?? []
-            for profile in existing where profile.appID == appID.id || profile.appID == appID.identifier {
-                try? deleteProvisioningProfile(profile, token: token)
-                log.append(L("appleid.log.profileDeleted", profile.name))
+            var profiles: [String: URL] = [:]
+            var earliestExpiry = Date.distantFuture
+            for bundleID in bundleIDs {
+                let appID = try ensureAppID(bundleID: bundleID, token: token, log: &log)
+                let existing = (try? fetchProvisioningProfiles(token: token)) ?? []
+                for profile in existing where profile.appID == appID.id || profile.appID == appID.identifier {
+                    try? deleteProvisioningProfile(profile, token: token)
+                    log.append(L("appleid.log.profileDeleted", profile.name))
+                }
+                let profileData = try fetchProvisioningProfile(for: appID, token: token)
+                let profileURL = work.appendingPathComponent("\(safeFileName(bundleID)).mobileprovision")
+                try profileData.write(to: profileURL, options: .atomic)
+                let info = try SigningService.readProfile(at: profileURL)
+                if let expiration = info.expirationDate, expiration < earliestExpiry {
+                    earliestExpiry = expiration
+                }
+                profiles[bundleID] = profileURL
+                log.append(L("appleid.log.profileReady", bundleID, info.expirationDate.map(Self.shortDate) ?? "?"))
             }
-            let profileData = try fetchProvisioningProfile(for: appID, token: token)
-            let profileURL = work.appendingPathComponent("\(safeFileName(bundleID)).mobileprovision")
-            try profileData.write(to: profileURL, options: .atomic)
-            let info = try SigningService.readProfile(at: profileURL)
-            if let expiration = info.expirationDate, expiration < earliestExpiry {
-                earliestExpiry = expiration
+            if earliestExpiry == Date.distantFuture {
+                earliestExpiry = Date().addingTimeInterval(Self.freeProfileLifetime)
             }
-            profiles[bundleID] = profileURL
-            log.append(L("appleid.log.profileReady", bundleID, info.expirationDate.map(Self.shortDate) ?? "?"))
+            return ProvisionedIdentity(
+                identity: identity,
+                profilesByBundleID: profiles,
+                teamID: token.teamID,
+                expiresAt: earliestExpiry,
+                workDirectory: work
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: work)
+            throw error
         }
-        if earliestExpiry == Date.distantFuture {
-            earliestExpiry = Date().addingTimeInterval(Self.freeProfileLifetime)
-        }
-        return ProvisionedIdentity(
-            identity: identity,
-            profilesByBundleID: profiles,
-            teamID: token.teamID,
-            expiresAt: earliestExpiry,
-            workDirectory: work
-        )
     }
 
     static func resolveSigningIdentity(
@@ -760,12 +786,13 @@ public enum AppleDeveloperServices {
             "-inkey", keyURL.path,
             "-in", certURL.path,
             "-out", p12URL.path,
-            "-passout", "pass:\(password)"
+            "-passout", "stdin"
         ]
-        var result = try Shell.run(openssl, arguments)
+        let passwordInput = Data((password + "\n").utf8)
+        var result = try Shell.run(openssl, arguments, input: passwordInput)
         if !result.succeeded {
             arguments.insert("-legacy", at: 1)
-            result = try Shell.run(openssl, arguments)
+            result = try Shell.run(openssl, arguments, input: passwordInput)
         }
         guard result.succeeded else { throw AppleIDSigningError.certificateFailed }
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: p12URL.path)
@@ -796,19 +823,50 @@ public enum AppleDeveloperServices {
     }
 
     static func sendPlist(_ request: URLRequest) throws -> [String: Any] {
+        final class ResponseBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var data: Data?
+            private var error: Error?
+            private var timedOut = false
+
+            func store(data: Data?, error: Error?) {
+                lock.lock()
+                if !timedOut {
+                    self.data = data
+                    self.error = error
+                }
+                lock.unlock()
+            }
+
+            func markTimedOut() {
+                lock.lock()
+                timedOut = true
+                lock.unlock()
+            }
+
+            func snapshot() -> (Data?, Error?) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (data, error)
+            }
+        }
+
         let semaphore = DispatchSemaphore(value: 0)
-        var data: Data?
-        var error: Error?
+        let box = ResponseBox()
         let task = URLSession.shared.dataTask(with: request) { body, _, caught in
-            data = body
-            error = caught
+            box.store(data: body, error: caught)
             semaphore.signal()
         }
         task.resume()
-        _ = semaphore.wait(timeout: .now() + 45)
-        if let error { throw AppleIDSigningError.network(error.localizedDescription) }
-        guard let data, !data.isEmpty else { throw AppleIDSigningError.network(L("appleid.error.emptyResponse")) }
-        let object = try PropertyListSerialization.propertyList(from: data, format: nil)
+        if semaphore.wait(timeout: .now() + 45) == .timedOut {
+            box.markTimedOut()
+            task.cancel()
+            throw AppleIDSigningError.network("Request timed out")
+        }
+        let (finalData, finalError) = box.snapshot()
+        if let finalError { throw AppleIDSigningError.network(finalError.localizedDescription) }
+        guard let finalData, !finalData.isEmpty else { throw AppleIDSigningError.network(L("appleid.error.emptyResponse")) }
+        let object = try PropertyListSerialization.propertyList(from: finalData, format: nil)
         guard let dictionary = object as? [String: Any] else {
             throw AppleIDSigningError.developerAPI(L("appleid.error.invalidPlist"))
         }
@@ -1008,9 +1066,11 @@ struct BigUInt: Equatable {
     }
 
     /// 2048-bit SRP 用纯 Swift 除法会慢到不可用；macOS 自带 python3 的 pow(a,b,c) 足够快。
+    /// 通过 stdin 传入底数/指数/模数，避免 SRP 秘密指数暴露在进程命令行参数（`ps` 可见）。
     private func pythonModPow(_ exponent: BigUInt, modulus: BigUInt) -> BigUInt? {
-        let script = "print(pow(int('\(hexString)',16),int('\(exponent.hexString)',16),int('\(modulus.hexString)',16)))"
-        guard let result = try? Shell.run("/usr/bin/python3", ["-c", script]), result.succeeded else {
+        let script = "import sys; a,b,c = [int(x,16) for x in sys.stdin.read().split()]; print(pow(a,b,c))"
+        let payload = Data("\(hexString)\n\(exponent.hexString)\n\(modulus.hexString)\n".utf8)
+        guard let result = try? Shell.run("/usr/bin/python3", ["-c", script], input: payload), result.succeeded else {
             return nil
         }
         let text = result.trimmedOutput

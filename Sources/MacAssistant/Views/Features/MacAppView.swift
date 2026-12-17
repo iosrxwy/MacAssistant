@@ -40,7 +40,6 @@ struct MacAppView: View {
                                 Text(L("macappview.noSelectionDetail"))
                                     .font(.caption).foregroundStyle(.secondary)
                             }
-                            .frame(maxWidth: .infinity)
                             .frame(maxWidth: .infinity, minHeight: 360)
                         }
                     }
@@ -112,16 +111,20 @@ struct MacAppView: View {
                 }
                 HStack(spacing: 8) {
                     Button(L("macappview.open")) { open(app) }
+                        .softActionButtonStyle(.secondary)
                     Button(L("macappview.reveal")) {
                         NSWorkspace.shared.activateFileViewerSelecting([app])
                     }
+                    .softActionButtonStyle(.secondary)
                     Button(L("macappview.clone")) { showingClone = true }
+                        .softActionButtonStyle(.secondary)
                     Button(L("macappview.isolatedClone")) {
                         workspace.requestAppClone(source: app)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .softActionButtonStyle(.prominent)
                     Spacer(minLength: 0)
                 }
+                .controlSize(.small)
             }
         }
     }
@@ -165,16 +168,9 @@ struct MacAppLibraryPane: View {
                     .accessibilityLabel(L("macappview.refresh"))
                 }
 
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                    TextField(L("macappview.search"), text: $library.searchText)
-                        .textFieldStyle(.plain)
-                }
-                .padding(7)
-                .insetSurfaceBackground(
-                    RoundedRectangle(cornerRadius: 8),
-                    legacyFill: Color.primary.opacity(0.06)
+                SoftSearchField(
+                    placeholder: L("macappview.search"),
+                    text: $library.searchText
                 )
                 .disabled(interactionLocked)
 
@@ -357,13 +353,14 @@ private struct MacAppCloneSheet: View {
             if !errorMessage.isEmpty {
                 Text(errorMessage).font(.caption).foregroundStyle(.red)
             }
-            HStack {
+            HStack(spacing: 8) {
                 Spacer()
                 Button(L("macappview.clone.cancel")) { dismiss() }
+                    .softActionButtonStyle(.secondary)
                 Button(busy ? L("macappview.clone.creating") : L("macappview.clone.create")) {
                     clone()
                 }
-                .buttonStyle(.borderedProminent)
+                .softActionButtonStyle(.prominent)
                 .disabled(busy)
             }
         }

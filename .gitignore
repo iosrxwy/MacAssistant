@@ -40,6 +40,13 @@ DerivedData/
 *思考*.md
 *.thinking.md
 
+# Local developer-only App Decrypt feature & binaries (never publish to open-source / public builds)
+/Sources/MacAssistantKit/DevDecrypt/
+/Sources/MacAssistant/Views/DevDecrypt/
+/Sources/MacAssistantKit/Resources/unfairplay/
+/Sources/MacAssistantKit/Resources/ipatool/
+/scripts/build_dev_internal.sh
+
 # Agent / IDE local state
 .grok/
 .cursor/

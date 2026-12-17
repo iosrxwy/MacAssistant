@@ -30,7 +30,8 @@ private struct ScenePointerSample {
     static let idle = ScenePointerSample(position: CGPoint(x: 0.5, y: 0.5), velocity: .zero)
 }
 
-/// 鼠标在窗口里的归一化位置与速度。不走 @Published，由 TimelineView 每帧取样。
+/// 鼠标在窗口里的归一化位置与速度。按需引用计数启停本地事件监听：
+/// 切回系统背景、关闭动态背景、窗口隐藏或低电量模式时彻底卸掉监听器，零后台唤醒。
 private final class ScenePointerMonitor {
     static let shared = ScenePointerMonitor()
     private let lock = NSLock()
@@ -38,36 +39,88 @@ private final class ScenePointerMonitor {
     private var eased = CGPoint(x: 0.5, y: 0.5)
     private var velocity = CGPoint.zero
     private var token: Any?
+    private var consumers = 0
     /// 侧栏和内容区各有一条时间线，同一帧里会各取一次样。只推进一次缓动。
     private var lastSampleTime = -1.0
+    private var lastActivityTime = -1.0
     private var lastActivityPost = -1.0
 
-    func start() {
-        guard token == nil else { return }
-        token = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
-            let window = event.window ?? NSApp.keyWindow
-            guard let window else { return event }
-            let size = window.frame.size
-            guard size.width > 1, size.height > 1 else { return event }
-            let loc = event.locationInWindow
-            let point = CGPoint(
-                x: min(1, max(0, loc.x / size.width)),
-                y: min(1, max(0, 1 - loc.y / size.height))
-            )
-            var shouldPost = false
-            self?.lock.lock()
-            self?.raw = point
-            let now = Date().timeIntervalSinceReferenceDate
-            if let self, now - self.lastActivityPost > 0.25 {
-                self.lastActivityPost = now
-                shouldPost = true
-            }
-            self?.lock.unlock()
-            if shouldPost {
-                NotificationCenter.default.post(name: .scenePointerActivity, object: nil)
-            }
+    func acquire() {
+        var shouldInstall = false
+        lock.lock()
+        consumers += 1
+        if consumers == 1 && token == nil {
+            shouldInstall = true
+        }
+        lock.unlock()
+        guard shouldInstall else { return }
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
+            self?.handle(event)
             return event
         }
+        lock.lock()
+        if consumers > 0 && token == nil {
+            token = monitor
+        } else if let monitor {
+            lock.unlock()
+            NSEvent.removeMonitor(monitor)
+            return
+        }
+        lock.unlock()
+    }
+
+    func release() {
+        var toRemove: Any?
+        lock.lock()
+        consumers = max(0, consumers - 1)
+        if consumers == 0 {
+            toRemove = token
+            token = nil
+            velocity = .zero
+        }
+        lock.unlock()
+        if let toRemove {
+            NSEvent.removeMonitor(toRemove)
+        }
+    }
+
+    private func handle(_ event: NSEvent) {
+        let window = event.window ?? NSApp.keyWindow
+        // 忽略菜单栏面板或非主窗口事件，避免无谓唤醒主窗动画。
+        guard let window, window.level == .normal, window.isVisible else { return }
+        let size = window.frame.size
+        guard size.width > 1, size.height > 1 else { return }
+        let loc = event.locationInWindow
+        let point = CGPoint(
+            x: min(1, max(0, loc.x / size.width)),
+            y: min(1, max(0, 1 - loc.y / size.height))
+        )
+        var shouldPost = false
+        let now = Date().timeIntervalSinceReferenceDate
+        lock.lock()
+        let delta = hypot(point.x - raw.x, point.y - raw.y)
+        if delta > 0.0012 {
+            raw = point
+            lastActivityTime = now
+            if now - lastActivityPost > 0.14 {
+                lastActivityPost = now
+                shouldPost = true
+            }
+        }
+        lock.unlock()
+        if shouldPost {
+            NotificationCenter.default.post(name: .scenePointerActivity, object: nil)
+        }
+    }
+
+    func isStillMoving() -> Bool {
+        let now = Date().timeIntervalSinceReferenceDate
+        lock.lock()
+        defer { lock.unlock() }
+        if now - lastActivityTime < 0.65 { return true }
+        let remaining = hypot(raw.x - eased.x, raw.y - eased.y)
+        let speed = hypot(velocity.x, velocity.y)
+        return remaining > 0.003 || speed > 0.0022
     }
 
     func sample() -> ScenePointerSample {
@@ -79,7 +132,6 @@ private final class ScenePointerMonitor {
             return ScenePointerSample(position: eased, velocity: velocity)
         }
         lastSampleTime = now
-        // 12 帧时每步约 0.16。帧率降下来后按同样的时间常数跟上指针。
         let steps = min(8, max(elapsed, 0) / (1.0 / 12.0))
         let alpha = 1 - pow(0.84, steps)
         let retain = pow(0.72, steps)
@@ -96,7 +148,7 @@ private final class ScenePointerMonitor {
         return ScenePointerSample(position: eased, velocity: velocity)
     }
 
-    /// 粒子从指针处分开，像水流让开笔锋。
+    /// 粒子与光斑从指针处柔和避让，像光线掠过水面。
     static func part(_ point: CGPoint, around sample: ScenePointerSample?) -> CGPoint {
         guard let sample else { return point }
         let dx = point.x - sample.position.x
@@ -108,17 +160,17 @@ private final class ScenePointerMonitor {
         let nx = dx / dist
         let ny = dy / dist
         let speed = min(1.2, hypot(sample.velocity.x, sample.velocity.y) * 22)
-        var ox = nx * falloff * (0.05 + 0.05 * speed)
-        var oy = ny * falloff * (0.05 + 0.05 * speed)
+        var ox = nx * falloff * (0.045 + 0.045 * speed)
+        var oy = ny * falloff * (0.045 + 0.045 * speed)
         if speed > 0.015 {
             let vlen = max(0.0001, hypot(sample.velocity.x, sample.velocity.y))
             let tx = -sample.velocity.y / vlen
             let ty = sample.velocity.x / vlen
             let side = (dx * tx + dy * ty) >= 0 ? 1.0 : -1.0
-            ox += tx * side * falloff * 0.04 * speed
-            oy += ty * side * falloff * 0.04 * speed
-            ox += (sample.velocity.x / vlen) * falloff * 0.018 * speed
-            oy += (sample.velocity.y / vlen) * falloff * 0.018 * speed
+            ox += tx * side * falloff * 0.036 * speed
+            oy += ty * side * falloff * 0.036 * speed
+            ox += (sample.velocity.x / vlen) * falloff * 0.016 * speed
+            oy += (sample.velocity.y / vlen) * falloff * 0.016 * speed
         }
         return CGPoint(
             x: min(1.15, max(-0.15, point.x + ox)),
@@ -176,13 +228,8 @@ private struct WindowFrameProbe: NSViewRepresentable {
         let view = ProbeView()
         view.onChange = { nextSize, nextOrigin in
             DispatchQueue.main.async {
-                if abs(size.width - nextSize.width) > 0.5
-                    || abs(size.height - nextSize.height) > 0.5
-                    || abs(origin.x - nextOrigin.x) > 0.5
-                    || abs(origin.y - nextOrigin.y) > 0.5 {
-                    size = nextSize
-                    origin = nextOrigin
-                }
+                size = nextSize
+                origin = nextOrigin
             }
         }
         return view
@@ -191,51 +238,81 @@ private struct WindowFrameProbe: NSViewRepresentable {
     func updateNSView(_ view: ProbeView, context: Context) {
         view.onChange = { nextSize, nextOrigin in
             DispatchQueue.main.async {
-                if abs(size.width - nextSize.width) > 0.5
-                    || abs(size.height - nextSize.height) > 0.5
-                    || abs(origin.x - nextOrigin.x) > 0.5
-                    || abs(origin.y - nextOrigin.y) > 0.5 {
-                    size = nextSize
-                    origin = nextOrigin
-                }
+                size = nextSize
+                origin = nextOrigin
             }
         }
-        view.report()
+        view.reportIfNeeded()
     }
 
     final class ProbeView: NSView {
         var onChange: ((CGSize, CGPoint) -> Void)?
-        private var observer: NSObjectProtocol?
+        private var observers: [NSObjectProtocol] = []
+        private var lastSize: CGSize = .zero
+        private var lastOrigin: CGPoint = .zero
+        private var hasReported = false
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            postsFrameChangedNotifications = true
+        }
+
+        required init?(coder: NSCoder) {
+            super.init(coder: coder)
+            postsFrameChangedNotifications = true
+        }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            if let observer {
-                NotificationCenter.default.removeObserver(observer)
-                self.observer = nil
-            }
+            observers.forEach { NotificationCenter.default.removeObserver($0) }
+            observers.removeAll()
             if let window {
-                observer = NotificationCenter.default.addObserver(
-                    forName: NSWindow.didResizeNotification,
-                    object: window,
+                observers.append(
+                    NotificationCenter.default.addObserver(
+                        forName: NSWindow.didResizeNotification,
+                        object: window,
+                        queue: .main
+                    ) { [weak self] _ in
+                        self?.reportIfNeeded()
+                    }
+                )
+            }
+            // 拖动侧栏分隔条时窗口尺寸不变，但切片原点变化，需即时对齐消除接缝。
+            observers.append(
+                NotificationCenter.default.addObserver(
+                    forName: NSView.frameDidChangeNotification,
+                    object: self,
                     queue: .main
                 ) { [weak self] _ in
-                    self?.report()
+                    self?.reportIfNeeded()
                 }
-            }
-            report()
+            )
+            reportIfNeeded()
+        }
+
+        override func layout() {
+            super.layout()
+            reportIfNeeded()
         }
 
         deinit {
-            if let observer {
-                NotificationCenter.default.removeObserver(observer)
-            }
+            observers.forEach { NotificationCenter.default.removeObserver($0) }
         }
 
-        func report() {
+        func reportIfNeeded() {
             guard let window else { return }
             let rect = convert(bounds, to: nil)
             let size = window.frame.size
             let origin = CGPoint(x: rect.minX, y: size.height - rect.maxY)
+            guard !hasReported
+                || abs(lastSize.width - size.width) > 0.5
+                || abs(lastSize.height - size.height) > 0.5
+                || abs(lastOrigin.x - origin.x) > 0.5
+                || abs(lastOrigin.y - origin.y) > 0.5
+            else { return }
+            hasReported = true
+            lastSize = size
+            lastOrigin = origin
             onChange?(size, origin)
         }
     }
@@ -400,9 +477,10 @@ struct WindowSceneChrome: NSViewRepresentable {
                 titlebar.layer?.zPosition = 1000
             }
             // 页面大标题已经占了内容区。空的标题视图仍横向铺满，会挡住右上角的控件。
-            if window.titleVisibility == .hidden {
-                hideEmptyTitleView(in: titlebar)
+            if window.titleVisibility != .hidden {
+                window.titleVisibility = .hidden
             }
+            hideEmptyTitleView(in: titlebar)
             for kind: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
                 window.standardWindowButton(kind)?.isHidden = false
             }
@@ -600,44 +678,79 @@ struct WindowSceneChrome: NSViewRepresentable {
     }
 }
 
-/// 窗口不在前台、被完全挡住或缩进程序坞时，背景动画停掉。
+private struct SceneMotionEnvironment: Equatable {
+    var appActive = false
+    var windowVisible = false
+    var windowMiniaturized = false
+    var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+    var displayAsleep = false
+}
+
+/// 窗口不在前台、被完全挡住、缩进程序坞、锁屏息屏或进入低电量模式时，停掉动态层并卸掉鼠标监听。
 private struct SceneMotionPauseProbe: NSViewRepresentable {
-    var onPauseChange: (Bool) -> Void
+    var onEnvironmentChange: (SceneMotionEnvironment) -> Void
 
     func makeNSView(context: Context) -> ProbeView {
         let view = ProbeView()
-        view.onPauseChange = onPauseChange
+        view.onEnvironmentChange = onEnvironmentChange
         return view
     }
 
     func updateNSView(_ view: ProbeView, context: Context) {
-        view.onPauseChange = onPauseChange
+        view.onEnvironmentChange = onEnvironmentChange
     }
 
     final class ProbeView: NSView {
-        var onPauseChange: ((Bool) -> Void)?
-        private var observers: [NSObjectProtocol] = []
-        private var lastPaused: Bool?
+        var onEnvironmentChange: ((SceneMotionEnvironment) -> Void)?
+        private var defaultObservers: [NSObjectProtocol] = []
+        private var workspaceObservers: [NSObjectProtocol] = []
+        private var displayAsleep = false
+        private var lastEnvironment: SceneMotionEnvironment?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            observers.forEach { NotificationCenter.default.removeObserver($0) }
-            observers.removeAll()
-            observe(NSApplication.didBecomeActiveNotification, object: NSApp)
-            observe(NSApplication.didResignActiveNotification, object: NSApp)
+            clearObservers()
+            observeDefault(NSApplication.didBecomeActiveNotification, object: NSApp)
+            observeDefault(NSApplication.didResignActiveNotification, object: NSApp)
+            observeDefault(NSApplication.didHideNotification, object: NSApp)
+            observeDefault(NSApplication.didUnhideNotification, object: NSApp)
+            observeDefault(.NSProcessInfoPowerStateDidChange, object: nil)
             if let window {
-                observe(NSWindow.didChangeOcclusionStateNotification, object: window)
-                observe(NSWindow.didMiniaturizeNotification, object: window)
-                observe(NSWindow.didDeminiaturizeNotification, object: window)
+                observeDefault(NSWindow.didChangeOcclusionStateNotification, object: window)
+                observeDefault(NSWindow.didMiniaturizeNotification, object: window)
+                observeDefault(NSWindow.didDeminiaturizeNotification, object: window)
+            }
+            observeWorkspace(NSWorkspace.screensDidSleepNotification) { [weak self] in
+                self?.displayAsleep = true
+                self?.publish()
+            }
+            observeWorkspace(NSWorkspace.screensDidWakeNotification) { [weak self] in
+                self?.displayAsleep = false
+                self?.publish()
+            }
+            observeWorkspace(NSWorkspace.sessionDidResignActiveNotification) { [weak self] in
+                self?.displayAsleep = true
+                self?.publish()
+            }
+            observeWorkspace(NSWorkspace.sessionDidBecomeActiveNotification) { [weak self] in
+                self?.displayAsleep = false
+                self?.publish()
             }
             publish()
         }
 
         deinit {
-            observers.forEach { NotificationCenter.default.removeObserver($0) }
+            clearObservers()
         }
 
-        private func observe(_ name: Notification.Name, object: Any?) {
+        private func clearObservers() {
+            defaultObservers.forEach { NotificationCenter.default.removeObserver($0) }
+            defaultObservers.removeAll()
+            workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+            workspaceObservers.removeAll()
+        }
+
+        private func observeDefault(_ name: Notification.Name, object: Any?) {
             let token = NotificationCenter.default.addObserver(
                 forName: name,
                 object: object,
@@ -645,73 +758,129 @@ private struct SceneMotionPauseProbe: NSViewRepresentable {
             ) { [weak self] _ in
                 self?.publish()
             }
-            observers.append(token)
+            defaultObservers.append(token)
+        }
+
+        private func observeWorkspace(_ name: Notification.Name, action: @escaping () -> Void) {
+            let token = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { _ in
+                action()
+            }
+            workspaceObservers.append(token)
         }
 
         private func publish() {
-            let paused = Self.shouldPause(window: window)
-            guard paused != lastPaused else { return }
-            lastPaused = paused
-            let callback = onPauseChange
+            let env = SceneMotionEnvironment(
+                appActive: NSApp.isActive && !NSApp.isHidden,
+                windowVisible: window?.occlusionState.contains(.visible) ?? false,
+                windowMiniaturized: window?.isMiniaturized ?? false,
+                lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                displayAsleep: displayAsleep
+            )
+            guard env != lastEnvironment else { return }
+            lastEnvironment = env
+            let callback = onEnvironmentChange
             DispatchQueue.main.async {
-                callback?(paused)
+                callback?(env)
             }
         }
-
-        private static func shouldPause(window: NSWindow?) -> Bool {
-            guard NSApp.isActive else { return true }
-            guard let window else { return false }
-            if window.isMiniaturized { return true }
-            return !window.occlusionState.contains(.visible)
-        }
     }
 }
 
-private struct ScenePaceFastKey: PreferenceKey {
-    static var defaultValue = false
-    static func reduce(value: inout Bool, nextValue: () -> Bool) {
-        value = value || nextValue()
-    }
-}
-
-/// 鼠标停着时不重绘。星空和远山才保持大约 1 帧的慢动作，指针划过时升到 8 帧。
-/// 窗口不在前台时暂停。
+/// 静态层已完全拆出；这里只驱动光斑、星点与指针涟漪。
+/// 鼠标停下后自动停钟，窗口不可见或低电量模式时连带卸掉事件监听。
 private struct SceneMotionClock<Content: View>: View {
     var animated: Bool
-    var paused: Bool
+    var environment: SceneMotionEnvironment
     var reduceTransparency: Bool
-    var ambient = false
+    var reduceMotion: Bool
+    var hasDynamicContent: Bool
+    var hasAmbientMotion: Bool
     @ViewBuilder var content: (TimeInterval, ScenePointerSample?) -> Content
-    @State private var fast = false
 
-    private var frameInterval: TimeInterval { fast ? (1.0 / 8.0) : 1.0 }
-    private var timelinePaused: Bool { paused || (!fast && !ambient) }
+    @State private var pointerMoving = false
+    @State private var trackingPointer = false
+    @State private var settleTask: Task<Void, Never>?
+
+    private var policy: SceneBackdropMotionPolicy {
+        SceneBackdropMotionPolicy.resolve(
+            animated: animated,
+            reduceTransparency: reduceTransparency,
+            reduceMotion: reduceMotion,
+            lowPowerMode: environment.lowPowerMode,
+            appActive: environment.appActive,
+            windowVisible: environment.windowVisible,
+            windowMiniaturized: environment.windowMiniaturized,
+            displayAsleep: environment.displayAsleep,
+            hasDynamicContent: hasDynamicContent,
+            hasAmbientMotion: hasAmbientMotion,
+            pointerMoving: pointerMoving
+        )
+    }
 
     var body: some View {
-        if animated && !reduceTransparency {
-            TimelineView(.animation(minimumInterval: frameInterval, paused: timelinePaused)) { timeline in
-                let sample = ScenePointerMonitor.shared.sample()
-                let moving = hypot(sample.velocity.x, sample.velocity.y) > 0.0035
-                content(timeline.date.timeIntervalSinceReferenceDate, sample)
-                    .preference(key: ScenePaceFastKey.self, value: moving)
+        TimelineView(.animation(minimumInterval: policy.frameInterval, paused: !policy.shouldRunTimeline)) { timeline in
+            let sample = policy.shouldTrackPointer ? ScenePointerMonitor.shared.sample() : nil
+            content(timeline.date.timeIntervalSinceReferenceDate, sample)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .scenePointerActivity)) { _ in
+            guard policy.shouldTrackPointer else { return }
+            if !pointerMoving {
+                pointerMoving = true
             }
-            .onPreferenceChange(ScenePaceFastKey.self) { moving in
-                if fast != moving { fast = moving }
+            schedulePointerSettle()
+        }
+        .onAppear {
+            syncPointerMonitor(policy.shouldTrackPointer)
+        }
+        .onChange(of: policy.shouldTrackPointer) { shouldTrack in
+            syncPointerMonitor(shouldTrack)
+            if !shouldTrack {
+                settleTask?.cancel()
+                settleTask = nil
+                pointerMoving = false
             }
-            .onReceive(NotificationCenter.default.publisher(for: .scenePointerActivity)) { _ in
-                if !fast { fast = true }
-            }
-            .onAppear { ScenePointerMonitor.shared.start() }
+        }
+        .onDisappear {
+            settleTask?.cancel()
+            settleTask = nil
+            syncPointerMonitor(false)
+        }
+    }
+
+    private func syncPointerMonitor(_ shouldTrack: Bool) {
+        guard trackingPointer != shouldTrack else { return }
+        trackingPointer = shouldTrack
+        if shouldTrack {
+            ScenePointerMonitor.shared.acquire()
         } else {
-            content(0, nil)
+            ScenePointerMonitor.shared.release()
+        }
+    }
+
+    private func schedulePointerSettle() {
+        settleTask?.cancel()
+        settleTask = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                if Task.isCancelled { return }
+                if !ScenePointerMonitor.shared.isStillMoving() {
+                    pointerMoving = false
+                    return
+                }
+            }
         }
     }
 }
 
-/// 把 3×3 配方色插成一张小图。各页面共用，不按窗口尺寸分配。
+/// 把 3×3 配方色用单调三次 Hermite 样条插成平滑无折痕的 sRGB 色卡，
+/// 并做三角分布微抖动消除暗色 8-bit 色带。各页面与缩略图共用，只生成一次。
 private enum SkyBitmap {
-    private static let width = 64
-    private static let height = 40
+    private static let width = 96
+    private static let height = 60
     private static let lock = NSLock()
     private static var cache: [String: CGImage] = [:]
 
@@ -731,29 +900,60 @@ private enum SkyBitmap {
         return created
     }
 
+    /// Fritsch-Carlson 单调三次插值：严格经过 (0, a), (0.5, b), (1, c)，
+    /// 中点处 C¹ 连续无折痕，且保证不超调。
+    private static func monotoneCubic(_ a: Double, _ b: Double, _ c: Double, t: Double) -> Double {
+        let s0 = b - a
+        let s1 = c - b
+        let k1 = (s0 * s1 > 0) ? (2.0 * s0 * s1 / (s0 + s1)) : 0.0
+        if t <= 0.5 {
+            let u = t * 2.0
+            let u2 = u * u
+            let u3 = u2 * u
+            let h00 = 2 * u3 - 3 * u2 + 1
+            let h10 = u3 - 2 * u2 + u
+            let h01 = -2 * u3 + 3 * u2
+            let h11 = u3 - u2
+            return h00 * a + h10 * s0 + h01 * b + h11 * k1
+        } else {
+            let u = (t - 0.5) * 2.0
+            let u2 = u * u
+            let u3 = u2 * u
+            let h00 = 2 * u3 - 3 * u2 + 1
+            let h10 = u3 - 2 * u2 + u
+            let h01 = -2 * u3 + 3 * u2
+            let h11 = u3 - u2
+            return h00 * b + h10 * k1 + h01 * c + h11 * s1
+        }
+    }
+
     private static func make(_ mesh: [SceneColor]) -> CGImage? {
         var pixels = [UInt8](repeating: 255, count: width * height * 4)
-        func at(_ column: Int, _ row: Int) -> SceneColor {
-            mesh[row * 3 + column]
+        func sampleRow(_ row: Int, t: Double) -> (Double, Double, Double) {
+            let c0 = mesh[row * 3]
+            let c1 = mesh[row * 3 + 1]
+            let c2 = mesh[row * 3 + 2]
+            return (
+                monotoneCubic(c0.red, c1.red, c2.red, t: t),
+                monotoneCubic(c0.green, c1.green, c2.green, t: t),
+                monotoneCubic(c0.blue, c1.blue, c2.blue, t: t)
+            )
         }
-        func channel(_ a: Double, _ b: Double, _ t: Double) -> Double {
-            a + (b - a) * t
-        }
+
         for y in 0..<height {
-            let v = Double(y) / Double(height - 1) * 2
-            let row = min(1, Int(v))
-            let ty = v - Double(row)
+            let v = Double(y) / Double(height - 1)
             for x in 0..<width {
-                let u = Double(x) / Double(width - 1) * 2
-                let column = min(1, Int(u))
-                let tx = u - Double(column)
-                let c00 = at(column, row)
-                let c10 = at(column + 1, row)
-                let c01 = at(column, row + 1)
-                let c11 = at(column + 1, row + 1)
-                let red = channel(channel(c00.red, c10.red, tx), channel(c01.red, c11.red, tx), ty)
-                let green = channel(channel(c00.green, c10.green, tx), channel(c01.green, c11.green, tx), ty)
-                let blue = channel(channel(c00.blue, c10.blue, tx), channel(c01.blue, c11.blue, tx), ty)
+                let u = Double(x) / Double(width - 1)
+                let r0 = sampleRow(0, t: u)
+                let r1 = sampleRow(1, t: u)
+                let r2 = sampleRow(2, t: u)
+                // 三角 PDF 抖动（±0.55/255），彻底消除深色暗场上的 8-bit 色带。
+                let n1 = backdropHash(x &* 31 &+ y &* 17, x ^ y)
+                let n2 = backdropHash(x &* 13 &+ y &* 43, (x &+ 7) ^ (y &* 3))
+                let dither = (n1 - n2) * (0.55 / 255.0)
+                let red = monotoneCubic(r0.0, r1.0, r2.0, t: v) + dither
+                let green = monotoneCubic(r0.1, r1.1, r2.1, t: v) + dither
+                let blue = monotoneCubic(r0.2, r1.2, r2.2, t: v) + dither
                 let index = (y * width + x) * 4
                 pixels[index] = UInt8((min(1, max(0, red)) * 255).rounded())
                 pixels[index + 1] = UInt8((min(1, max(0, green)) * 255).rounded())
@@ -762,13 +962,14 @@ private enum SkyBitmap {
         }
         let data = Data(pixels) as CFData
         guard let provider = CGDataProvider(data: data) else { return nil }
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         return CGImage(
             width: width,
             height: height,
             bitsPerComponent: 8,
             bitsPerPixel: 32,
             bytesPerRow: width * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: colorSpace,
             bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
             provider: provider,
             decode: nil,
@@ -778,7 +979,199 @@ private enum SkyBitmap {
     }
 }
 
-/// 按配方绘制页面背景。天空是一张很小的双线性色卡，放大到窗口上，避免 MeshGradient 的整窗曲面。
+/// 128×128 无缝胶片微颗粒贴图（@2x 对应 64pt 平铺）。
+/// 替代旧版每帧绘制 2000+ 个矢量圆点的 drawGrain：观感更细腻，CPU 开销降至近零。
+private enum GrainTexture {
+    private static let size = 128
+    static let light: CGImage? = make(dark: false)
+    static let dark: CGImage? = make(dark: true)
+
+    private static func make(dark: Bool) -> CGImage? {
+        var pixels = [UInt8](repeating: 0, count: size * size * 4)
+        for y in 0..<size {
+            for x in 0..<size {
+                let n1 = backdropHash(x &* 73 &+ y &* 19, x &* 31 ^ y &* 97)
+                let n2 = backdropHash(x &* 17 &+ y &* 53, (x &+ 11) ^ (y &* 7))
+                // 偏向中性的细粒胶片噪声，明暗微粒并存但克制，不显脏点。
+                let signed = (n1 - n2)
+                let magnitude = abs(signed)
+                guard magnitude > 0.14 else { continue }
+                let tone: UInt8
+                let alpha: Double
+                if dark {
+                    tone = signed > 0 ? 255 : 0
+                    alpha = (signed > 0 ? 0.042 : 0.032) * min(1.0, (magnitude - 0.14) / 0.72)
+                } else {
+                    tone = signed > 0 ? 255 : 24
+                    alpha = (signed > 0 ? 0.032 : 0.036) * min(1.0, (magnitude - 0.14) / 0.72)
+                }
+                let a = UInt8((alpha * 255).rounded())
+                let premul = UInt8((Double(tone) * alpha).rounded())
+                let idx = (y * size + x) * 4
+                pixels[idx] = premul
+                pixels[idx + 1] = premul
+                pixels[idx + 2] = premul
+                pixels[idx + 3] = a
+            }
+        }
+        let data = Data(pixels) as CFData
+        guard let provider = CGDataProvider(data: data) else { return nil }
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        return CGImage(
+            width: size,
+            height: size,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: size * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        )
+    }
+}
+
+/// 无边记 22pt 点阵贴图（44×44 @2x），一次 GPU 平铺替代 2000+ 个独立矢量圆。
+private enum DotGridTexture {
+    private static let pixelSize = 44
+    static let light: CGImage? = make(dark: false)
+    static let dark: CGImage? = make(dark: true)
+
+    private static func make(dark: Bool) -> CGImage? {
+        var pixels = [UInt8](repeating: 0, count: pixelSize * pixelSize * 4)
+        let cx = 22.0
+        let cy = 22.0
+        let radius = 1.9
+        let maxAlpha = dark ? 0.13 : 0.12
+        let tone: Double = dark ? 255.0 : 28.0
+        for y in 0..<pixelSize {
+            for x in 0..<pixelSize {
+                let d = hypot(Double(x) + 0.5 - cx, Double(y) + 0.5 - cy)
+                let coverage = max(0, min(1, radius + 0.65 - d))
+                guard coverage > 0.001 else { continue }
+                let alpha = maxAlpha * coverage
+                let a = UInt8((alpha * 255).rounded())
+                let premul = UInt8((tone * alpha).rounded())
+                let idx = (y * pixelSize + x) * 4
+                pixels[idx] = premul
+                pixels[idx + 1] = premul
+                pixels[idx + 2] = premul
+                pixels[idx + 3] = a
+            }
+        }
+        let data = Data(pixels) as CFData
+        guard let provider = CGDataProvider(data: data) else { return nil }
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        return CGImage(
+            width: pixelSize,
+            height: pixelSize,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: pixelSize * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
+}
+
+/// 预计算的低差异序列（Halton）星空星表：无规则网格感，带自然色温（冷白、冰蓝、暖金、淡紫）。
+/// 拆成静态微弱背景星（只画一次）与少量亮星闪烁层（动态层低成本重绘）。
+private struct StarDescriptor {
+    let x: Double
+    let y: Double
+    let radius: Double
+    let baseOpacity: Double
+    let twinkleSpeed: Double
+    let phase: Double
+    let tint: Color
+    let glowRadius: Double
+    let hasCrossGlint: Bool
+}
+
+private enum StarCatalog {
+    static let staticDust: [StarDescriptor] = build(count: 105, offset: 41, brightTier: false)
+    static let twinkling: [StarDescriptor] = build(count: 42, offset: 1, brightTier: true)
+
+    private static func halton(_ index: Int, base: Int) -> Double {
+        var f = 1.0
+        var r = 0.0
+        var i = index
+        while i > 0 {
+            f /= Double(base)
+            r += f * Double(i % base)
+            i /= base
+        }
+        return r
+    }
+
+    private static func build(count: Int, offset: Int, brightTier: Bool) -> [StarDescriptor] {
+        let tints: [Color] = [
+            Color(.sRGB, red: 1.00, green: 1.00, blue: 1.00, opacity: 1),
+            Color(.sRGB, red: 0.82, green: 0.91, blue: 1.00, opacity: 1),
+            Color(.sRGB, red: 1.00, green: 0.93, blue: 0.80, opacity: 1),
+            Color(.sRGB, red: 0.90, green: 0.85, blue: 1.00, opacity: 1)
+        ]
+        return (0..<count).map { idx in
+            let n = idx + offset
+            let x = halton(n, base: 2)
+            let y = halton(n, base: 3)
+            let h1 = backdropHash(n &* 19, n &* 37)
+            let h2 = backdropHash(n &* 53, n &* 11)
+            let tintIndex: Int
+            if h2 < 0.56 {
+                tintIndex = 0
+            } else if h2 < 0.78 {
+                tintIndex = 1
+            } else if h2 < 0.92 {
+                tintIndex = 2
+            } else {
+                tintIndex = 3
+            }
+            if brightTier {
+                let isHero = idx < 6
+                return StarDescriptor(
+                    x: x,
+                    y: y,
+                    radius: isHero ? (1.45 + h1 * 0.55) : (0.85 + h1 * 0.75),
+                    baseOpacity: isHero ? 0.92 : (0.48 + h1 * 0.36),
+                    twinkleSpeed: 0.55 + h1 * 0.85,
+                    phase: h2 * 6.2831853,
+                    tint: tints[tintIndex],
+                    glowRadius: isHero ? 5.2 : (h1 > 0.62 ? 2.8 : 0),
+                    hasCrossGlint: isHero
+                )
+            } else {
+                return StarDescriptor(
+                    x: x,
+                    y: y,
+                    radius: 0.45 + h1 * 0.55,
+                    baseOpacity: 0.16 + h1 * 0.28,
+                    twinkleSpeed: 0,
+                    phase: 0,
+                    tint: tints[tintIndex],
+                    glowRadius: 0,
+                    hasCrossGlint: false
+                )
+            }
+        }
+    }
+}
+
+private func backdropHash(_ a: Int, _ b: Int) -> Double {
+    var hash = UInt64(bitPattern: Int64(a &* 374_761_393 &+ b &* 668_265_263))
+    hash = (hash ^ (hash >> 13)) &* 1_274_126_177
+    return Double(hash % 10_000) / 10_000.0
+}
+
+/// 按配方绘制页面背景。
+/// 静态底图（天空色卡、点阵、纸线、声波环、暗角、背景微星）与胶片颗粒层均独立于时钟，
+/// 动态层只负责随指针/时间微动的光斑与亮星，在静止、后台或低电量模式下彻底零重绘。
 struct SceneBackdropCanvas: View {
     let recipe: SceneBackdropRecipe
     var animated = false
@@ -786,48 +1179,28 @@ struct SceneBackdropCanvas: View {
     var showsVeil = true
     var canvasFrame: SceneCanvasFrame? = nil
 
-    /// 先停着，等探到窗口在前台再动，避免一创建就空转。
-    @State private var motionPaused = true
+    @SwiftUI.Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var motionEnvironment = SceneMotionEnvironment()
+
+    private var isLiveAnimated: Bool {
+        animated && !reduceTransparency && !reduceMotion && recipe.hasDynamicElements
+    }
 
     var body: some View {
         ZStack {
-            SceneMotionClock(
-                animated: animated,
-                paused: motionPaused,
-                reduceTransparency: reduceTransparency,
-                ambient: recipe.overlays.contains(.stars) || recipe.overlays.contains(.hills)
-            ) { time, pointer in
-                if reduceTransparency {
-                    LinearGradient(
-                        colors: [recipe.base.color, recipe.secondary.color],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                } else {
-                    Canvas { context, size in
-                        drawInWindow(&context, viewSize: size) { context, drawSize, visible in
-                            drawSky(
-                                context: &context,
-                                size: drawSize,
-                                visible: visible
-                            )
-                            drawBlobs(context: &context, size: drawSize, time: time, pointer: pointer)
-                            if pointer != nil {
-                                drawMotes(context: &context, size: drawSize, time: time, pointer: pointer)
-                                drawWake(context: &context, size: drawSize, pointer: pointer)
-                            }
-                            if !recipe.overlays.isEmpty {
-                                drawOverlayList(
-                                    context: &context,
-                                    size: drawSize,
-                                    overlays: recipe.overlays,
-                                    time: time,
-                                    pointer: pointer,
-                                    visible: visible
-                                )
-                            }
-                        }
-                    }
+            if reduceTransparency {
+                LinearGradient(
+                    colors: [recipe.base.color, recipe.secondary.color],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            } else {
+                staticBaseLayer
+                if isLiveAnimated {
+                    dynamicMotionLayer
+                }
+                if recipe.overlays.contains(.grain) {
+                    staticGrainOverlay
                 }
             }
             if showsVeil {
@@ -835,10 +1208,10 @@ struct SceneBackdropCanvas: View {
             }
         }
         .background {
-            if animated && !reduceTransparency {
-                SceneMotionPauseProbe { paused in
-                    if motionPaused != paused {
-                        motionPaused = paused
+            if isLiveAnimated {
+                SceneMotionPauseProbe { env in
+                    if motionEnvironment != env {
+                        motionEnvironment = env
                     }
                 }
             }
@@ -846,6 +1219,110 @@ struct SceneBackdropCanvas: View {
         .clipped()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+
+    /// 静态底图：永不因 TimelineView 触发重绘。
+    private var staticBaseLayer: some View {
+        Canvas { context, size in
+            drawInWindow(&context, viewSize: size) { context, drawSize, visible in
+                drawSky(context: &context, size: drawSize, visible: visible)
+                if !isLiveAnimated {
+                    drawBlobs(context: &context, size: drawSize, time: 0, pointer: nil)
+                }
+                if recipe.overlays.contains(.stars) {
+                    drawNebulaBand(context: &context, size: drawSize)
+                    drawStarGroup(
+                        context: &context,
+                        size: drawSize,
+                        stars: StarCatalog.staticDust,
+                        time: 0,
+                        pointer: nil,
+                        visible: visible,
+                        twinkle: false
+                    )
+                    if !isLiveAnimated {
+                        drawStarGroup(
+                            context: &context,
+                            size: drawSize,
+                            stars: StarCatalog.twinkling,
+                            time: 0,
+                            pointer: nil,
+                            visible: visible,
+                            twinkle: false
+                        )
+                    }
+                }
+                if !isLiveAnimated && recipe.overlays.contains(.hills) {
+                    drawHills(context: &context, size: drawSize, time: 0)
+                }
+                if recipe.overlays.contains(.paperLines) {
+                    drawPaperLines(context: &context, size: drawSize, visible: visible)
+                }
+                if recipe.overlays.contains(.dots) {
+                    drawDots(context: &context, size: drawSize, visible: visible)
+                }
+                if recipe.overlays.contains(.rings) {
+                    drawRings(context: &context, size: drawSize)
+                }
+                if recipe.overlays.contains(.spotlight) {
+                    if !isLiveAnimated {
+                        drawSpotlightSheen(context: &context, size: drawSize, pointer: nil, visible: visible)
+                    }
+                    drawSpotlightVignette(context: &context, size: drawSize, visible: visible)
+                }
+            }
+        }
+    }
+
+    /// 动态层：仅绘制光斑、亮星、顶部微光和柔和微粒，不包含任何静态底图或纹理。
+    private var dynamicMotionLayer: some View {
+        SceneMotionClock(
+            animated: animated,
+            environment: motionEnvironment,
+            reduceTransparency: reduceTransparency,
+            reduceMotion: reduceMotion,
+            hasDynamicContent: recipe.hasDynamicElements,
+            hasAmbientMotion: recipe.hasAmbientMotion
+        ) { time, pointer in
+            Canvas { context, size in
+                drawInWindow(&context, viewSize: size) { context, drawSize, visible in
+                    drawBlobs(context: &context, size: drawSize, time: time, pointer: pointer)
+                    if recipe.overlays.contains(.hills) {
+                        drawHills(context: &context, size: drawSize, time: time)
+                    }
+                    if recipe.overlays.contains(.stars) {
+                        drawStarGroup(
+                            context: &context,
+                            size: drawSize,
+                            stars: StarCatalog.twinkling,
+                            time: time,
+                            pointer: pointer,
+                            visible: visible,
+                            twinkle: true
+                        )
+                    }
+                    if recipe.overlays.contains(.spotlight) {
+                        drawSpotlightSheen(context: &context, size: drawSize, pointer: pointer, visible: visible)
+                    }
+                    if let pointer {
+                        if recipe.allowsMotes {
+                            drawMotes(context: &context, size: drawSize, time: time, pointer: pointer)
+                        }
+                        drawWake(context: &context, size: drawSize, pointer: pointer)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 共享 128×128 胶片微颗粒贴图：由 GPU 直接平铺合成，无额外 IOSurface、零逐帧重绘。
+    @ViewBuilder
+    private var staticGrainOverlay: some View {
+        if let cgImage = recipe.looksDark ? GrainTexture.dark : GrainTexture.light {
+            Image(decorative: cgImage, scale: 2)
+                .resizable(resizingMode: .tile)
+                .allowsHitTesting(false)
+        }
     }
 
     /// 把绘制挪到窗口坐标系，位图仍只有这块切片那么大。
@@ -879,7 +1356,6 @@ struct SceneBackdropCanvas: View {
         )
     }
 
-    /// 3×3 色卡先画成小图再放大。鼠标不动时这层不重绘。
     private func drawSky(context: inout GraphicsContext, size: CGSize, visible: CGRect) {
         let patch = visible.intersection(CGRect(origin: .zero, size: size))
         guard patch.width > 1, patch.height > 1 else { return }
@@ -897,28 +1373,75 @@ struct SceneBackdropCanvas: View {
         )
     }
 
+    /// 4 段高斯衰减光斑 + 轻微椭圆形态，边缘自然羽化无硬圆环。
     private func drawBlobs(context: inout GraphicsContext, size: CGSize, time: TimeInterval, pointer: ScenePointerSample?) {
+        guard !recipe.blobs.isEmpty else { return }
+        let baseRadius = min(size.width, size.height)
         for (index, blob) in recipe.blobs.enumerated() {
-            let phase = time * (0.07 + Double(index) * 0.012) + Double(index)
+            let phase = time * (0.065 + Double(index) * 0.011) + Double(index) * 1.37
             let rest = CGPoint(
-                x: blob.x + sin(phase) * 0.028,
-                y: blob.y + cos(phase * 0.85) * 0.024
+                x: blob.x + sin(phase) * 0.024,
+                y: blob.y + cos(phase * 0.85) * 0.020
             )
             let parted = ScenePointerMonitor.part(rest, around: pointer)
             let center = CGPoint(x: size.width * parted.x, y: size.height * parted.y)
-            let radius = min(size.width, size.height) * blob.radius
-            let rect = CGRect(
-                x: center.x - radius,
-                y: center.y - radius,
-                width: radius * 2,
-                height: radius * 2
+            let radius = baseRadius * blob.radius
+            let color = blob.color.color
+            let peak = blob.opacity * 0.88
+            let gradient = Gradient(stops: [
+                .init(color: color.opacity(peak), location: 0.0),
+                .init(color: color.opacity(peak * 0.56), location: 0.34),
+                .init(color: color.opacity(peak * 0.16), location: 0.68),
+                .init(color: color.opacity(0.0), location: 1.0)
+            ])
+
+            let tilt = (index.isMultiple(of: 2) ? 0.22 : -0.18) + Double(index) * 0.07
+            context.drawLayer { layer in
+                if recipe.looksDark {
+                    layer.blendMode = .screen
+                }
+                layer.translateBy(x: center.x, y: center.y)
+                layer.rotate(by: .radians(tilt))
+                layer.scaleBy(x: 1.16, y: 0.88)
+                let rect = CGRect(x: -radius, y: -radius, width: radius * 2, height: radius * 2)
+                layer.fill(
+                    Path(ellipseIn: rect),
+                    with: .radialGradient(
+                        gradient,
+                        center: .zero,
+                        startRadius: 0,
+                        endRadius: radius
+                    )
+                )
+            }
+        }
+    }
+
+    private func drawMotes(context: inout GraphicsContext, size: CGSize, time: TimeInterval, pointer: ScenePointerSample?) {
+        let ink = recipe.looksDark ? Color.white : Color.white
+        let baseAlpha = recipe.looksDark ? 0.20 : 0.34
+        let count = 12
+        for index in 0..<count {
+            let seed = backdropHash(index &* 11, index &* 19)
+            let rest = CGPoint(
+                x: 0.08 + (Double(index % 4) / 3.0) * 0.84 + (seed - 0.5) * 0.12,
+                y: 0.12 + (Double(index / 4) / 2.0) * 0.76 + (backdropHash(index, 3) - 0.5) * 0.14
             )
+            let drift = CGPoint(
+                x: rest.x + sin(time * 0.10 + seed * 6) * 0.032,
+                y: rest.y + cos(time * 0.085 + seed * 5) * 0.028
+            )
+            let parted = ScenePointerMonitor.part(drift, around: pointer)
+            let radius = 2.0 + seed * 3.0
+            let center = CGPoint(x: size.width * parted.x, y: size.height * parted.y)
+            let alpha = baseAlpha * (0.4 + seed * 0.5)
             context.fill(
-                Path(ellipseIn: rect),
+                Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)),
                 with: .radialGradient(
-                    Gradient(colors: [
-                        blob.color.color.opacity(blob.opacity * 0.85),
-                        blob.color.color.opacity(0)
+                    Gradient(stops: [
+                        .init(color: ink.opacity(alpha), location: 0.0),
+                        .init(color: ink.opacity(alpha * 0.35), location: 0.5),
+                        .init(color: ink.opacity(0), location: 1.0)
                     ]),
                     center: center,
                     startRadius: 0,
@@ -928,74 +1451,27 @@ struct SceneBackdropCanvas: View {
         }
     }
 
-    private func drawMotes(context: inout GraphicsContext, size: CGSize, time: TimeInterval, pointer: ScenePointerSample?) {
-        let ink = recipe.looksDark ? Color.white.opacity(0.22) : Color.white.opacity(0.38)
-        let count = 18
-        for index in 0..<count {
-            let seed = grainHash(index &* 11, index &* 19)
-            let rest = CGPoint(
-                x: 0.08 + (Double(index % 6) / 5.0) * 0.84 + (seed - 0.5) * 0.08,
-                y: 0.10 + (Double(index / 6) / 3.0) * 0.78 + (grainHash(index, 3) - 0.5) * 0.10
-            )
-            let drift = CGPoint(
-                x: rest.x + sin(time * 0.11 + seed * 6) * 0.035,
-                y: rest.y + cos(time * 0.09 + seed * 5) * 0.03
-            )
-            let parted = ScenePointerMonitor.part(drift, around: pointer)
-            let radius = 1.1 + seed * 2.2
-            let x = size.width * parted.x
-            let y = size.height * parted.y
-            context.fill(
-                Path(ellipseIn: CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2)),
-                with: .color(ink.opacity(0.35 + seed * 0.45))
-            )
-        }
-    }
-
     private func drawWake(context: inout GraphicsContext, size: CGSize, pointer: ScenePointerSample?) {
         guard let pointer else { return }
         let speed = hypot(pointer.velocity.x, pointer.velocity.y)
-        guard speed > 0.004 else { return }
+        guard speed > 0.0035 else { return }
+        let intensity = min(1.0, (speed - 0.0035) * 28.0)
         let center = CGPoint(x: size.width * pointer.position.x, y: size.height * pointer.position.y)
-        let radius = min(size.width, size.height) * (0.16 + min(0.12, speed * 8))
-        let glow = recipe.looksDark ? Color.white.opacity(0.05) : Color.white.opacity(0.10)
+        let radius = min(size.width, size.height) * (0.15 + min(0.11, speed * 7))
+        let peak = (recipe.looksDark ? 0.045 : 0.085) * intensity
         context.fill(
             Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)),
             with: .radialGradient(
-                Gradient(colors: [glow, Color.clear]),
+                Gradient(stops: [
+                    .init(color: Color.white.opacity(peak), location: 0.0),
+                    .init(color: Color.white.opacity(peak * 0.32), location: 0.45),
+                    .init(color: Color.clear, location: 1.0)
+                ]),
                 center: center,
                 startRadius: 0,
                 endRadius: radius
             )
         )
-    }
-
-    private func drawOverlayList(
-        context: inout GraphicsContext,
-        size: CGSize,
-        overlays: [SceneOverlay],
-        time: TimeInterval,
-        pointer: ScenePointerSample?,
-        visible: CGRect
-    ) {
-        for overlay in overlays {
-            switch overlay {
-            case .hills:
-                drawHills(context: &context, size: size, time: time)
-            case .paperLines:
-                drawPaperLines(context: &context, size: size, visible: visible)
-            case .dots:
-                drawDots(context: &context, size: size, visible: visible)
-            case .rings:
-                drawRings(context: &context, size: size)
-            case .grain:
-                drawGrain(context: &context, size: size, visible: visible)
-            case .spotlight:
-                drawSpotlight(context: &context, size: size, pointer: pointer, visible: visible)
-            case .stars:
-                drawStars(context: &context, size: size, time: time, pointer: pointer, visible: visible)
-            }
-        }
     }
 
     private func drawHills(context: inout GraphicsContext, size: CGSize, time: TimeInterval) {
@@ -1025,118 +1501,177 @@ struct SceneBackdropCanvas: View {
         }
     }
 
-    private func drawStars(
-        context: inout GraphicsContext,
-        size: CGSize,
-        time: TimeInterval,
-        pointer: ScenePointerSample?,
-        visible: CGRect
-    ) {
-        let columns = max(18, Int(size.width / 28))
-        let rows = max(12, Int(size.height / 28))
-        let bounds = visible.insetBy(dx: -8, dy: -8)
-        for row in 0..<rows {
-            for column in 0..<columns {
-                let jitter = grainHash(column &* 3, row &* 7)
-                guard jitter > 0.62 else { continue }
-                let rest = CGPoint(
-                    x: Double(column) / Double(max(columns - 1, 1)) + (grainHash(row, column) - 0.5) * 0.03,
-                    y: Double(row) / Double(max(rows - 1, 1)) + (grainHash(column, row) - 0.5) * 0.03
+    /// 星空斜向淡银星云薄纱（静态层只画一次）。
+    private func drawNebulaBand(context: inout GraphicsContext, size: CGSize) {
+        let center = CGPoint(x: size.width * 0.56, y: size.height * 0.44)
+        let rx = max(size.width, size.height) * 0.62
+        let ry = min(size.width, size.height) * 0.24
+        context.drawLayer { layer in
+            layer.blendMode = .screen
+            layer.translateBy(x: center.x, y: center.y)
+            layer.rotate(by: .degrees(-24))
+            layer.scaleBy(x: 1.0, y: ry / max(rx, 1))
+            let rect = CGRect(x: -rx, y: -rx, width: rx * 2, height: rx * 2)
+            layer.fill(
+                Path(ellipseIn: rect),
+                with: .radialGradient(
+                    Gradient(stops: [
+                        .init(color: Color(.sRGB, red: 0.45, green: 0.52, blue: 0.92, opacity: 0.09), location: 0.0),
+                        .init(color: Color(.sRGB, red: 0.30, green: 0.42, blue: 0.78, opacity: 0.035), location: 0.5),
+                        .init(color: .clear, location: 1.0)
+                    ]),
+                    center: .zero,
+                    startRadius: 0,
+                    endRadius: rx
                 )
-                let parted = ScenePointerMonitor.part(rest, around: pointer)
-                let x = size.width * parted.x
-                let y = size.height * parted.y
-                guard bounds.contains(CGPoint(x: x, y: y)) else { continue }
-                let twinkle = 0.55 + 0.45 * sin(time * (0.6 + jitter) + Double(column + row))
-                let radius = 0.6 + jitter * 1.4
-                let glow = jitter > 0.92 ? 2.8 : (jitter > 0.82 ? 1.6 : 0)
-                if glow > 0 {
-                    context.fill(
-                        Path(ellipseIn: CGRect(x: x - glow, y: y - glow, width: glow * 2, height: glow * 2)),
-                        with: .color(Color.white.opacity(0.08 * twinkle))
-                    )
-                }
-                context.fill(
-                    Path(ellipseIn: CGRect(x: x - radius / 2, y: y - radius / 2, width: radius, height: radius)),
-                    with: .color(Color.white.opacity((0.35 + jitter * 0.55) * twinkle))
-                )
-            }
+            )
         }
     }
 
+    private func drawStarGroup(
+        context: inout GraphicsContext,
+        size: CGSize,
+        stars: [StarDescriptor],
+        time: TimeInterval,
+        pointer: ScenePointerSample?,
+        visible: CGRect,
+        twinkle: Bool
+    ) {
+        let bounds = visible.insetBy(dx: -12, dy: -12)
+        for star in stars {
+            let basePoint = CGPoint(x: star.x, y: star.y)
+            let parted = twinkle ? ScenePointerMonitor.part(basePoint, around: pointer) : basePoint
+            let x = size.width * parted.x
+            let y = size.height * parted.y
+            guard bounds.contains(CGPoint(x: x, y: y)) else { continue }
+
+            let pulse = twinkle
+                ? (0.58 + 0.42 * sin(time * star.twinkleSpeed + star.phase))
+                : 1.0
+            let alpha = star.baseOpacity * pulse
+
+            if star.glowRadius > 0 {
+                let g = star.glowRadius
+                let center = CGPoint(x: x, y: y)
+                context.fill(
+                    Path(ellipseIn: CGRect(x: x - g, y: y - g, width: g * 2, height: g * 2)),
+                    with: .radialGradient(
+                        Gradient(colors: [
+                            star.tint.opacity(0.24 * pulse),
+                            star.tint.opacity(0.0)
+                        ]),
+                        center: center,
+                        startRadius: 0,
+                        endRadius: g
+                    )
+                )
+            }
+
+            if star.hasCrossGlint {
+                let arm = star.radius * 3.2 * (0.75 + 0.25 * pulse)
+                var glint = Path()
+                glint.move(to: CGPoint(x: x - arm, y: y))
+                glint.addLine(to: CGPoint(x: x + arm, y: y))
+                glint.move(to: CGPoint(x: x, y: y - arm))
+                glint.addLine(to: CGPoint(x: x, y: y + arm))
+                context.stroke(glint, with: .color(star.tint.opacity(0.32 * pulse)), lineWidth: 0.6)
+            }
+
+            let d = star.radius * 2
+            context.fill(
+                Path(ellipseIn: CGRect(x: x - star.radius, y: y - star.radius, width: d, height: d)),
+                with: .color(star.tint.opacity(alpha))
+            )
+        }
+    }
+
+    /// 备忘录纸线：合并为单条 Path 一次性描边，像素对齐保持锐利。
     private func drawPaperLines(context: inout GraphicsContext, size: CGSize, visible: CGRect) {
-        let ink = recipe.looksDark ? Color.white.opacity(0.06) : Color.brown.opacity(0.10)
+        let ink = recipe.looksDark
+            ? Color(.sRGB, red: 0.96, green: 0.88, blue: 0.68, opacity: 0.065)
+            : Color(.sRGB, red: 0.56, green: 0.43, blue: 0.24, opacity: 0.095)
         let minX = max(0, visible.minX)
         let maxX = min(size.width, visible.maxX)
         guard maxX > minX else { return }
-        var y = max(0, floor(visible.minY / 28) * 28)
+        var y = max(28, floor(visible.minY / 28) * 28)
         let limit = min(size.height, visible.maxY + 28)
+        var lines = Path()
         while y < limit {
-            var line = Path()
-            line.move(to: CGPoint(x: minX, y: y))
-            line.addLine(to: CGPoint(x: maxX, y: y))
-            context.stroke(line, with: .color(ink), lineWidth: 0.6)
+            let alignedY = floor(y) + 0.5
+            lines.move(to: CGPoint(x: minX, y: alignedY))
+            lines.addLine(to: CGPoint(x: maxX, y: alignedY))
             y += 28
         }
+        context.stroke(lines, with: .color(ink), lineWidth: 0.65)
     }
 
+    /// 无边记点阵：使用预烘培 44×44 (@2x) 贴图一次平铺完成。
     private func drawDots(context: inout GraphicsContext, size: CGSize, visible: CGRect) {
+        let patch = visible.intersection(CGRect(origin: .zero, size: size))
+        guard patch.width > 1, patch.height > 1 else { return }
+        if let cgImage = recipe.looksDark ? DotGridTexture.dark : DotGridTexture.light {
+            let tile = Image(decorative: cgImage, scale: 2)
+            context.fill(
+                Path(patch),
+                with: .tiledImage(
+                    tile,
+                    origin: .zero,
+                    sourceRect: CGRect(x: 0, y: 0, width: 1, height: 1),
+                    scale: 1
+                )
+            )
+            return
+        }
         let ink = recipe.looksDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10)
         let step: CGFloat = 22
         var x = max(12, floor(visible.minX / step) * step)
         let maxX = min(size.width, visible.maxX + step)
         let maxY = min(size.height, visible.maxY + step)
+        var dots = Path()
         while x < maxX {
             var y = max(12, floor(visible.minY / step) * step)
             while y < maxY {
-                context.fill(
-                    Path(ellipseIn: CGRect(x: x, y: y, width: 2.1, height: 2.1)),
-                    with: .color(ink)
-                )
+                dots.addEllipse(in: CGRect(x: x, y: y, width: 2.0, height: 2.0))
                 y += step
             }
             x += step
         }
+        context.fill(dots, with: .color(ink))
     }
 
+    /// 播客同心声波环：由内向外自然渐隐，既有辨识度又不抢内容。
     private func drawRings(context: inout GraphicsContext, size: CGSize) {
-        let center = CGPoint(x: size.width * 0.76, y: size.height * 0.24)
-        let ink = recipe.looksDark ? Color.white.opacity(0.10) : Color.purple.opacity(0.14)
-        let maxRadius = max(size.width, size.height) * 0.85
-        var radius = min(size.width, size.height) * 0.10
-        while radius < maxRadius {
+        let center = CGPoint(x: size.width * 0.80, y: size.height * 0.20)
+        let baseTint = recipe.looksDark
+            ? Color(.sRGB, red: 0.84, green: 0.72, blue: 1.0, opacity: 1)
+            : Color(.sRGB, red: 0.48, green: 0.22, blue: 0.86, opacity: 1)
+        let minDim = min(size.width, size.height)
+        let maxRadius = max(size.width, size.height) * 0.76
+        let step = max(24, minDim * 0.095)
+        var radius = max(18, minDim * 0.09)
+        var index = 0
+        while radius < maxRadius && index < 9 {
+            let progress = Double(radius / max(maxRadius, 1))
+            let fade = pow(max(0, 1.0 - progress), 1.35)
+            let opacity = (recipe.looksDark ? 0.13 : 0.12) * fade
             let rect = CGRect(
                 x: center.x - radius,
                 y: center.y - radius,
                 width: radius * 2,
                 height: radius * 2
             )
-            context.stroke(Path(ellipseIn: rect), with: .color(ink), lineWidth: 1.1)
-            radius += min(size.width, size.height) * 0.09
+            context.stroke(
+                Path(ellipseIn: rect),
+                with: .color(baseTint.opacity(opacity)),
+                lineWidth: index < 2 ? 1.15 : 0.85
+            )
+            radius += step
+            index += 1
         }
     }
 
-    private func drawGrain(context: inout GraphicsContext, size: CGSize, visible: CGRect) {
-        let ink = recipe.looksDark ? Color.white.opacity(0.05) : Color.black.opacity(0.045)
-        let columns = max(24, Int(size.width / 18))
-        let rows = max(16, Int(size.height / 18))
-        let bounds = visible.insetBy(dx: -16, dy: -16)
-        for row in 0..<rows {
-            for column in 0..<columns {
-                let jitter = grainHash(column, row)
-                guard jitter > 0.35 else { continue }
-                let x = CGFloat(column) / CGFloat(columns) * size.width + CGFloat(jitter - 0.5) * 14
-                let y = CGFloat(row) / CGFloat(rows) * size.height + CGFloat(grainHash(row, column) - 0.5) * 14
-                guard bounds.contains(CGPoint(x: x, y: y)) else { continue }
-                context.fill(
-                    Path(ellipseIn: CGRect(x: x, y: y, width: 1.2, height: 1.2)),
-                    with: .color(ink.opacity(0.4 + jitter * 0.6))
-                )
-            }
-        }
-    }
-
-    private func drawSpotlight(
+    /// 顶部柔和聚光（仅此部分轻微随指针偏移）。
+    private func drawSpotlightSheen(
         context: inout GraphicsContext,
         size: CGSize,
         pointer: ScenePointerSample?,
@@ -1146,41 +1681,48 @@ struct SceneBackdropCanvas: View {
         let py = pointer?.position.y ?? 0.5
         let center = CGPoint(
             x: size.width * (0.42 + px * 0.16),
-            y: size.height * (0.06 + py * 0.08)
+            y: size.height * (0.04 + py * 0.08)
         )
-        let radius = max(size.width, size.height) * 0.72
+        let radius = max(size.width, size.height) * 0.68
         let patch = visible.intersection(CGRect(origin: .zero, size: size))
         guard !patch.isNull else { return }
+        let peak = recipe.looksDark ? 0.095 : 0.16
         context.fill(
             Path(patch),
             with: .radialGradient(
-                Gradient(colors: [
-                    Color.white.opacity(recipe.looksDark ? 0.10 : 0.18),
-                    Color.clear
+                Gradient(stops: [
+                    .init(color: Color.white.opacity(peak), location: 0.0),
+                    .init(color: Color.white.opacity(peak * 0.35), location: 0.45),
+                    .init(color: Color.clear, location: 1.0)
                 ]),
                 center: center,
                 startRadius: 0,
                 endRadius: radius
             )
         )
+    }
+
+    /// 四周暗角（静态层只画一次）。
+    private func drawSpotlightVignette(
+        context: inout GraphicsContext,
+        size: CGSize,
+        visible: CGRect
+    ) {
+        let patch = visible.intersection(CGRect(origin: .zero, size: size))
+        guard !patch.isNull else { return }
         context.fill(
             Path(patch),
             with: .radialGradient(
-                Gradient(colors: [
-                    Color.clear,
-                    Color.black.opacity(recipe.looksDark ? 0.28 : 0.06)
+                Gradient(stops: [
+                    .init(color: Color.clear, location: 0.0),
+                    .init(color: Color.black.opacity(recipe.looksDark ? 0.10 : 0.02), location: 0.62),
+                    .init(color: Color.black.opacity(recipe.looksDark ? 0.28 : 0.055), location: 1.0)
                 ]),
                 center: CGPoint(x: size.width / 2, y: size.height / 2),
-                startRadius: min(size.width, size.height) * 0.35,
-                endRadius: max(size.width, size.height) * 0.75
+                startRadius: min(size.width, size.height) * 0.32,
+                endRadius: max(size.width, size.height) * 0.76
             )
         )
-    }
-
-    private func grainHash(_ a: Int, _ b: Int) -> Double {
-        var hash = UInt64(bitPattern: Int64(a &* 374_761_393 &+ b &* 668_265_263))
-        hash = (hash ^ (hash >> 13)) &* 1_274_126_177
-        return Double(hash % 1_000) / 1_000
     }
 }
 
@@ -1190,6 +1732,7 @@ struct SceneBackdropPicker: View {
     @SwiftUI.Environment(\.colorScheme) private var colorScheme
     @SwiftUI.Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @SwiftUI.Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hoveredScene: SceneBackdropID?
 
     private var selection: SceneBackdropID {
         SceneBackdropID.resolved(sceneRaw)
@@ -1237,21 +1780,29 @@ struct SceneBackdropPicker: View {
 
     private func sceneButton(_ scene: SceneBackdropID) -> some View {
         let selected = selection == scene
+        let hovered = hoveredScene == scene
         return Button {
             sceneRaw = scene.rawValue
         } label: {
             VStack(spacing: 7) {
                 preview(scene)
-                    .frame(height: 74)
+                    .frame(height: 76)
                     .frame(maxWidth: .infinity)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .strokeBorder(
-                                selected ? Color.appAccent : Color.primary.opacity(0.10),
+                                selected
+                                    ? Color.appAccent
+                                    : Color.primary.opacity(hovered ? 0.24 : 0.11),
                                 lineWidth: selected ? 2 : 1
                             )
                     }
+                    .shadow(
+                        color: .black.opacity(selected ? 0.14 : (hovered ? 0.10 : 0.04)),
+                        radius: selected || hovered ? 5 : 2,
+                        y: selected || hovered ? 2 : 1
+                    )
                     .overlay(alignment: .topTrailing) {
                         if selected {
                             Image(systemName: "checkmark.circle.fill")
@@ -1262,13 +1813,16 @@ struct SceneBackdropPicker: View {
                         }
                     }
                 Text(scene.title)
-                    .font(.caption)
+                    .font(.caption.weight(selected ? .medium : .regular))
                     .foregroundStyle(selected ? Color.appAccent : .primary)
                     .lineLimit(1)
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onHover { isHovering in
+            hoveredScene = isHovering ? scene : (hoveredScene == scene ? nil : hoveredScene)
+        }
         .accessibilityLabel(scene.title)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier("about.scene.\(scene.rawValue)")
@@ -1281,17 +1835,36 @@ struct SceneBackdropPicker: View {
                 Color(nsColor: .windowBackgroundColor)
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(Color(nsColor: .controlBackgroundColor))
-                    .frame(height: 26)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+                    }
+                    .frame(height: 24)
                     .padding(8)
-                    .opacity(0.9)
+                    .opacity(0.92)
             }
         } else {
-            SceneBackdropCanvas(
-                recipe: scene.recipe(dark: colorScheme == .dark),
-                animated: false,
-                reduceTransparency: reduceTransparency,
-                showsVeil: false
-            )
+            let recipe = scene.recipe(dark: colorScheme == .dark || scene.prefersDarkAppearance)
+            ZStack(alignment: .bottom) {
+                SceneBackdropCanvas(
+                    recipe: recipe,
+                    animated: false,
+                    reduceTransparency: reduceTransparency,
+                    showsVeil: false
+                )
+                // 迷你卡片轮廓，方便直观预览内容卡片在不同背景上的对比度与玻璃层次。
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(recipe.looksDark ? Color.white.opacity(0.11) : Color.white.opacity(0.56))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(
+                                recipe.looksDark ? Color.white.opacity(0.18) : Color.white.opacity(0.68),
+                                lineWidth: 0.75
+                            )
+                    }
+                    .frame(height: 22)
+                    .padding(8)
+            }
         }
     }
 }

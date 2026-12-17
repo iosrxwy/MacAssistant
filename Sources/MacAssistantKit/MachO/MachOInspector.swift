@@ -27,18 +27,25 @@ public struct MachOFacts: Sendable {
     public var hasChainedFixups: Bool   // LC_DYLD_CHAINED_FIXUPS(arm64e / iOS15+)
     public var hasSwift: Bool           // 含 __swift5_* section
     public var isArm64e: Bool
+    public var isPIE: Bool              // MH_PIE (0x0020_0000)
+    public var hasObjC: Bool            // 含 __objc_* section
+    public var fileType: UInt32         // MH_EXECUTE=2, MH_DYLIB=6, MH_BUNDLE=8 ...
 
     /// 未加密就能走内置 ObjC 解析。chained fixups、arm64e 和 relative method list 由内置引擎读取。
     public var nativeObjCDumpSupported: Bool { !isEncrypted }
 
     public init(archs: [String] = [], isFat: Bool = false, isEncrypted: Bool = false,
-                hasChainedFixups: Bool = false, hasSwift: Bool = false, isArm64e: Bool = false) {
+                hasChainedFixups: Bool = false, hasSwift: Bool = false, isArm64e: Bool = false,
+                isPIE: Bool = false, hasObjC: Bool = false, fileType: UInt32 = 0) {
         self.archs = archs
         self.isFat = isFat
         self.isEncrypted = isEncrypted
         self.hasChainedFixups = hasChainedFixups
         self.hasSwift = hasSwift
         self.isArm64e = isArm64e
+        self.isPIE = isPIE
+        self.hasObjC = hasObjC
+        self.fileType = fileType
     }
 }
 
@@ -77,6 +84,10 @@ public enum MachOInspector {
         let headerSize = slice.is64 ? 32 : 28
         let le = slice.le
         guard slice.offset + headerSize <= b.count else { return }
+        let fileType = readU32(b, slice.offset + 12, le)
+        if facts.fileType == 0 { facts.fileType = fileType }
+        let headerFlags = readU32(b, slice.offset + 24, le)
+        if (headerFlags & 0x0020_0000) != 0 { facts.isPIE = true }
         let ncmds = Int(readU32(b, slice.offset + 16, le))
         var p = slice.offset + headerSize
         for _ in 0..<ncmds {
@@ -92,10 +103,12 @@ public enum MachOInspector {
             case LC.segment64:
                 scanSegmentSections(b, at: p, is64: true, le: le) { sect in
                     if sect.hasPrefix("__swift5") { facts.hasSwift = true }
+                    if sect.hasPrefix("__objc_") { facts.hasObjC = true }
                 }
             case LC.segment:
                 scanSegmentSections(b, at: p, is64: false, le: le) { sect in
                     if sect.hasPrefix("__swift5") { facts.hasSwift = true }
+                    if sect.hasPrefix("__objc_") { facts.hasObjC = true }
                 }
             default:
                 break
@@ -210,12 +223,15 @@ public enum MachOInspector {
             let offset: Int
             if is64 {
                 guard p + 32 <= b.count else { throw MachOError.truncated }
-                offset = Int(readU64(b, p + 8, le)); p += 32
+                let rawOffset = readU64(b, p + 8, le)
+                p += 32
+                guard rawOffset <= UInt64(Int.max) else { continue }
+                offset = Int(rawOffset)
             } else {
                 guard p + 20 <= b.count else { throw MachOError.truncated }
                 offset = Int(readU32(b, p + 8, le)); p += 20
             }
-            guard offset + 4 <= b.count else { continue }
+            guard offset >= 0, offset <= b.count - 4 else { continue }
             let m = readU32(b, offset, true)
             switch m {
             case 0xFEED_FACF: result.append(Slice(offset: offset, is64: true, le: true))

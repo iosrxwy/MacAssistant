@@ -125,7 +125,7 @@ struct SigningTab: View {
                 } label: {
                     Label(busy ? L("signingtab.signing") : L("signingtab.sign"), systemImage: "signature").frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent).controlSize(.large)
+                .softActionButtonStyle(.prominent).controlSize(.large)
                 .disabled(busy || ipaURL == nil)
             }
         }
@@ -153,7 +153,7 @@ struct SigningTab: View {
                 } label: {
                     Label(busy ? L("signingtab.signing") : L("signingtab.resignLayered"), systemImage: "signature").frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent).controlSize(.large)
+                .softActionButtonStyle(.prominent).controlSize(.large)
                 .disabled(
                     busy || ipaURL == nil || selectedIdentity == nil
                         || profilesByBundleID.isEmpty
@@ -278,7 +278,7 @@ struct SigningTab: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 } else {
                     Picker(L("signingtab.appleID.devices"), selection: $selectedDeviceID) {
-                        Text(L("signingtab.chooseIdentity")).tag(String?.none)
+                        Text(L("signingtab.appleID.devices")).tag(String?.none)
                         ForEach(devices) { device in
                             Text(device.summary).tag(Optional(device.udid))
                         }
@@ -319,7 +319,7 @@ struct SigningTab: View {
                     )
                     .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent).controlSize(.large)
+                .softActionButtonStyle(.prominent).controlSize(.large)
                 .disabled(busy || ipaURL == nil || appleID.isEmpty || appleIDPassword.isEmpty || resolvedDevice == nil)
 
                 if !renewalJobs.isEmpty {

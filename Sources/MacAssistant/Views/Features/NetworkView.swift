@@ -3,6 +3,7 @@ import MacAssistantKit
 
 struct NetworkView: View {
     @State private var interfaces = NetworkService.localInterfaces()
+    @State private var proxySnapshot = SystemProxySnapshot.readCurrent()
     @State private var ports: [ListeningPort] = []
     @State private var portFilter = ""
     @State private var lookedUp: [PortProcess] = []
@@ -12,6 +13,7 @@ struct NetworkView: View {
     @State private var pingHost = "apple.com"
     @State private var pingOutput = ""
     @State private var pinging = false
+    @StateObject private var portTask = TaskState()
     @StateObject private var task = TaskState()
     @State private var sampler = SystemLiveSampler()
     @State private var rate = NetworkRateSnapshot.empty
@@ -80,10 +82,19 @@ struct NetworkView: View {
                             }
                         } label: {
                             Label(loadingPublic ? L("networkview.fetching") : L("networkview.fetch"), systemImage: "arrow.down.circle")
-                        }.disabled(loadingPublic)
+                        }
+                        .softActionButtonStyle(.secondary)
+                        .controlSize(.small)
+                        .disabled(loadingPublic)
                     }
                 }
             }
+
+            SystemProxyCard(proxy: proxySnapshot) {
+                proxySnapshot = SystemProxySnapshot.readCurrent()
+            }
+
+            HostsManagerCard()
 
             Card {
                 VStack(alignment: .leading, spacing: 10) {
@@ -93,39 +104,59 @@ struct NetworkView: View {
                         Button {
                             refreshPorts()
                         } label: { Label(L("networkview.refresh"), systemImage: "arrow.clockwise") }
+                            .softActionButtonStyle(.secondary)
+                            .controlSize(.small)
                     }
                     Text(L("networkview.ports.detail"))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                    HStack {
-                        TextField(L("networkview.port.placeholder"), text: $portFilter)
-                            .textFieldStyle(.soft)
-                            .frame(maxWidth: 200)
+                    HStack(spacing: 8) {
+                        SoftSearchField(
+                            placeholder: L("networkview.port.placeholder"),
+                            text: $portFilter
+                        )
+                        .frame(maxWidth: 220)
                         Button { lookupPort() } label: {
                             Label(
                                 lookingUp ? L("networkview.port.querying") : L("networkview.port.query"),
                                 systemImage: "magnifyingglass"
                             )
                         }
+                        .softActionButtonStyle(.secondary)
                         .disabled(lookingUp || parsedPort == nil)
+                    }
+                    if portTask.running || !portTask.log.isEmpty {
+                        let tint: Color = portTask.ok == false ? .red : (portTask.ok == true ? .green : .appAccent)
+                        let icon = portTask.ok == false ? "exclamationmark.triangle.fill" : (portTask.ok == true ? "checkmark.circle.fill" : "info.circle.fill")
+                        NoticeBanner(text: portTask.log.isEmpty ? "…" : portTask.log, icon: icon, tint: tint) {
+                            portTask.reset()
+                        } accessory: {
+                            if portTask.running { ProgressView().controlSize(.small) }
+                        }
                     }
                     if displayedPorts.isEmpty && extraLookup.isEmpty {
                         Text(portsEmptyText).foregroundStyle(.secondary)
                     } else {
-                        ForEach(displayedPorts) { port in
-                            portRow(
-                                command: port.command,
-                                pid: port.pid,
-                                detail: "\(port.node)  \(port.name)"
-                            )
+                        ScrollView {
+                            LazyVStack(spacing: 6) {
+                                ForEach(displayedPorts) { port in
+                                    portRow(
+                                        command: port.command,
+                                        pid: port.pid,
+                                        detail: "\(port.node)  \(port.name)"
+                                    )
+                                }
+                                ForEach(extraLookup) { proc in
+                                    portRow(
+                                        command: proc.command,
+                                        pid: proc.pid,
+                                        detail: L("networkview.port.notListening")
+                                    )
+                                }
+                            }
                         }
-                        ForEach(extraLookup) { proc in
-                            portRow(
-                                command: proc.command,
-                                pid: proc.pid,
-                                detail: L("networkview.port.notListening")
-                            )
-                        }
+                        .frame(maxHeight: 280)
+                        .softScrollEdgeEffect()
                     }
                 }
             }
@@ -144,6 +175,7 @@ struct NetworkView: View {
                                 DispatchQueue.main.async { pingOutput = out; pinging = false }
                             }
                         } label: { Label(pinging ? L("networkview.pinging") : L("networkview.start"), systemImage: "dot.radiowaves.left.and.right") }
+                            .softActionButtonStyle(.prominent)
                             .disabled(pinging || pingHost.isEmpty)
                     }
                     if !pingOutput.isEmpty { ConsoleView(text: pingOutput, minHeight: 120) }
@@ -160,6 +192,8 @@ struct NetworkView: View {
                         } label: {
                             Label(L("networkview.flushDNS.action"), systemImage: "arrow.clockwise")
                         }
+                        .softActionButtonStyle(.secondary)
+                        .controlSize(.small)
                         .disabled(task.running)
                     }
                     Text(L("networkview.flushDNS.detail")).font(.footnote).foregroundStyle(.secondary)
@@ -168,17 +202,16 @@ struct NetworkView: View {
                             .font(.footnote.monospaced()).textSelection(.enabled)
                             .padding(8)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .insetSurfaceBackground(RoundedRectangle(cornerRadius: 8), legacyFill: .primary.opacity(0.05))
+                            .insetSurfaceBackground(RoundedRectangle(cornerRadius: 8, style: .continuous), legacyFill: .primary.opacity(0.05))
                         CopyButton(text: NetworkService.flushDNSCommand)
                     }
                     if task.running || !task.log.isEmpty {
-                        HStack(alignment: .top) {
+                        let tint: Color = task.ok == false ? .red : (task.ok == true ? .green : .appAccent)
+                        let icon = task.ok == false ? "exclamationmark.triangle.fill" : (task.ok == true ? "checkmark.circle.fill" : "info.circle.fill")
+                        NoticeBanner(text: task.log.isEmpty ? "…" : task.log, icon: icon, tint: tint) {
+                            task.reset()
+                        } accessory: {
                             if task.running { ProgressView().controlSize(.small) }
-                            StatusBadge(ok: task.ok)
-                            Text(task.log.isEmpty ? "…" : task.log)
-                                .font(.footnote.monospaced())
-                                .textSelection(.enabled)
-                            Spacer()
                         }
                     }
                 }
@@ -186,9 +219,11 @@ struct NetworkView: View {
         } trailing: {
             Button {
                 interfaces = NetworkService.localInterfaces()
+                proxySnapshot = SystemProxySnapshot.readCurrent()
                 refreshPorts()
                 tickRates()
             } label: { Label(L("networkview.refresh"), systemImage: "arrow.clockwise") }
+                .softActionButtonStyle(.secondary)
         }
         .task {
             refreshPorts()
@@ -245,17 +280,19 @@ struct NetworkView: View {
             }
             Spacer()
             Button(L("networkview.kill")) { killPids([pid], force: false) }
-                .buttonStyle(.borderless)
-                .disabled(task.running)
+                .softActionButtonStyle(.secondary)
+                .controlSize(.small)
+                .disabled(portTask.running)
             Button(role: .destructive) { killPids([pid], force: true) } label: {
                 Text(L("networkview.forceKill"))
             }
-            .buttonStyle(.borderless)
-            .disabled(task.running)
+            .softActionButtonStyle(.destructive)
+            .controlSize(.small)
+            .disabled(portTask.running)
         }
         .font(.callout)
         .padding(8)
-        .insetSurfaceBackground(RoundedRectangle(cornerRadius: 8), legacyFill: .black.opacity(0.04))
+        .insetSurfaceBackground(RoundedRectangle(cornerRadius: 8, style: .continuous), legacyFill: .primary.opacity(0.04))
     }
 
     private func tickRates() {
@@ -291,17 +328,17 @@ struct NetworkView: View {
     private func killPids(_ pids: [String], force: Bool) {
         guard !pids.isEmpty else { return }
         let copy = pids
-        performNetwork { try NetworkService.kill(pids: copy, force: force) }
+        performNetwork(on: portTask) { try NetworkService.kill(pids: copy, force: force) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { refreshPorts() }
     }
 
     private func flushDNS() {
-        performNetwork { try NetworkService.flushDNS() }
+        performNetwork(on: task) { try NetworkService.flushDNS() }
     }
 
-    private func performNetwork(_ work: @escaping @Sendable () throws -> CommandResult) {
-        guard !task.running else { return }
-        performTask(task) {
+    private func performNetwork(on target: TaskState, _ work: @escaping @Sendable () throws -> CommandResult) {
+        guard !target.running else { return }
+        performTask(target) {
             let r = try work()
             var text = r.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty {

@@ -232,15 +232,23 @@ final class DuoQuickActions: ObservableObject {
     func setEnergy(_ mode: DuoEnergyMode, onBattery: Bool) {
         guard mode != .high || supportsHighPower else { return }
         // 授权框只在本次打开后的第一次切换出现，随后复用已经提权的会话。
-        switch PrivilegedEnergySession.shared.apply(onBattery: onBattery, mode: mode.rawValue) {
-        case .applied:
-            energyFailed = false
-        case .cancelled:
-            break
-        case .failed:
-            energyFailed = true
+        // 提权等待最长可达 180s，必须在后台线程执行，避免冻结主线程与状态栏。
+        let rawMode = mode.rawValue
+        Task { [weak self] in
+            let outcome = await Task.detached(priority: .userInitiated) {
+                PrivilegedEnergySession.shared.apply(onBattery: onBattery, mode: rawMode)
+            }.value
+            guard let self else { return }
+            switch outcome {
+            case .applied:
+                self.energyFailed = false
+            case .cancelled:
+                break
+            case .failed:
+                self.energyFailed = true
+            }
+            self.readEnergy(onBattery: onBattery)
         }
-        readEnergy(onBattery: onBattery)
     }
 
     func ejectDisks() {
@@ -1509,6 +1517,7 @@ final class DuoKeyboardGuard {
     func stop() {
         if let tap {
             CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
         }
         if let source {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)

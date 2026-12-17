@@ -429,7 +429,7 @@ public enum IpaInjectionWorkflow {
 
         let stagedAudit = try audit(plan: plan, app: app)
         guard stagedAudit.passed else {
-            throw IpaInjectionWorkflowError.auditFailed(stagedAudit.unresolvedDependencies.joined(separator: "\n"))
+            throw IpaInjectionWorkflowError.auditFailed(auditFailureReason(stagedAudit))
         }
 
         let output = try outputDestination(plan: plan, override: outputURL)
@@ -480,7 +480,7 @@ public enum IpaInjectionWorkflow {
             try FileManager.default.copyItem(at: app, to: temporary)
             finalAudit = try audit(plan: plan, app: temporary)
             guard finalAudit.passed else {
-                throw IpaInjectionWorkflowError.auditFailed(finalAudit.unresolvedDependencies.joined(separator: "\n"))
+                throw IpaInjectionWorkflowError.auditFailed(auditFailureReason(finalAudit))
             }
             afterSnapshot = try snapshotMachO(
                 files: touchedMachOFiles(resolved: resolved, extras: rewritten),
@@ -943,7 +943,9 @@ public enum IpaInjectionWorkflow {
         guard !identity.isEmpty else { return nil }
         let commands = try DylibInjector.inspectLoadCommands(fileAt: target)
             .flatMap(\.commands)
-        let frameworks = bundle.appendingPathComponent("Frameworks", isDirectory: true)
+        let frameworks = FileSystemHelper.isDirectory(bundle.appendingPathComponent("Contents"))
+            ? bundle.appendingPathComponent("Contents/Frameworks", isDirectory: true)
+            : bundle.appendingPathComponent("Frameworks", isDirectory: true)
         let candidates = FileSystemHelper.allFiles(in: frameworks) {
             MachOIdentifier.isMachO(fileAt: $0)
                 && dylibIdentity($0.lastPathComponent) == identity
@@ -1634,11 +1636,25 @@ public enum IpaInjectionWorkflow {
         work.appendingPathComponent(".\(output.lastPathComponent).\(UUID().uuidString).partial")
     }
 
+    private static func auditFailureReason(_ report: IpaArtifactAuditReport) -> String {
+        var reasons: [String] = []
+        if !report.payloadStructureValid {
+            reasons.append("Payload / App bundle structure is invalid")
+        }
+        if !report.unresolvedDependencies.isEmpty {
+            reasons.append(contentsOf: report.unresolvedDependencies)
+        }
+        if report.signatureVerified == false {
+            reasons.append("Code signature verification failed")
+        }
+        if report.entries.isEmpty {
+            reasons.append("No Mach-O audit entries found")
+        }
+        return reasons.isEmpty ? "Artifact audit failed" : reasons.joined(separator: "\n")
+    }
+
     private static func isWritableDirectory(_ url: URL) -> Bool {
         guard FileSystemHelper.isDirectory(url) else { return false }
-        guard let perms = try? FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber else {
-            return FileManager.default.isWritableFile(atPath: url.path)
-        }
-        return (perms.intValue & 0o200) != 0
+        return FileManager.default.isWritableFile(atPath: url.path)
     }
 }

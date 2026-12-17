@@ -52,7 +52,7 @@ struct TweakInjectionContainer: View {
             }
 
             switch mode {
-            case .workbench: IpaWorkbenchTab()
+            case .workbench: IpaWorkbenchTab(workspace: workspace)
             case .advanced: InjectDylibTab(job: job, workspace: workspace)
             }
         }
@@ -63,9 +63,9 @@ struct TweakInjectionContainer: View {
 /// 拖入式 IPA 工作台。核心判断逻辑全在 Kit 的 `IpaWorkbenchController` 及其纯函数里,
 /// 这里只做拖入路由、后台 I/O 编排与状态渲染。
 struct IpaWorkbenchTab: View {
+    @ObservedObject var workspace: WorkspaceStore
     @StateObject private var controller = IpaWorkbenchController()
 
-    @State private var dropTargeted = false
     @State private var busy = false
     @State private var log = ""
     @State private var ok: Bool?
@@ -79,6 +79,10 @@ struct IpaWorkbenchTab: View {
     @State private var appleIDMessage = ""
     @State private var workbenchCertificateMessage = ""
 
+    init(workspace: WorkspaceStore) {
+        _workspace = ObservedObject(wrappedValue: workspace)
+    }
+
     private var toolVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? AppVersionSource.fallbackVersion
     }
@@ -87,6 +91,9 @@ struct IpaWorkbenchTab: View {
         VStack(alignment: .leading, spacing: IpaLayout.sectionSpacing) {
             dropZone
             if controller.snapshot != nil { targetCard }
+            #if DEV_APP_DECRYPT
+            if controller.targetEncryption?.isEncrypted == true { encryptionCard }
+            #endif
             if !controller.unrecognized.isEmpty { unrecognizedCard }
             if !controller.plugins.isEmpty { pluginsCard }
             if !controller.frameworks.isEmpty || !controller.bundles.isEmpty { resourcesCard }
@@ -118,35 +125,31 @@ struct IpaWorkbenchTab: View {
         .task {
             restoreWorkbenchAppleID()
             refreshWorkbenchDevices()
+            #if DEV_APP_DECRYPT
+            if let url = workspace.consumePendingIPATargetHandoff() {
+                ingestTarget(url)
+            }
+            #endif
         }
+        #if DEV_APP_DECRYPT
+        .onChange(of: workspace.pendingIPATargetHandoff?.path) { _ in
+            guard let url = workspace.consumePendingIPATargetHandoff() else { return }
+            ingestTarget(url)
+        }
+        #endif
     }
 
     // MARK: - 拖入区
 
     private var dropZone: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "square.and.arrow.down").font(.largeTitle)
-            Text(L("workbench.dropZone.title")).font(.headline)
-            Text(L("workbench.dropZone.hint"))
-                .font(.caption).foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity, minHeight: 120)
-        .foregroundStyle(dropTargeted ? Color.accentColor : .primary)
-        .contentShape(Rectangle())
-        .insetSurfaceBackground(
-            RoundedRectangle(cornerRadius: 12),
-            legacyFill: Color.primary.opacity(dropTargeted ? 0.10 : 0.04)
+        FileDropZone(
+            title: L("workbench.dropZone.title"),
+            subtitle: L("workbench.dropZone.hint"),
+            systemImage: "square.and.arrow.down",
+            minHeight: 120,
+            onTap: pickFiles,
+            onDropFiles: route
         )
-        .overlay {
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(
-                    dropTargeted ? Color.accentColor : Color.secondary.opacity(0.35),
-                    style: StrokeStyle(lineWidth: 1.5, dash: [7])
-                )
-        }
-        .fileURLsDropTarget(isTargeted: $dropTargeted, onDrop: route)
-        .onTapGesture { pickFiles() }
         .onHover { hovering in
             if hovering { NSCursor.pointingHand.push() } else { NSCursor.pop() }
         }
@@ -205,6 +208,12 @@ struct IpaWorkbenchTab: View {
                 if let summary = context.2 {
                     controller.applySourceMetadata(summary)
                 }
+                #if DEV_APP_DECRYPT
+                let encryption = try await Task.detached {
+                    try IpaDecryptionService.encryptionSummary(for: snapshot.injectionInput)
+                }.value
+                controller.applyTargetEncryption(encryption)
+                #endif
                 ok = true
                 log = L("workbench.ingest.snapshotDone")
             } catch {
@@ -257,6 +266,73 @@ struct IpaWorkbenchTab: View {
             }
         }
     }
+
+    #if DEV_APP_DECRYPT
+    private var encryptionCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 10) {
+                Label(DevDecryptStrings.text("workbench.encrypted.title"), systemImage: "lock.fill")
+                    .font(.headline)
+                    .foregroundStyle(.orange)
+                Text(DevDecryptStrings.text("workbench.encrypted.body"))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button(DevDecryptStrings.text("workbench.encrypted.decryptHere")) { decryptTargetInPlace() }
+                        .softActionButtonStyle(.prominent)
+                        .disabled(busy)
+                    Button(DevDecryptStrings.text("workbench.encrypted.openTab")) {
+                        let url = controller.snapshot?.originalURL
+                        workspace.openAppDecrypt(prefillIPA: url)
+                    }
+                    .disabled(controller.snapshot == nil)
+                }
+            }
+        }
+    }
+
+    private func decryptTargetInPlace() {
+        guard let snapshot = controller.snapshot,
+              snapshot.snapshotURL.pathExtension.lowercased() == "ipa"
+        else { return }
+        let source = snapshot.snapshotURL
+        let prefs = IpaDecryptionPreferences.load()
+        busy = true
+        ok = nil
+        log = DevDecryptStrings.text("ipadecrypt.progress.running", prefs.backend.label)
+        Task.detached(priority: .userInitiated) {
+            do {
+                let result = try await FileSystemHelper.withSecurityScopedAccess(to: [source]) {
+                    try await IpaDecryptionService.decrypt(ipaAt: source, preferences: prefs)
+                }
+                let decryptedURL = result.outputIPA
+                let newSnapshot = try ImmutableSourceSnapshot.make(of: decryptedURL)
+                let session = try InjectionTargetDiscovery.open(newSnapshot.injectionInput)
+                let identity = try? TweakFilterService.targetIdentity(forAppAt: session.appURL)
+                let required = (try? SigningService.profileBundleIDs(in: session.appURL)) ?? []
+                let summary = try? AppBundleMetadataSummary.read(from: session.appURL)
+                let encryption = try IpaDecryptionService.encryptionSummary(for: newSnapshot.injectionInput)
+                await MainActor.run {
+                    controller.adoptSnapshot(newSnapshot)
+                    controller.applyTargetContext(identity: identity, requiredBundleIDs: required)
+                    if let summary { controller.applySourceMetadata(summary) }
+                    controller.applyTargetEncryption(encryption)
+                    log = result.log.joined(separator: "\n")
+                    ok = true
+                    busy = false
+                    revealInFinder(decryptedURL)
+                }
+            } catch {
+                await MainActor.run {
+                    ok = false
+                    log = "❌ \(error.localizedDescription)"
+                    busy = false
+                }
+            }
+        }
+    }
+    #endif
 
     private func hostLabel(_ choice: PreferredInjectionHost.Choice) -> String {
         switch choice {
@@ -376,19 +452,42 @@ struct IpaWorkbenchTab: View {
                 Text(L("workbench.section.recipe")).font(.headline)
                 Text(L("workbench.recipe.note")).font(.caption).foregroundStyle(.secondary)
 
-                TextField(L("ipaview.displayName"), text: metadataBinding(\.displayName, fallback: \.displayName))
-                .textFieldStyle(.soft)
-                TextField(L("ipaview.bundleID"), text: metadataBinding(\.bundleID, fallback: \.bundleID))
-                .textFieldStyle(.soft)
+                Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+                    GridRow {
+                        Text(L("ipaview.displayName"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 88, alignment: .trailing)
+                        TextField(L("ipaview.displayName"), text: metadataBinding(\.displayName, fallback: \.displayName))
+                            .textFieldStyle(.soft)
+                    }
+                    GridRow {
+                        Text(L("ipaview.bundleID"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 88, alignment: .trailing)
+                        TextField(L("ipaview.bundleID"), text: metadataBinding(\.bundleID, fallback: \.bundleID))
+                            .textFieldStyle(.soft)
+                    }
+                    GridRow {
+                        Text(L("ipaview.shortVersion"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 88, alignment: .trailing)
+                        HStack(spacing: 8) {
+                            TextField(L("ipaview.shortVersion"), text: metadataBinding(\.shortVersion, fallback: \.shortVersion))
+                                .textFieldStyle(.soft)
+                            Text(L("ipaview.minimumOS"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextField(L("ipaview.minimumOS"), text: minimumOSBinding)
+                                .textFieldStyle(.soft)
+                        }
+                    }
+                }
                 Text(L("workbench.recipe.bundleID.note"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                HStack {
-                    TextField(L("ipaview.shortVersion"), text: metadataBinding(\.shortVersion, fallback: \.shortVersion))
-                    .textFieldStyle(.soft)
-                    TextField(L("ipaview.minimumOS"), text: minimumOSBinding)
-                    .textFieldStyle(.soft)
-                }
                 Text(L("workbench.recipe.minimumOS.note"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -683,7 +782,7 @@ struct IpaWorkbenchTab: View {
                     get: { controller.appleIDRecipe?.deviceUDID },
                     set: { updateWorkbenchDevice(udid: $0) }
                 )) {
-                    Text(L("signingtab.chooseIdentity")).tag(String?.none)
+                    Text(L("signingtab.appleID.devices")).tag(String?.none)
                     ForEach(workbenchDevices) { device in
                         Text(device.summary).tag(Optional(device.udid))
                     }
@@ -812,7 +911,7 @@ struct IpaWorkbenchTab: View {
                 Label(L("workbench.preflight.run"), systemImage: "checklist")
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.bordered)
+            .softActionButtonStyle(.secondary)
             .controlSize(.large)
             .disabled(busy || controller.snapshot == nil || controller.enabledPlugins.isEmpty)
             Button {
@@ -821,7 +920,7 @@ struct IpaWorkbenchTab: View {
                 Label(busy ? L("workbench.running") : L("workbench.execute"), systemImage: "syringe.fill")
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
+            .softActionButtonStyle(.prominent)
             .controlSize(.large)
             .disabled(busy || !controller.canExecute)
             if !controller.canExecute && !busy {

@@ -193,7 +193,10 @@ public enum RepairService {
 
     @discardableResult
     public static func dockerPrune() throws -> CommandResult {
-        try Shell.script(dockerPruneCommand)
+        guard let docker = Shell.which("docker") else {
+            throw ShellError.executableNotFound("docker")
+        }
+        return try Shell.run(docker, ["system", "prune", "-f"])
     }
 
     /// 解析 `docker system df --format '{{json .}}'` 各行的 Reclaimable。
@@ -231,10 +234,10 @@ public enum RepairService {
         return dockerPruneReclaimableBytes(from: result.stdout)
     }
 
-    /// 解析 Docker 的 "1.23GB (45%)" 字符串。
+    /// 解析 Docker 的 "1.23GB (45%)" 或 "1.23GiB (45%)" 字符串。
     public static func parseDockerSize(_ text: String) -> Int64 {
         let scanner = Scanner(string: text)
-        guard let value = scanner.scanDouble() else { return 0 }
+        guard let value = scanner.scanDouble(), value.isFinite, value >= 0 else { return 0 }
         let unit = scanner.scanCharacters(from: .letters)?.uppercased() ?? "B"
         let multiplier: Double
         switch unit {
@@ -242,9 +245,15 @@ public enum RepairService {
         case "MB": multiplier = 1_000_000
         case "GB": multiplier = 1_000_000_000
         case "TB": multiplier = 1_000_000_000_000
+        case "KIB": multiplier = 1_024
+        case "MIB": multiplier = 1_048_576
+        case "GIB": multiplier = 1_073_741_824
+        case "TIB": multiplier = 1_099_511_627_776
         default: multiplier = 1
         }
-        return Int64(value * multiplier)
+        let bytes = value * multiplier
+        guard bytes.isFinite, bytes <= Double(Int64.max) else { return Int64.max }
+        return Int64(bytes)
     }
 
     // MARK: - Time Machine 本地快照

@@ -3,26 +3,49 @@ import SwiftUI
 import MacAssistantKit
 
 struct AppUninstallView: View {
+    enum Mode: String, CaseIterable, Identifiable {
+        case apps
+        case orphans
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .apps: return L("appuninstall.mode.apps")
+            case .orphans: return L("appuninstall.mode.orphans")
+            }
+        }
+
+        var systemImage: String {
+            switch self {
+            case .apps: return "square.grid.2x2"
+            case .orphans: return "doc.text.magnifyingglass"
+            }
+        }
+    }
+
     @ObservedObject private var library = MacAppLibraryMonitor.shared
     @StateObject private var model = AppUninstallModel()
+    @State private var mode: Mode = .apps
     @State private var selectedApp: URL?
     @State private var showConfirm = false
     @State private var didAutoSelect = false
+    @State private var hoveringHeaderReveal = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(SidebarItem.appUninstall.title).font(.largeTitle.bold())
-                Text(L("appuninstall.subtitle"))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, 24)
-            .padding(.bottom, 12)
-
-            VStack(alignment: .leading, spacing: 12) {
-                PermissionGuideCard(needs: PermissionGuide.appUninstall)
+        FixedHeaderScaffold(
+            title: SidebarItem.appUninstall.title,
+            subtitle: L("appuninstall.subtitle")
+        ) {
+            CapsuleModePicker(
+                options: Mode.allCases,
+                selection: $mode,
+                title: \.title,
+                systemImage: \.systemImage
+            )
+        } content: {
+            PermissionGuideCard(needs: PermissionGuide.appUninstall)
+            if mode == .apps {
                 GeometryReader { proxy in
                     HStack(alignment: .top, spacing: 16) {
                         MacAppLibraryPane(
@@ -38,13 +61,11 @@ struct AppUninstallView: View {
                             .frame(height: proxy.size.height)
                     }
                 }
+            } else {
+                OrphanLeftoversPane()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
-            .padding(.horizontal, 24)
-            .padding(.bottom, 16)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .featureSurfaceBackground()
         .onAppear {
             library.ensureLoaded()
             autoSelectIfNeeded()
@@ -54,7 +75,7 @@ struct AppUninstallView: View {
             autoSelectIfNeeded()
         }
         .onChange(of: selectedApp) { app in
-            model.scan(app)
+            model.scan(app, extraApps: library.extras)
         }
         .confirmationDialog(
             L("appuninstall.confirm.title"),
@@ -63,8 +84,9 @@ struct AppUninstallView: View {
         ) {
             Button(L("appuninstall.confirm.action"), role: .destructive) {
                 let app = selectedApp
+                let extras = library.extras
                 Task {
-                    await model.uninstall()
+                    await model.uninstall(extraApps: extras)
                     if let app, !FileSystemHelper.isDirectory(app) {
                         library.extras.removeAll { $0.standardizedFileURL.path == app.standardizedFileURL.path }
                         library.reload()
@@ -75,7 +97,11 @@ struct AppUninstallView: View {
             }
             Button(L("common.cancel"), role: .cancel) {}
         } message: {
-            Text(L("appuninstall.confirm.message", model.selectedCount, model.selectedSizeText))
+            if model.hasSelectedSharedData {
+                Text(L("appuninstall.confirm.sharedMessage", model.selectedCount, model.selectedSizeText))
+            } else {
+                Text(L("appuninstall.confirm.message", model.selectedCount, model.selectedSizeText))
+            }
         }
     }
 
@@ -120,13 +146,13 @@ struct AppUninstallView: View {
         let bundleID = model.survey?.bundleID ?? MacAppLibrary.bundleID(of: app)
         let identity = [bundleID, version].compactMap { $0 }.joined(separator: " · ")
         return Card(padding: 14) {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .center, spacing: 14) {
                     Image(nsImage: MacAppIconCache.image(for: app, pointSize: 128))
                         .resizable()
                         .renderingMode(.original)
                         .interpolation(.high)
-                        .frame(width: 64, height: 64)
+                        .frame(width: 56, height: 56)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 8) {
@@ -134,11 +160,22 @@ struct AppUninstallView: View {
                                 .font(.title3.weight(.semibold))
                                 .lineLimit(1)
                             if model.isRunning {
-                                Text(L("appuninstall.running"))
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.orange.opacity(0.16), in: Capsule())
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(Color.orange)
+                                        .frame(width: 6, height: 6)
+                                    Text(L("appuninstall.running"))
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .insetSurfaceBackground(
+                                    Capsule(),
+                                    legacyFill: Color.orange.opacity(0.12),
+                                    glassFill: AnyShapeStyle(Color.orange.opacity(0.18)),
+                                    stroke: Color.orange.opacity(0.32)
+                                )
                             }
                         }
                         Text(identity.isEmpty ? app.lastPathComponent : identity)
@@ -157,45 +194,50 @@ struct AppUninstallView: View {
                                 reveal(app)
                             } label: {
                                 Image(systemName: "folder")
+                                    .font(.caption)
+                                    .foregroundStyle(hoveringHeaderReveal ? Color.appAccent : Color.secondary)
                             }
                             .buttonStyle(.borderless)
+                            .onHover { hoveringHeaderReveal = $0 }
                             .help(L("macappview.reveal"))
                             .accessibilityLabel(L("macappview.reveal"))
                         }
                     }
-                    Spacer(minLength: 0)
+                    .layoutPriority(1)
+                    Spacer(minLength: 12)
+                    HStack(spacing: 8) {
+                        if model.isBusy {
+                            ProgressView().controlSize(.small)
+                        }
+                        Button {
+                            model.scan(app, extraApps: library.extras)
+                        } label: {
+                            Label(
+                                model.isScanning ? L("appuninstall.scanning") : L("appuninstall.rescan"),
+                                systemImage: "arrow.clockwise"
+                            )
+                        }
+                        .disabled(model.isBusy)
+                        .keyboardShortcut("r", modifiers: [.command])
+                        .softActionButtonStyle(.secondary)
+                        Button(role: .destructive) {
+                            showConfirm = true
+                        } label: {
+                            Label(L("appuninstall.uninstall"), systemImage: "trash")
+                        }
+                        .disabled(!model.canUninstall)
+                        .softActionButtonStyle(.destructive)
+                        .accessibilityIdentifier("appuninstall.moveToTrash")
+                    }
+                    .labelStyle(.titleAndIcon)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
-                HStack(spacing: 8) {
-                    Button {
-                        model.scan(app)
-                    } label: {
-                        Label(
-                            model.isScanning ? L("appuninstall.scanning") : L("appuninstall.rescan"),
-                            systemImage: "arrow.clockwise"
-                        )
-                    }
-                    .disabled(model.isBusy)
-                    .keyboardShortcut("r", modifiers: [.command])
-                    .glassActionButtonStyle()
-                    Button(role: .destructive) {
-                        showConfirm = true
-                    } label: {
-                        Label(L("appuninstall.uninstall"), systemImage: "trash")
-                    }
-                    .disabled(!model.canUninstall)
-                    .glassActionButtonStyle(prominent: model.canUninstall)
-                    .accessibilityIdentifier("appuninstall.moveToTrash")
-                    Spacer(minLength: 0)
-                    if model.isBusy {
-                        ProgressView().controlSize(.small)
-                        Text(model.isScanning ? L("appuninstall.scanning") : model.status)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-                .labelStyle(.titleAndIcon)
-                if !model.status.isEmpty, !model.isBusy {
+                if model.isBusy {
+                    Text(model.isScanning ? L("appuninstall.scanning") : model.status)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else if !model.status.isEmpty {
                     Text(model.status)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -213,6 +255,23 @@ struct AppUninstallView: View {
                     .padding(.top, 12)
                     .padding(.bottom, 10)
                 Divider().opacity(0.45)
+                if model.hasSharedBundleSiblings {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                            .padding(.top, 1)
+                        Text(L("appuninstall.sharedSiblingNotice", model.siblingDisplaySummary))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.orange.opacity(0.08))
+                    Divider().opacity(0.45)
+                }
                 Group {
                     if model.isScanning, model.survey == nil {
                         ProgressView(L("appuninstall.scanning"))
@@ -230,6 +289,7 @@ struct AppUninstallView: View {
                                     UninstallItemRow(
                                         item: item,
                                         selected: model.isSelected(item),
+                                        isSharedData: model.survey?.isSharedData(item) ?? false,
                                         enabled: !model.isBusy,
                                         toggle: { model.toggle(item) },
                                         reveal: { reveal(URL(fileURLWithPath: item.path)) }
@@ -238,6 +298,7 @@ struct AppUninstallView: View {
                             }
                             .padding(.vertical, 6)
                         }
+                        .softScrollEdgeEffect()
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -335,6 +396,7 @@ struct AppUninstallView: View {
 private struct UninstallItemRow: View {
     let item: AppUninstallItem
     let selected: Bool
+    let isSharedData: Bool
     let enabled: Bool
     let toggle: () -> Void
     let reveal: () -> Void
@@ -380,6 +442,14 @@ private struct UninstallItemRow: View {
                         Text(L("appuninstall.kind.\(item.kind.rawValue)"))
                             .font(.callout.weight(selected ? .semibold : .medium))
                             .lineLimit(1)
+                        if isSharedData {
+                            Text(L("appuninstall.badge.sharedData"))
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.orange.opacity(0.14), in: Capsule())
+                        }
                         if item.match == .applicationName {
                             Text(L("appuninstall.match.name"))
                                 .font(.caption2.weight(.semibold))
@@ -438,6 +508,10 @@ final class AppUninstallModel: ObservableObject {
     private var scanTask: Task<Void, Never>?
     private var app: URL?
 
+    deinit {
+        scanTask?.cancel()
+    }
+
     var isBusy: Bool { isScanning || isUninstalling }
 
     var canUninstall: Bool {
@@ -447,6 +521,24 @@ final class AppUninstallModel: ObservableObject {
     var allSelected: Bool {
         let items = survey?.items ?? []
         return !items.isEmpty && items.allSatisfy { selectedIDs.contains($0.id) }
+    }
+
+    var hasSharedBundleSiblings: Bool {
+        survey?.hasSharedBundleSiblings ?? false
+    }
+
+    var siblingDisplaySummary: String {
+        let names = (survey?.siblingAppPaths ?? []).map { URL(fileURLWithPath: $0).lastPathComponent }
+        guard !names.isEmpty else { return "" }
+        if names.count <= 2 {
+            return names.joined(separator: ", ")
+        }
+        return "\(names[0]), \(names[1]) (+\(names.count - 2))"
+    }
+
+    var hasSelectedSharedData: Bool {
+        guard let survey, survey.hasSharedBundleSiblings else { return false }
+        return survey.items.contains { selectedIDs.contains($0.id) && survey.isSharedData($0) }
     }
 
     var selectedCount: Int { selectedIDs.count }
@@ -478,7 +570,7 @@ final class AppUninstallModel: ObservableObject {
         }
     }
 
-    func scan(_ app: URL?, keepStatus: Bool = false) {
+    func scan(_ app: URL?, extraApps: [URL] = [], keepStatus: Bool = false) {
         scanTask?.cancel()
         self.app = app
         if app != nil, !keepStatus {
@@ -495,19 +587,20 @@ final class AppUninstallModel: ObservableObject {
         selectedIDs = []
         isRunning = Self.running(app)
         isScanning = true
-        scanTask = Task.detached(priority: .userInitiated) { [app] in
-            let survey = AppUninstallService.survey(app: app)
+        scanTask = Task.detached(priority: .userInitiated) { [app, extraApps] in
+            let installed = MacAppLibrary.discover() + extraApps
+            let survey = AppUninstallService.survey(app: app, installedApps: installed)
             await MainActor.run { [weak self] in
                 guard let self, self.app?.path == app.path else { return }
                 self.survey = survey
-                self.selectedIDs = Set(survey.items.map(\.id))
+                self.selectedIDs = survey.defaultSelectedIDs
                 self.isScanning = false
                 self.isRunning = Self.running(app)
             }
         }
     }
 
-    func uninstall() async {
+    func uninstall(extraApps: [URL] = []) async {
         guard let app, let survey, survey.block == nil else { return }
         let paths = survey.items.map(\.path).filter { selectedIDs.contains($0) }
         guard !paths.isEmpty else { return }
@@ -531,7 +624,7 @@ final class AppUninstallModel: ObservableObject {
         } else {
             status = L("appuninstall.status.failed")
         }
-        scan(FileSystemHelper.isDirectory(app) ? app : nil, keepStatus: true)
+        scan(FileSystemHelper.isDirectory(app) ? app : nil, extraApps: extraApps, keepStatus: true)
     }
 
     private static func running(_ app: URL) -> Bool {

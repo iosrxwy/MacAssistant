@@ -314,17 +314,21 @@ public struct CleanupScanItem: Identifiable, Equatable, Sendable {
     public let definition: CleanupTargetDefinition
     public let status: CleanupScanStatus
     public let validatedPaths: [CleanupValidatedPath]
+    /// 扫描阶段顺手统计的顶层子项占用（规范路径 -> 字节），供展开详情和执行清理直接复用，免去二次全树遍历。
+    public let childSizes: [String: Int64]
 
     public var id: String { definition.id }
 
     public init(
         definition: CleanupTargetDefinition,
         status: CleanupScanStatus,
-        validatedPaths: [CleanupValidatedPath]
+        validatedPaths: [CleanupValidatedPath],
+        childSizes: [String: Int64] = [:]
     ) {
         self.definition = definition
         self.status = status
         self.validatedPaths = validatedPaths
+        self.childSizes = childSizes
     }
 }
 
@@ -348,13 +352,84 @@ public enum CleanupItemOutcome: String, Codable, Equatable, Sendable {
     case cancelled
 }
 
-public struct CleanupHistoryEntry: Codable, Equatable, Sendable {
-    public struct Item: Codable, Equatable, Sendable {
+/// 已移入废纸篓的单条记录，用于在「清理记录」中核对并一键放回原处。
+public struct CleanupTrashedItem: Codable, Equatable, Identifiable, Sendable {
+    public let originalPath: String
+    public let trashPath: String
+    public let bytes: Int64
+
+    public var id: String { "\(originalPath)->\(trashPath)" }
+
+    public init(originalPath: String, trashPath: String, bytes: Int64) {
+        self.originalPath = originalPath
+        self.trashPath = trashPath
+        self.bytes = bytes
+    }
+}
+
+public enum CleanupRestoreError: LocalizedError, Equatable {
+    case trashItemMissing
+    case invalidTrashLocation
+    case invalidDestination
+    case symbolicLink
+    case destinationAlreadyExists
+
+    public var errorDescription: String? {
+        switch self {
+        case .trashItemMissing:
+            return L("cleanup.restore.error.missing")
+        case .invalidTrashLocation:
+            return L("cleanup.restore.error.invalid-trash")
+        case .invalidDestination:
+            return L("cleanup.restore.error.invalid-destination")
+        case .symbolicLink:
+            return L("cleanup.restore.error.symlink")
+        case .destinationAlreadyExists:
+            return L("cleanup.restore.error.exists")
+        }
+    }
+}
+
+public struct CleanupHistoryEntry: Codable, Equatable, Identifiable, Sendable {
+    public struct Item: Codable, Equatable, Identifiable, Sendable {
         public let targetID: String
         public let targetName: String
         public let outcome: CleanupItemOutcome
         public let processedBytes: Int64
         public let messages: [String]
+        public let trashedItems: [CleanupTrashedItem]
+
+        public var id: String { targetID }
+
+        public init(
+            targetID: String,
+            targetName: String,
+            outcome: CleanupItemOutcome,
+            processedBytes: Int64,
+            messages: [String],
+            trashedItems: [CleanupTrashedItem] = []
+        ) {
+            self.targetID = targetID
+            self.targetName = targetName
+            self.outcome = outcome
+            self.processedBytes = processedBytes
+            self.messages = messages
+            self.trashedItems = trashedItems
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case targetID, targetName, outcome, processedBytes, messages, trashedItems
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            targetID = try container.decode(String.self, forKey: .targetID)
+            targetName = try container.decode(String.self, forKey: .targetName)
+            outcome = try container.decode(CleanupItemOutcome.self, forKey: .outcome)
+            processedBytes = try container.decode(Int64.self, forKey: .processedBytes)
+            messages = try container.decodeIfPresent([String].self, forKey: .messages) ?? []
+            trashedItems = try container.decodeIfPresent([CleanupTrashedItem].self, forKey: .trashedItems) ?? []
+        }
     }
 
     public let completedAt: Date
@@ -364,6 +439,8 @@ public struct CleanupHistoryEntry: Codable, Equatable, Sendable {
     public let failureCount: Int
     public let cancelled: Bool
     public let items: [Item]
+
+    public var id: Double { completedAt.timeIntervalSince1970 }
 
     public init(summary: CleanupExecutionSummary, completedAt: Date = Date()) {
         self.completedAt = completedAt
@@ -378,7 +455,8 @@ public struct CleanupHistoryEntry: Codable, Equatable, Sendable {
                 targetName: $0.targetName,
                 outcome: $0.outcome,
                 processedBytes: $0.processedBytes,
-                messages: $0.messages
+                messages: $0.messages,
+                trashedItems: $0.trashedItems
             )
         }
     }
@@ -390,6 +468,7 @@ public struct CleanupItemResult: Identifiable, Equatable, Sendable {
     public let outcome: CleanupItemOutcome
     public let processedBytes: Int64
     public let messages: [String]
+    public let trashedItems: [CleanupTrashedItem]
 
     public var id: String { targetID }
 
@@ -398,13 +477,15 @@ public struct CleanupItemResult: Identifiable, Equatable, Sendable {
         targetName: String,
         outcome: CleanupItemOutcome,
         processedBytes: Int64,
-        messages: [String] = []
+        messages: [String] = [],
+        trashedItems: [CleanupTrashedItem] = []
     ) {
         self.targetID = targetID
         self.targetName = targetName
         self.outcome = outcome
         self.processedBytes = processedBytes
         self.messages = messages
+        self.trashedItems = trashedItems
     }
 }
 

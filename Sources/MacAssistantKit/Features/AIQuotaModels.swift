@@ -91,6 +91,7 @@ public enum AIQuotaProviderID: String, CaseIterable, Identifiable, Sendable {
     case cursor
     case codex
     case gemini
+    case antigravity
     case claude
     case grok
     case grokBot
@@ -98,13 +99,14 @@ public enum AIQuotaProviderID: String, CaseIterable, Identifiable, Sendable {
 
     public var id: String { rawValue }
 
-    public static let displayOrder: [AIQuotaProviderID] = [.cursor, .codex, .gemini, .grok, .claude, .grokBot, .muse]
+    public static let displayOrder: [AIQuotaProviderID] = [.cursor, .codex, .gemini, .antigravity, .grok, .claude, .grokBot, .muse]
 
     public var displayName: String {
         switch self {
         case .cursor: return "Cursor"
         case .codex: return "Codex"
         case .gemini: return "Gemini"
+        case .antigravity: return "Antigravity"
         case .claude: return "Claude"
         case .grok: return "Grok"
         case .grokBot: return "Grok Bot"
@@ -118,6 +120,7 @@ public enum AIQuotaProviderID: String, CaseIterable, Identifiable, Sendable {
         case .cursor: return ["com.todesktop.230313mzl4w4u92"]
         case .codex: return ["com.openai.codex"]
         case .gemini: return ["com.google.GeminiMacOS"]
+        case .antigravity: return ["com.google.antigravity"]
         case .claude: return ["com.anthropic.claudefordesktop", "com.anthropic.claude"]
         case .grok: return []
         case .grokBot: return ["com.anysphere.sand"]
@@ -130,6 +133,7 @@ public enum AIQuotaProviderID: String, CaseIterable, Identifiable, Sendable {
         case .cursor: return ["Cursor"]
         case .codex: return ["Codex"]
         case .gemini: return ["Gemini"]
+        case .antigravity: return ["Antigravity"]
         case .claude: return ["Claude"]
         case .grok: return ["Grok"]
         case .grokBot: return ["Grok Bot", "GrokBot"]

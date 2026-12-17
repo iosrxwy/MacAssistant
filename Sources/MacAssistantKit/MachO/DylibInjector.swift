@@ -153,6 +153,7 @@ public enum DylibInjector {
         _ b: inout [UInt8],
         dylibPath: String,
         weak: Bool,
+        commandType: UInt32? = nil,
         stripCodeSignature: Bool,
         report: inout InjectionReport
     ) throws {
@@ -416,6 +417,7 @@ public enum DylibInjector {
         sliceSize: Int,
         dylibPath: String,
         weak: Bool,
+        commandType: UInt32? = nil,
         stripCodeSignature: Bool,
         report: inout InjectionReport
     ) throws {
@@ -505,7 +507,8 @@ public enum DylibInjector {
         guard hasRoom() else { throw MachOError.noSpace(arch: is64 ? "64-bit" : "32-bit") }
 
         let writeAbs = loadCommandsStart + Int(sizeofcmds)
-        writeU32(&b, writeAbs + 0, weak ? LC.loadWeakDylib : LC.loadDylib, littleEndian: le)
+        let cmdType = commandType ?? (weak ? LC.loadWeakDylib : LC.loadDylib)
+        writeU32(&b, writeAbs + 0, cmdType, littleEndian: le)
         writeU32(&b, writeAbs + 4, UInt32(cmdSize), littleEndian: le)
         writeU32(&b, writeAbs + 8, 24, littleEndian: le)  // name.offset
         writeU32(&b, writeAbs + 12, 2, littleEndian: le)  // timestamp
@@ -544,6 +547,16 @@ public enum DylibInjector {
         }
         let slices = try parseSlices(bytes)
         guard !slices.isEmpty else { throw MachOError.emptyFat }
+        if old == new {
+            let exists = try slices.contains { slice in
+                try dylibCommandLocations(bytes, sliceOffset: slice.offset, sliceSize: slice.size)
+                    .contains { $0.path == old }
+            }
+            guard exists else {
+                throw MachOError.unsupported(L("dylib.macho.unsupported.changeMissing", old))
+            }
+            return
+        }
         var changed = false
         for slice in slices {
             var matches = try dylibCommandLocations(
@@ -569,6 +582,7 @@ public enum DylibInjector {
                         sliceSize: slice.size,
                         dylibPath: new,
                         weak: match.command == LC.loadWeakDylib,
+                        commandType: match.command,
                         stripCodeSignature: stripCodeSignature,
                         report: &report
                     )
@@ -736,10 +750,14 @@ public enum DylibInjector {
 
     private static func rpathStrings(_ b: [UInt8], sliceOffset: Int, sliceSize: Int) throws -> [String] {
         let (_, le, headerSize) = try headerInfo(b, sliceOffset: sliceOffset)
-        guard sliceSize >= headerSize else { throw MachOError.truncated }
+        guard sliceSize >= headerSize, sliceOffset <= b.count, sliceSize <= b.count - sliceOffset else {
+            throw MachOError.truncated
+        }
         let ncmds = Int(readU32(b, sliceOffset + 16, littleEndian: le))
         let sizeofcmds = Int(readU32(b, sliceOffset + 20, littleEndian: le))
+        guard sizeofcmds <= sliceSize - headerSize else { throw MachOError.truncated }
         let commandsEnd = sliceOffset + headerSize + sizeofcmds
+        guard commandsEnd <= b.count else { throw MachOError.truncated }
         var paths: [String] = []
         var p = sliceOffset + headerSize
         for _ in 0..<ncmds {
@@ -770,12 +788,18 @@ public enum DylibInjector {
         report: inout InjectionReport
     ) throws {
         let (is64, le, headerSize) = try headerInfo(b, sliceOffset: sliceOffset)
+        guard sliceSize >= headerSize, sliceOffset <= b.count, sliceSize <= b.count - sliceOffset else {
+            throw MachOError.truncated
+        }
+        let sliceEnd = sliceOffset + sliceSize
         let ncmdsOff = sliceOffset + 16
         let sizeofcmdsOff = sliceOffset + 20
         var ncmds = readU32(b, ncmdsOff, littleEndian: le)
         var sizeofcmds = readU32(b, sizeofcmdsOff, littleEndian: le)
         let loadCommandsStart = sliceOffset + headerSize
+        guard Int(sizeofcmds) <= sliceSize - headerSize else { throw MachOError.truncated }
         let cmdsEndAbs = loadCommandsStart + Int(sizeofcmds)
+        guard cmdsEndAbs <= sliceEnd else { throw MachOError.truncated }
         var minSectionOffset = sliceSize
         var codeSigOffset: Int?
         var codeSigSize = 0
@@ -787,17 +811,21 @@ public enum DylibInjector {
             guard cmdsize >= 8, p + cmdsize <= cmdsEndAbs else { throw MachOError.truncated }
             if cmd == LC.segment64, cmdsize >= 72 {
                 let nsects = Int(readU32(b, p + 64, littleEndian: le))
+                guard nsects <= (cmdsize - 72) / 80 else { throw MachOError.truncated }
                 var s = p + 72
                 for _ in 0..<nsects {
                     let off = Int(readU32(b, s + 48, littleEndian: le))
+                    guard off <= sliceSize else { throw MachOError.truncated }
                     if off > 0 { minSectionOffset = min(minSectionOffset, off) }
                     s += 80
                 }
             } else if cmd == LC.segment, cmdsize >= 56 {
                 let nsects = Int(readU32(b, p + 48, littleEndian: le))
+                guard nsects <= (cmdsize - 56) / 68 else { throw MachOError.truncated }
                 var s = p + 56
                 for _ in 0..<nsects {
                     let off = Int(readU32(b, s + 40, littleEndian: le))
+                    guard off <= sliceSize else { throw MachOError.truncated }
                     if off > 0 { minSectionOffset = min(minSectionOffset, off) }
                     s += 68
                 }

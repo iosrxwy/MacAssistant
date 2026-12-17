@@ -61,9 +61,46 @@ public struct AppUninstallSurvey: Sendable, Equatable {
     public let block: AppUninstallBlock?
     public let items: [AppUninstallItem]
     public let unreadableRoots: [String]
+    public let siblingAppPaths: [String]
+
+    public init(
+        appPath: String,
+        displayName: String,
+        bundleID: String?,
+        version: String?,
+        block: AppUninstallBlock?,
+        items: [AppUninstallItem],
+        unreadableRoots: [String],
+        siblingAppPaths: [String] = []
+    ) {
+        self.appPath = appPath
+        self.displayName = displayName
+        self.bundleID = bundleID
+        self.version = version
+        self.block = block
+        self.items = items
+        self.unreadableRoots = unreadableRoots
+        self.siblingAppPaths = siblingAppPaths
+    }
 
     public var totalBytes: Int64 {
         items.reduce(0) { $0 + $1.bytes }
+    }
+
+    public var hasSharedBundleSiblings: Bool {
+        !siblingAppPaths.isEmpty
+    }
+
+    public func isSharedData(_ item: AppUninstallItem) -> Bool {
+        hasSharedBundleSiblings && item.kind != .application
+    }
+
+    public func isDefaultSelected(_ item: AppUninstallItem) -> Bool {
+        !isSharedData(item)
+    }
+
+    public var defaultSelectedIDs: Set<String> {
+        Set(items.filter(isDefaultSelected).map(\.id))
     }
 }
 
@@ -95,7 +132,8 @@ public enum AppUninstallError: LocalizedError, Equatable {
 public enum AppUninstallService {
     public static func survey(
         app: URL,
-        home: URL = FileManager.default.homeDirectoryForCurrentUser
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        installedApps: [URL]? = nil
     ) -> AppUninstallSurvey {
         let original = app.standardizedFileURL
         let resolved = original.resolvingSymlinksInPath().standardizedFileURL
@@ -111,7 +149,8 @@ public enum AppUninstallService {
                 version: version,
                 block: block,
                 items: [],
-                unreadableRoots: []
+                unreadableRoots: [],
+                siblingAppPaths: []
             )
         }
 
@@ -148,6 +187,13 @@ public enum AppUninstallService {
         items.append(contentsOf: launchAgents(home: home, identity: identity, unreadable: &unreadable))
 
         let unique = dedupe(items.filter { !CleanupDeniedPaths.contains(URL(fileURLWithPath: $0.path), homeDirectory: home) })
+        let siblings = siblingAppPaths(
+            original: original,
+            resolved: resolved,
+            bundleID: bundleID,
+            home: home,
+            installedApps: installedApps
+        )
         return AppUninstallSurvey(
             appPath: original.path,
             displayName: displayName,
@@ -155,7 +201,8 @@ public enum AppUninstallService {
             version: version,
             block: nil,
             items: unique.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending },
-            unreadableRoots: unreadable.sorted()
+            unreadableRoots: unreadable.sorted(),
+            siblingAppPaths: siblings
         )
     }
 
@@ -462,6 +509,39 @@ public enum AppUninstallService {
     }
 
     // MARK: - Helpers
+
+    private static func siblingAppPaths(
+        original: URL,
+        resolved: URL,
+        bundleID: String?,
+        home: URL,
+        installedApps: [URL]?
+    ) -> [String] {
+        guard let bundleID, !bundleID.isEmpty else { return [] }
+        let candidates = installedApps ?? MacAppLibrary.discover(in: [
+            URL(fileURLWithPath: "/Applications", isDirectory: true),
+            home.appendingPathComponent("Applications", isDirectory: true)
+        ])
+        var seenResolved: Set<String> = [resolved.path]
+        var siblings: [String] = []
+        for candidate in candidates {
+            let candidateOriginal = candidate.standardizedFileURL
+            let candidateResolved = candidateOriginal.resolvingSymlinksInPath().standardizedFileURL
+            guard candidateOriginal.path != original.path,
+                  candidateResolved.path != resolved.path,
+                  candidateResolved.pathExtension.lowercased() == "app",
+                  FileSystemHelper.isDirectory(candidateResolved) else {
+                continue
+            }
+            guard let otherBundleID = MacAppLibrary.bundleID(of: candidateResolved),
+                  otherBundleID.caseInsensitiveCompare(bundleID) == .orderedSame else {
+                continue
+            }
+            guard seenResolved.insert(candidateResolved.path).inserted else { continue }
+            siblings.append(candidateOriginal.path)
+        }
+        return siblings.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
 
     private static func appItem(at url: URL) -> AppUninstallItem {
         AppUninstallItem(

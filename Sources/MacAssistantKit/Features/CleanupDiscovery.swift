@@ -58,7 +58,10 @@ enum CleanupDiscovery {
         homeDirectory: URL,
         packageResolver: CleanupPackageCacheResolver,
         fullDiskAccessProbe: CleanupFullDiskAccessProbe,
-        projectActivity: CleanupProjectArtifacts.Activity = .live
+        projectActivity: CleanupProjectArtifacts.Activity = .live,
+        customProjectRoots: [URL] = [],
+        minimumArtifactAgeDays: Int = 0,
+        referenceDate: Date = Date()
     ) -> CleanupScanPlan {
         let home = homeDirectory.standardizedFileURL
         let fda = fullDiskAccessProbe.probe(homeDirectory: home)
@@ -69,10 +72,12 @@ enum CleanupDiscovery {
         )
         let browsers = CleanupBrowserCaches.expand(packages, home: home)
         let derived = CleanupDerivedData.expand(browsers, home: home)
-        let expanded = CleanupSystemData.expand(derived, home: home)
+        let deviceSupport = CleanupDeviceSupport.expand(derived, home: home)
+        let expanded = CleanupSystemData.expand(deviceSupport, home: home)
         let coveredCaches = coveredUserCacheNames(from: expanded, home: home)
+        let coveredContainers = coveredContainerCacheNames(from: expanded, home: home)
         let userCaches = userCacheItems(home: home, skipping: coveredCaches)
-        let containers = containerCacheItems(home: home, fullDiskAccess: fda)
+        let containers = containerCacheItems(home: home, fullDiskAccess: fda, skippingContainers: coveredContainers)
 
         let systemData = expanded.filter { $0.category == .systemData }
         let apps = expanded.filter { $0.category == .apps }
@@ -80,7 +85,13 @@ enum CleanupDiscovery {
         let rest = expanded.filter {
             $0.category != .systemData && $0.category != .system && $0.category != .apps
         }
-        let projects = CleanupProjectArtifacts.definitions(home: home, activity: projectActivity)
+        let projects = CleanupProjectArtifacts.definitions(
+            home: home,
+            activity: projectActivity,
+            customRoots: customProjectRoots,
+            minimumAgeDays: minimumArtifactAgeDays,
+            referenceDate: referenceDate
+        )
         let definitions = systemData + userCaches + containers.definitions + apps + system + rest + projects
         return CleanupScanPlan(
             definitions: definitions,
@@ -103,6 +114,7 @@ enum CleanupDiscovery {
             || id.hasPrefix("android-avd:")
             || id.hasPrefix("android-sdk:")
             || id.hasPrefix("android-studio-cache:")
+            || id.hasPrefix("xcode-devicesupport:")
             || id.hasPrefix("vm:")
         // 系统数据只列实际存在的项，避免一排「不存在」占住分组。
         guard expandable || item.definition.category == .systemData else {
@@ -214,6 +226,24 @@ enum CleanupDiscovery {
         return names
     }
 
+    static func coveredContainerCacheNames(from definitions: [CleanupTargetDefinition], home: URL) -> Set<String> {
+        let containersRoot = home.appendingPathComponent("Library/Containers", isDirectory: true).standardizedFileURL.path
+        var names = Set<String>()
+        for path in definitions.flatMap(\.paths) {
+            let candidate = path.standardizedFileURL.path
+            guard candidate.hasPrefix(containersRoot + "/") else { continue }
+            let rest = String(candidate.dropFirst(containersRoot.count + 1))
+            let parts = rest.split(separator: "/")
+            if parts.count >= 4,
+               parts[1] == "Data",
+               parts[2] == "Library",
+               parts[3] == "Caches" {
+                names.insert(String(parts[0]))
+            }
+        }
+        return names
+    }
+
     static func userCacheItems(home: URL, skipping: Set<String> = []) -> [CleanupTargetDefinition] {
         let cachesRoot = home.appendingPathComponent("Library/Caches", isDirectory: true)
         guard let root = realDirectory(cachesRoot) else { return [] }
@@ -241,7 +271,8 @@ enum CleanupDiscovery {
 
     static func containerCacheItems(
         home: URL,
-        fullDiskAccess: CleanupFullDiskAccessStatus
+        fullDiskAccess: CleanupFullDiskAccessStatus,
+        skippingContainers: Set<String> = []
     ) -> (definitions: [CleanupTargetDefinition], blocked: [CleanupScanItem]) {
         if fullDiskAccess == .denied {
             return ([], [blockedContainerItem()])
@@ -258,7 +289,8 @@ enum CleanupDiscovery {
             idPrefix: "container-cache",
             nameKey: "cleanup.container-cache-item.name",
             detailKey: "cleanup.container-cache-item.detail",
-            cachesSuffix: ["Data", "Library", "Caches"]
+            cachesSuffix: ["Data", "Library", "Caches"],
+            skipping: skippingContainers
         ) {
         case let .listed(items):
             listedAnyRoot = true
@@ -376,7 +408,8 @@ enum CleanupDiscovery {
         idPrefix: String,
         nameKey: String,
         detailKey: String,
-        cachesSuffix: [String]
+        cachesSuffix: [String],
+        skipping: Set<String> = []
     ) -> ContainerListResult {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory) else {
@@ -398,6 +431,8 @@ enum CleanupDiscovery {
         var items: [CleanupTargetDefinition] = []
         for child in children {
             guard let container = realDirectory(child) else { continue }
+            let name = container.lastPathComponent
+            if skipping.contains(name) { continue }
             var caches = container
             for part in cachesSuffix {
                 caches.appendPathComponent(part, isDirectory: true)
@@ -405,7 +440,6 @@ enum CleanupDiscovery {
             guard let cacheDir = realDirectory(caches) else { continue }
             if CleanupDeniedPaths.contains(cacheDir, homeDirectory: home) { continue }
             if isEmptyDirectory(cacheDir) { continue }
-            let name = container.lastPathComponent
             items.append(
                 CleanupTargetDefinition(
                     id: "\(idPrefix):\(name)",
@@ -484,10 +518,18 @@ enum CleanupDiscovery {
         let status: CleanupScanStatus = partialMessages.isEmpty
             ? .measured(bytes)
             : .partial(bytes, partialMessages)
+        var mergedChildSizes: [String: Int64] = [:]
+        for item in items {
+            if let itemBytes = item.status.measuredBytes,
+               let rootPath = item.validatedPaths.first?.canonicalURL.path {
+                mergedChildSizes[rootPath] = itemBytes
+            }
+        }
         return CleanupScanItem(
             definition: definition,
             status: status,
-            validatedPaths: items.flatMap(\.validatedPaths)
+            validatedPaths: items.flatMap(\.validatedPaths),
+            childSizes: mergedChildSizes
         )
     }
 
@@ -550,18 +592,21 @@ enum CleanupDiscovery {
         return path
     }
 
-    private static func riskForUserCache(named name: String) -> CleanupRisk {
+    /// 动态扫描到的 `~/Library/Caches/<name>` 必须严格精确匹配已知纯可再生工具缓存名才判 `.safe`。
+    /// 绝不用子串模糊匹配（例如 `contains("google")` 会把 `com.google.antigravity.ShipIt`、更新暂存包、云盘组件误判为安全项）。
+    static func riskForUserCache(named name: String) -> CleanupRisk {
         let lowered = name.lowercased()
-        let regenerable = [
-            "google", "chrome", "firefox", "brave", "microsoft edge",
-            "com.apple.safari", "go-build", "pnpm", "yarn", "cocoapods", "pip",
-            "org.swift.swiftpm", "com.apple.dt.xcode", "ms-playwright",
-            "jetbrains", "node-gyp", "deno", "typescript", "cursor"
-        ]
-        if regenerable.contains(where: { lowered.contains($0) }) {
-            return .safe
+        // Squirrel / Electron 自动更新器暂存目录永远按需谨慎处理，不自动勾选。
+        if lowered.hasSuffix(".shipit") {
+            return .caution
         }
-        return .caution
+        let exactSafeNames: Set<String> = [
+            "go-build", "pnpm", "yarn", "cocoapods", "pip",
+            "org.swift.swiftpm", "com.apple.dt.xcode", "ms-playwright",
+            "jetbrains", "node-gyp", "deno", "typescript",
+            "ccache", "mozilla.sccache", "composer", "mise", "bazel"
+        ]
+        return exactSafeNames.contains(lowered) ? .safe : .caution
     }
 
     static func listChildren(of directory: URL) -> [URL] {
