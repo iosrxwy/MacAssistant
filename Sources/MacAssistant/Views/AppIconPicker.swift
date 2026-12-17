@@ -45,6 +45,8 @@ final class AppIconManager: ObservableObject {
     @Published private(set) var currentImage: NSImage
 
     private var cache: [AppIconOption: NSImage] = [:]
+    private var thumbnails: [AppIconOption: NSImage] = [:]
+    private static let thumbnailSide: CGFloat = 160
 
     private init() {
         let saved = AppIconOption.resolved(UserDefaults.standard.string(forKey: AppIconOption.defaultsKey))
@@ -60,6 +62,28 @@ final class AppIconManager: ObservableObject {
         let loaded = Self.loadImage(for: option) ?? currentImage
         cache[option] = loaded
         return loaded
+    }
+
+    /// 关于页选择器只显示 68pt，缓存 160px 缩略图即可；Dock 图标仍用完整尺寸的 `image(for:)`。
+    /// 避免为了选图标把 6 张 1024px 位图（每张约 4 MB）全部留在内存里。
+    func thumbnail(for option: AppIconOption) -> NSImage {
+        if let cached = thumbnails[option] {
+            return cached
+        }
+        let full = image(for: option)
+        let side = Self.thumbnailSide
+        let thumbnail = NSImage(size: NSSize(width: side, height: side))
+        thumbnail.lockFocus()
+        NSGraphicsContext.current?.imageInterpolation = .high
+        full.draw(
+            in: NSRect(x: 0, y: 0, width: side, height: side),
+            from: NSRect(origin: .zero, size: full.size),
+            operation: .copy,
+            fraction: 1
+        )
+        thumbnail.unlockFocus()
+        thumbnails[option] = thumbnail
+        return thumbnail
     }
 
     /// 在应用启动阶段调用：恢复用户自选图标；若仍为默认图标且以裸 SwiftPM 运行，则补上 Bundle.module 图标。
@@ -138,7 +162,7 @@ struct AppIconPicker: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(selected ? Color.appAccent.opacity(0.10) : Color.primary.opacity(hovered ? 0.06 : 0.03))
-                    Image(nsImage: manager.image(for: option))
+                    Image(nsImage: manager.thumbnail(for: option))
                         .resizable()
                         .interpolation(.high)
                         .scaledToFit()

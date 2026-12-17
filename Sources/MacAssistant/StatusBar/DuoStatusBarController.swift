@@ -81,7 +81,10 @@ final class DuoStatusBarController: NSObject, ObservableObject {
         } else {
             renderIconIfNeeded()
         }
-        actions.refreshPassive(onBattery: next.powerSource == .battery)
+        actions.refreshPassive(
+            onBattery: next.powerSource == .battery,
+            includeToggles: isPanelShown
+        )
         if isPanelShown {
             bluetooth.refresh()
         }

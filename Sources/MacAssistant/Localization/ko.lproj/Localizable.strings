@@ -569,7 +569,7 @@
 "memoryview.runPurge" = "purge 실행…";
 "memoryview.processes" = "현재 사용자 프로세스";
 "memoryview.processes.total" = "프로세스 사용량 %@ (시스템 사용량과 다름)";
-"memoryview.search" = "앱, 윈도우 메모, PID로 검색";
+"memoryview.search" = "앱, 소속 소프트웨어 또는 PID 검색";
 "memoryview.search.accessibility" = "프로세스 검색";
 "memoryview.quit" = "종료";
 "memoryview.quit.hint" = "먼저 SIGTERM을 보냅니다";
@@ -607,7 +607,7 @@
 "memoryview.column.memory" = "메모리";
 "memoryview.column.cpu.help" = "코어 하나를 모두 쓰면 100%입니다. 여러 코어를 쓰면 100%를 넘을 수 있습니다";
 "memoryview.group" = "앱별";
-"memoryview.group.help" = "같은 앱의 주 프로세스와 보조 프로세스를 한 줄로 접습니다";
+"memoryview.group.help" = "앱의 주 프로세스, 보조 프로세스, 앱이 시작한 CLI 도구(node 등)를 한 줄로 묶어 합산합니다";
 "memoryview.group.count" = "프로세스 %d개";
 "memoryview.new" = "새로 나타남";
 "memoryview.detail" = "세부 정보";
@@ -623,6 +623,9 @@
 "memoryview.detail.path" = "경로";
 "memoryview.detail.command" = "명령줄";
 "memoryview.detail.user" = "사용자";
+"memoryview.detail.owningApp" = "시작한 앱";
+"memoryview.detail.attribution" = "소속 소프트웨어";
+"memoryview.attribution.launchedBy" = "%@에서 시작함";
 "memoryview.detail.parent" = "부모 프로세스";
 "memoryview.detail.started" = "시작 시각";
 "memoryview.detail.signature" = "서명";

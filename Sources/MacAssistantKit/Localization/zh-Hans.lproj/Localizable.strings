@@ -176,6 +176,26 @@
 "memory.purge.title" = "清理文件缓存（purge）";
 "memory.purge.explanation" = "仅用于开发测试冷缓存或基准测试；通常不会释放应用匿名内存，随后读取文件可能变慢，也不保证提速。";
 "memory.process.self" = "Mac 小助手自身";
+"memory.service.metal" = "系统服务：Metal 图形着色器编译";
+"memory.service.attributedString" = "系统服务：富文本渲染";
+"memory.service.spotlight" = "系统服务：Spotlight 文件索引";
+"memory.service.credentialAutofill" = "系统服务：密码与通行密钥自动填充";
+"memory.service.webContent" = "系统服务：网页内容渲染（WebKit）";
+"memory.service.webNetworking" = "系统服务：网页网络请求（WebKit）";
+"memory.service.webGPU" = "系统服务：网页图形渲染（WebKit）";
+"memory.service.openSavePanel" = "系统服务：打开与存储对话框";
+"memory.service.appKitControls" = "系统服务：系统控件渲染（AppKit）";
+"memory.service.videoDecoder" = "系统服务：视频解码（VideoToolbox）";
+"memory.service.iCloud" = "系统服务：iCloud 同步";
+"memory.service.helpIndex" = "系统服务：帮助文档索引";
+"memory.service.reminders" = "系统服务：提醒事项同步";
+"memory.service.biome" = "系统服务：智能建议数据同步";
+"memory.service.mdm" = "系统服务：设备管理（MDM）";
+"memory.service.urlSession" = "系统服务：后台网络下载";
+"memory.service.sharing" = "系统服务：隔空投送与共享";
+"memory.service.privacy" = "系统服务：隐私权限管理";
+"memory.service.safariSupport" = "系统服务：Safari 平台支持";
+"memory.service.generic" = "系统服务：%@";
 
 /* App 修复 */
 "repair.resign.preview.layered" = "由内向外签署嵌套 Mach-O / bundle";

@@ -569,7 +569,7 @@
 "memoryview.runPurge" = "Run purge…";
 "memoryview.processes" = "Current-user processes";
 "memoryview.processes.total" = "Process footprints %@ (not system used)";
-"memoryview.search" = "Search by app, window remark, or PID";
+"memoryview.search" = "Search by app, owning software, or PID";
 "memoryview.search.accessibility" = "Search processes";
 "memoryview.quit" = "Quit";
 "memoryview.quit.hint" = "Sends SIGTERM first";
@@ -607,7 +607,7 @@
 "memoryview.column.memory" = "Memory";
 "memoryview.column.cpu.help" = "100% is one core fully busy. It can go past 100% when several cores are busy";
 "memoryview.group" = "By App";
-"memoryview.group.help" = "Collapse an app’s main process and helpers into one row";
+"memoryview.group.help" = "Collapse an app’s main process, helpers, and CLI tools it launched (such as node) into one row with combined usage";
 "memoryview.group.count" = "%d processes";
 "memoryview.new" = "New";
 "memoryview.detail" = "Details";
@@ -623,6 +623,9 @@
 "memoryview.detail.path" = "Path";
 "memoryview.detail.command" = "Command Line";
 "memoryview.detail.user" = "User";
+"memoryview.detail.owningApp" = "Source App";
+"memoryview.detail.attribution" = "Owning Software";
+"memoryview.attribution.launchedBy" = "Started by %@";
 "memoryview.detail.parent" = "Parent";
 "memoryview.detail.started" = "Start Time";
 "memoryview.detail.signature" = "Signature";

@@ -338,6 +338,7 @@ private enum DisplayNameCache {
 public enum MacAppIconCache {
     private static let lock = NSLock()
     private static var images: [String: NSImage] = [:]
+    private static let maximumCachedIcons = 400
 
     public static func image(for app: URL, pointSize: CGFloat = 64) -> NSImage {
         let key = "\(app.path)#\(Int(pointSize.rounded()))"
@@ -347,12 +348,48 @@ public enum MacAppIconCache {
             return cached
         }
         lock.unlock()
-        let image = NSWorkspace.shared.icon(forFile: app.path)
-        image.size = NSSize(width: pointSize, height: pointSize)
+        // 只改 NSImage.size 不会缩小底层位图；按 2x Retina 像素栅格化，避免扫描应用列表时缓存大量全尺寸图标。
+        let image = downsized(NSWorkspace.shared.icon(forFile: app.path), pointSize: pointSize)
         lock.lock()
+        if images.count >= maximumCachedIcons {
+            images.removeAll(keepingCapacity: true)
+        }
         images[key] = image
         lock.unlock()
         return image
+    }
+
+    private static func downsized(_ source: NSImage, pointSize: CGFloat) -> NSImage {
+        let side = max(16, Int((pointSize * 2).rounded()))
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: side,
+            pixelsHigh: side,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            let fallback = source
+            fallback.size = NSSize(width: pointSize, height: pointSize)
+            return fallback
+        }
+        rep.size = NSSize(width: side, height: side)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        source.draw(
+            in: NSRect(x: 0, y: 0, width: side, height: side),
+            from: NSRect(origin: .zero, size: source.size),
+            operation: .copy,
+            fraction: 1
+        )
+        NSGraphicsContext.restoreGraphicsState()
+        let result = NSImage(size: NSSize(width: pointSize, height: pointSize))
+        result.addRepresentation(rep)
+        return result
     }
 
     static func invalidate(_ key: String?) {

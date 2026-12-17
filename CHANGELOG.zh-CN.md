@@ -2,6 +2,25 @@
 
 [English](CHANGELOG.md)
 
+## [1.0.9] - 2026-12-18
+
+ad-hoc 签名，未经苹果公证。**关于 → 检查更新** 可从上一版升上来。
+
+### 新增
+
+- **内存工具 · 进程归属**：能看出 `node`、`grok`、`cursor-agent`、`agy` 等命令行进程属于哪个软件（Claude Code、Cursor Agent、Grok CLI、Antigravity、WorkBuddy AI 等），并按启动它们的 App 分组。未归组的进程带来源 App 徽标，搜索 App 名也会带出它的子进程。
+- **内存工具 · 系统服务说明**：`MTLCompilerService`、`mdworker_shared`、`WebKit.WebContent`、`CredentialProviderExtensionHelper` 等系统服务显示用途说明，并按服务合并多个实例。详情页补充来源应用、归属说明和父进程链。
+
+### 优化
+
+- **内存工具 · 图标**：系统服务改为按服务类型绘制的圆角图标，视觉尺寸与 App 图标一致。
+- **内存工具 · 性能**：缓存进程归属、分组与图标解析结果，避免刷新时重复计算；状态栏面板收起时不再每 2 秒读取 WiFi、挂载卷和系统偏好，降低 CPU 占用。
+- **自身占用**：磁盘透视、应用库和图标选择器的图标改为小尺寸缓存并限制数量，减少常驻内存。
+
+### 修复
+
+- **右键增强**：修复访达扩展菜单中自动分隔线显示为空白行的问题。
+
 ## [1.0.8] - 2026-12-17
 
 ad-hoc 签名，未经苹果公证。**关于 → 检查更新** 可从上一版升上来。
@@ -143,6 +162,7 @@ ad-hoc 签名，未经苹果公证。**关于 → 检查更新** 可从上一版
 
 更早的测试版说明见 [英文 Changelog](CHANGELOG.md)。
 
+[1.0.9]: https://github.com/iosrxwy/MacAssistant/releases/tag/v1.0.9
 [1.0.8]: https://github.com/iosrxwy/MacAssistant/releases/tag/v1.0.8
 [1.0.7]: https://github.com/iosrxwy/MacAssistant/releases/tag/v1.0.7
 [1.0.6]: https://github.com/iosrxwy/MacAssistant/releases/tag/v1.0.6

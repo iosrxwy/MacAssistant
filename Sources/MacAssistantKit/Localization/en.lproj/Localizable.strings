@@ -176,6 +176,26 @@
 "memory.purge.title" = "Clear the file cache (purge)";
 "memory.purge.explanation" = "Intended only for cold-cache development and benchmarking. It usually doesn’t free an app’s anonymous memory, later file reads may be slower, and it won’t necessarily speed anything up.";
 "memory.process.self" = "Mac Assistant itself";
+"memory.service.metal" = "System service: Metal shader compilation";
+"memory.service.attributedString" = "System service: Rich text rendering";
+"memory.service.spotlight" = "System service: Spotlight file indexing";
+"memory.service.credentialAutofill" = "System service: Password and passkey autofill";
+"memory.service.webContent" = "System service: Web content rendering (WebKit)";
+"memory.service.webNetworking" = "System service: Web network requests (WebKit)";
+"memory.service.webGPU" = "System service: Web graphics rendering (WebKit)";
+"memory.service.openSavePanel" = "System service: Open and save dialogs";
+"memory.service.appKitControls" = "System service: System controls rendering (AppKit)";
+"memory.service.videoDecoder" = "System service: Video decoding (VideoToolbox)";
+"memory.service.iCloud" = "System service: iCloud sync";
+"memory.service.helpIndex" = "System service: Help documentation indexing";
+"memory.service.reminders" = "System service: Reminders sync";
+"memory.service.biome" = "System service: Intelligence suggestions sync";
+"memory.service.mdm" = "System service: Device management (MDM)";
+"memory.service.urlSession" = "System service: Background network downloads";
+"memory.service.sharing" = "System service: AirDrop and sharing";
+"memory.service.privacy" = "System service: Privacy permissions";
+"memory.service.safariSupport" = "System service: Safari platform support";
+"memory.service.generic" = "System service: %@";
 
 /* App repair */
 "repair.resign.preview.layered" = "Sign nested Mach-O files and bundles from the inside out";

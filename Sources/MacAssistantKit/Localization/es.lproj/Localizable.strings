@@ -176,6 +176,26 @@
 "memory.purge.title" = "Borrar la caché de archivos (purge)";
 "memory.purge.explanation" = "Pensado solo para desarrollo y pruebas de caché fría. Normalmente no libera la memoria anónima de una app, las lecturas de archivos posteriores pueden ser más lentas y no tiene por qué acelerar nada.";
 "memory.process.self" = "El propio Mac Assistant";
+"memory.service.metal" = "Servicio del sistema: compilación de shaders de Metal";
+"memory.service.attributedString" = "Servicio del sistema: renderizado de texto enriquecido";
+"memory.service.spotlight" = "Servicio del sistema: indexación de archivos de Spotlight";
+"memory.service.credentialAutofill" = "Servicio del sistema: autorrelleno de contraseñas y llaves de acceso";
+"memory.service.webContent" = "Servicio del sistema: renderizado de contenido web (WebKit)";
+"memory.service.webNetworking" = "Servicio del sistema: solicitudes de red web (WebKit)";
+"memory.service.webGPU" = "Servicio del sistema: renderizado gráfico web (WebKit)";
+"memory.service.openSavePanel" = "Servicio del sistema: diálogos de abrir y guardar";
+"memory.service.appKitControls" = "Servicio del sistema: renderizado de controles del sistema (AppKit)";
+"memory.service.videoDecoder" = "Servicio del sistema: decodificación de video (VideoToolbox)";
+"memory.service.iCloud" = "Servicio del sistema: sincronización de iCloud";
+"memory.service.helpIndex" = "Servicio del sistema: indexación de la ayuda";
+"memory.service.reminders" = "Servicio del sistema: sincronización de Recordatorios";
+"memory.service.biome" = "Servicio del sistema: sincronización de sugerencias inteligentes";
+"memory.service.mdm" = "Servicio del sistema: gestión de dispositivos (MDM)";
+"memory.service.urlSession" = "Servicio del sistema: descargas de red en segundo plano";
+"memory.service.sharing" = "Servicio del sistema: AirDrop y compartir";
+"memory.service.privacy" = "Servicio del sistema: permisos de privacidad";
+"memory.service.safariSupport" = "Servicio del sistema: soporte de plataforma de Safari";
+"memory.service.generic" = "Servicio del sistema: %@";
 
 /* App repair */
 "repair.resign.preview.layered" = "Firmar archivos Mach-O y paquetes anidados de dentro hacia fuera";

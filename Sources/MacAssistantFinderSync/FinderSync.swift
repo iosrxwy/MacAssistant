@@ -1034,14 +1034,12 @@ final class MacAssistantFinderSync: FIFinderSync {
             let contextual = entries.filter(\.isContextualGroup)
             let regular = entries.filter { !$0.isContextualGroup }
 
+            // 访达扩展菜单经 XPC 拷贝后，separator 会变成整行空白，这里不再插入分隔线。
             if hoistContextualFirst && expandContextual && !contextual.isEmpty {
                 for entry in contextual {
                     for item in entry.expandedItems {
                         menu.addItem(item)
                     }
-                }
-                if !regular.isEmpty {
-                    menu.addItem(.separator())
                 }
                 for entry in regular {
                     for item in entry.compactItems {
@@ -1051,28 +1049,10 @@ final class MacAssistantFinderSync: FIFinderSync {
                 return
             }
 
-            // 按用户自定义顺序输出；在普通项与展开的情境项之间自动加细分割线保持层次清晰
-            var lastWasExpandedContextual = false
             for entry in entries {
-                let willExpand = expandContextual && entry.isContextualGroup && entry.expandedItems.count > 1
-                if willExpand && menu.numberOfItems > 0 && !lastWasExpandedContextual {
-                    menu.addItem(.separator())
-                }
                 let items = (expandContextual && entry.isContextualGroup) ? entry.expandedItems : entry.compactItems
                 for item in items {
                     menu.addItem(item)
-                }
-                if willExpand {
-                    lastWasExpandedContextual = true
-                } else {
-                    if lastWasExpandedContextual && menu.numberOfItems > 0 {
-                        // 在展开块结束与下一普通项之间插入分隔线
-                        let insertIndex = menu.numberOfItems - items.count
-                        if insertIndex > 0, !menu.items[insertIndex - 1].isSeparatorItem {
-                            menu.insertItem(.separator(), at: insertIndex)
-                        }
-                    }
-                    lastWasExpandedContextual = false
                 }
             }
         }
@@ -1089,7 +1069,6 @@ final class MacAssistantFinderSync: FIFinderSync {
             }
             let sub = NSMenu(title: container.title)
             appendEntries(builtEntries, to: sub, expandContextual: cfg.expandFileTools, hoistContextualFirst: true)
-            sub.addItem(.separator())
             sub.addItem(makeSettingsItem(cfg: cfg, targetPath: currentDirPath))
             container.submenu = sub
             rootMenu.addItem(container)
@@ -1110,7 +1089,6 @@ final class MacAssistantFinderSync: FIFinderSync {
 
             if !subEntries.isEmpty {
                 if menuKind == .toolbarItemMenu {
-                    if rootMenu.numberOfItems > 0 { rootMenu.addItem(.separator()) }
                     appendEntries(subEntries, to: rootMenu, expandContextual: false, hoistContextualFirst: false)
                 } else {
                     let moreItem = NSMenuItem(title: text("submenuTitle", in: cfg), action: nil, keyEquivalent: "")
@@ -1119,7 +1097,6 @@ final class MacAssistantFinderSync: FIFinderSync {
                     }
                     let sub = NSMenu(title: moreItem.title)
                     appendEntries(subEntries, to: sub, expandContextual: cfg.expandFileTools, hoistContextualFirst: true)
-                    sub.addItem(.separator())
                     sub.addItem(makeSettingsItem(cfg: cfg, targetPath: currentDirPath))
                     moreItem.submenu = sub
                     rootMenu.addItem(moreItem)
@@ -1178,7 +1155,6 @@ final class MacAssistantFinderSync: FIFinderSync {
                 request: ActionRequest(action: "newCustomFilePrompt", targetPath: dirPath, itemPaths: [], argument: nil)
             )
             sub.addItem(customPromptRow)
-            sub.addItem(.separator())
 
             for tpl in cfg.templates {
                 let row = makeActionItem(
@@ -1230,7 +1206,6 @@ final class MacAssistantFinderSync: FIFinderSync {
                 sub.addItem(row)
             }
             if let dirPath = currentDirPath, !cfg.pinnedFolders.contains(where: { $0.path == dirPath }) {
-                if !cfg.pinnedFolders.isEmpty { sub.addItem(.separator()) }
                 let addRow = makeActionItem(
                     title: text("addToPinned", in: cfg),
                     image: cfg.showIcons ? MenuIconFactory.addToPinnedIcon() : nil,
@@ -1370,7 +1345,6 @@ final class MacAssistantFinderSync: FIFinderSync {
                     request: ActionRequest(action: "copyChecksum", targetPath: currentDirPath, itemPaths: [single.path], argument: algo)
                 ))
             }
-            sub.addItem(.separator())
             sub.addItem(makeActionItem(
                 title: text("fileInfo", in: cfg),
                 image: cfg.showIcons ? MenuIconFactory.fileInfoIcon() : nil,
@@ -1881,9 +1855,6 @@ final class MacAssistantFinderSync: FIFinderSync {
             row.toolTip = pin.path
             sub.addItem(row)
         }
-        if !cfg.pinnedFolders.isEmpty {
-            sub.addItem(.separator())
-        }
         sub.addItem(makeActionItem(
             title: text("chooseFolder", in: cfg),
             image: cfg.showIcons ? MenuIconFactory.pinnedFoldersIcon() : nil,
@@ -1926,8 +1897,6 @@ final class MacAssistantFinderSync: FIFinderSync {
                 request: ActionRequest(action: "dissolveFolder", targetPath: currentDirPath, itemPaths: plainFolders, argument: nil)
             ))
         }
-
-        sub.addItem(.separator())
 
         sub.addItem(makeActionItem(
             title: text("createDesktopAlias", in: cfg),
@@ -1986,7 +1955,6 @@ final class MacAssistantFinderSync: FIFinderSync {
                 image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "unarchHere", symbol: "tray.and.arrow.up.fill", top: blueTop, bottom: blueBot) : nil,
                 request: ActionRequest(action: "extractHere", targetPath: currentDirPath, itemPaths: archivePaths, argument: nil)
             ))
-            sub.addItem(.separator())
         }
 
         sub.addItem(makeActionItem(
@@ -2074,10 +2042,6 @@ final class MacAssistantFinderSync: FIFinderSync {
             bottom: NSColor(srgbRed: 0.44, green: 0.22, blue: 0.86, alpha: 1)
         )
 
-        if sub.numberOfItems > 0 {
-            sub.addItem(.separator())
-        }
-
         sub.addItem(makeActionItem(
             title: text("folderIconChooseImage", in: cfg),
             image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "fi.img", symbol: "photo.fill", top: NSColor(srgbRed: 0.20, green: 0.78, blue: 0.48, alpha: 1), bottom: NSColor(srgbRed: 0.10, green: 0.60, blue: 0.34, alpha: 1)) : nil,
@@ -2088,7 +2052,6 @@ final class MacAssistantFinderSync: FIFinderSync {
             image: cfg.showIcons ? MenuIconFactory.appBrandIcon() : nil,
             request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: [targetPaths[0]], argument: "customizeIcon")
         ))
-        sub.addItem(.separator())
         sub.addItem(makeActionItem(
             title: text("folderIconRestore", in: cfg),
             image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "fi.reset", symbol: "arrow.uturn.backward", top: NSColor(srgbRed: 0.46, green: 0.50, blue: 0.56, alpha: 1), bottom: NSColor(srgbRed: 0.30, green: 0.34, blue: 0.40, alpha: 1)) : nil,

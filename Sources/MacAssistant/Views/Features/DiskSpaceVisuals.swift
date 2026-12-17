@@ -52,17 +52,36 @@ enum DiskSpacePalette {
 @MainActor
 enum DiskSpaceIconCache {
     private static var cache: [String: NSImage] = [:]
+    private static let maximumCachedIcons = 300
+    private static let iconSize = NSSize(width: 48, height: 48)
 
     static func icon(for path: String) -> NSImage {
         if let cached = cache[path] {
             return cached
         }
-        let img = NSWorkspace.shared.icon(forFile: path)
-        if cache.count > 400 {
+        let img = downsized(NSWorkspace.shared.icon(forFile: path))
+        if cache.count >= maximumCachedIcons {
             cache.removeAll(keepingCapacity: true)
         }
         cache[path] = img
         return img
+    }
+
+    /// 列表和积木只显示 14–20pt，而 NSWorkspace 原图常带 512/1024px 表示。
+    /// 缓存前先栅格化为 48px，避免浏览大目录时几百张全尺寸图标占用数百 MB。
+    private static func downsized(_ source: NSImage) -> NSImage {
+        let result = NSImage(size: iconSize)
+        result.lockFocus()
+        NSGraphicsContext.current?.imageInterpolation = .high
+        source.draw(
+            in: NSRect(origin: .zero, size: iconSize),
+            from: NSRect(origin: .zero, size: source.size),
+            operation: .copy,
+            fraction: 1
+        )
+        result.unlockFocus()
+        result.isTemplate = source.isTemplate
+        return result
     }
 }
 

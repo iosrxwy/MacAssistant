@@ -569,7 +569,7 @@
 "memoryview.runPurge" = "執行 purge…";
 "memoryview.processes" = "當前使用者程序";
 "memoryview.processes.total" = "程序佔用合計 %@（不等於系統已用）";
-"memoryview.search" = "搜尋應用名、視窗備註或 PID";
+"memoryview.search" = "搜尋 App 名稱、歸屬軟體或 PID";
 "memoryview.search.accessibility" = "搜尋程序";
 "memoryview.quit" = "結束";
 "memoryview.quit.hint" = "先傳送 SIGTERM";
@@ -607,7 +607,7 @@
 "memoryview.column.memory" = "記憶體";
 "memoryview.column.cpu.help" = "佔滿一個核心是 100%，多核可以超過 100%";
 "memoryview.group" = "按應用";
-"memoryview.group.help" = "把同一個應用的主程序和輔助程序收成一行";
+"memoryview.group.help" = "把同一個 App 的主程序、輔助程序與它啟動的命令列工具（如 node）收成一行，合計佔用";
 "memoryview.group.count" = "%d 個程序";
 "memoryview.new" = "新出現";
 "memoryview.detail" = "詳情";
@@ -623,6 +623,9 @@
 "memoryview.detail.path" = "路徑";
 "memoryview.detail.command" = "命令列";
 "memoryview.detail.user" = "使用者";
+"memoryview.detail.owningApp" = "來源應用";
+"memoryview.detail.attribution" = "歸屬軟體";
+"memoryview.attribution.launchedBy" = "由 %@ 啟動";
 "memoryview.detail.parent" = "父程序";
 "memoryview.detail.started" = "啟動時間";
 "memoryview.detail.signature" = "簽名";

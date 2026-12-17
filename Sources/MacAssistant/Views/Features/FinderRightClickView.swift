@@ -449,11 +449,6 @@ struct FinderRightClickView: View {
         let icon: PreviewIconKind
         let hasSubmenu: Bool
         let highlight: Bool
-        var isSeparator: Bool = false
-
-        static func separator(_ id: String) -> PreviewRow {
-            PreviewRow(id: id, title: "", icon: .symbol("minus", .clear), hasSubmenu: false, highlight: false, isSeparator: true)
-        }
     }
 
     private struct PreviewMenuModel {
@@ -491,11 +486,7 @@ struct FinderRightClickView: View {
 
         return VStack(alignment: .leading, spacing: elevated ? 2 : 1.5) {
             ForEach(rows, id: \.id) { row in
-                if row.isSeparator {
-                    Divider().opacity(0.35).padding(.vertical, 3).padding(.horizontal, 6)
-                } else {
-                    previewRowView(row)
-                }
+                previewRowView(row)
             }
         }
         .padding(7)
@@ -791,15 +782,9 @@ struct FinderRightClickView: View {
                 for act in contextual {
                     rows.append(contentsOf: previewRows(for: act, expanded: true))
                 }
-                let contextualCount = rows.count
-                var regularRows: [PreviewRow] = []
                 for act in regular {
-                    regularRows.append(contentsOf: previewRows(for: act, expanded: false))
+                    rows.append(contentsOf: previewRows(for: act, expanded: false))
                 }
-                if contextualCount > 0 && !regularRows.isEmpty {
-                    rows.append(.separator("sep.hoist"))
-                }
-                rows.append(contentsOf: regularRows)
             } else {
                 for act in actions {
                     rows.append(contentsOf: previewRows(for: act, expanded: expand && act.isContextualFileTool))
@@ -817,7 +802,7 @@ struct FinderRightClickView: View {
 
         func highlightFirst(_ rows: [PreviewRow]) -> [PreviewRow] {
             var copy = rows
-            if let idx = copy.firstIndex(where: { !$0.isSeparator }) {
+            if let idx = copy.indices.first {
                 let r = copy[idx]
                 copy[idx] = PreviewRow(id: r.id, title: r.title, icon: r.icon, hasSubmenu: r.hasSubmenu, highlight: true)
             }

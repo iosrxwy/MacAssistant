@@ -65,6 +65,13 @@ public struct ProcessInspection: Identifiable, Sendable {
     public let userName: String
     public let parentPID: Int32
     public let parentName: String?
+    /// 从直接父进程向上的完整来源链（最近的在最前），用于说明是谁把它拉起来的。
+    public let ancestors: [ProcessAncestor]
+    /// 命令行工具的归属软件；普通 App 为空。
+    public let attribution: ProcessAttribution?
+    /// 来源 App（沿父进程链找到的 .app 进程），如 Orca、WorkBuddy AI。
+    public let owningAppName: String?
+    public let owningAppPID: Int32?
     public let startTime: Date?
     public let executablePath: String
     public let commandLine: String
@@ -82,6 +89,10 @@ public struct ProcessInspection: Identifiable, Sendable {
         userName: String,
         parentPID: Int32,
         parentName: String?,
+        ancestors: [ProcessAncestor] = [],
+        attribution: ProcessAttribution? = nil,
+        owningAppName: String? = nil,
+        owningAppPID: Int32? = nil,
         startTime: Date?,
         executablePath: String,
         commandLine: String,
@@ -95,6 +106,10 @@ public struct ProcessInspection: Identifiable, Sendable {
         self.userName = userName
         self.parentPID = parentPID
         self.parentName = parentName
+        self.ancestors = ancestors
+        self.attribution = attribution
+        self.owningAppName = owningAppName
+        self.owningAppPID = owningAppPID
         self.startTime = startTime
         self.executablePath = executablePath
         self.commandLine = commandLine
@@ -147,6 +162,12 @@ public enum ProcessInspectionService {
         let arguments = ProcessArguments.read(pid: process.pid) ?? []
         let command = ProcessArguments.commandLine(arguments)
         let parentName = processes.first { $0.pid == process.parentPID }?.displayName
+        let attribution = process.attribution ?? ProcessAttributionResolver.resolve(
+            executablePath: process.executablePath,
+            executableName: process.name,
+            arguments: arguments
+        )
+        let owningApp = ProcessLineage.owningApplication(for: process, among: processes)
         let files = openFiles(pid: process.pid)
         return ProcessInspection(
             pid: process.pid,
@@ -154,6 +175,10 @@ public enum ProcessInspectionService {
             userName: userName(for: process.userID),
             parentPID: process.parentPID,
             parentName: parentName,
+            ancestors: ProcessLineage.ancestors(of: process, among: processes),
+            attribution: attribution,
+            owningAppName: owningApp?.displayName,
+            owningAppPID: owningApp?.pid,
             startTime: process.startTime,
             executablePath: process.executablePath,
             commandLine: command.isEmpty ? process.executablePath : command,

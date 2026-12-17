@@ -107,11 +107,14 @@ final class DuoQuickActions: ObservableObject {
         scanDerivedData()
     }
 
-    func refreshPassive(onBattery: Bool) {
+    /// 面板收起时只做低成本的唤醒到期检查，不再每 2 秒读 WiFi / 挂载卷 / 系统偏好。
+    func refreshPassive(onBattery: Bool, includeToggles: Bool = false) {
         if awake, let awakeDeadline, awakeDeadline <= Date() {
             releaseAwake()
         }
-        refreshToggles()
+        if includeToggles {
+            refreshToggles()
+        }
         if Date().timeIntervalSince(lastEnergyRead) > 15 {
             readEnergy(onBattery: onBattery)
         }

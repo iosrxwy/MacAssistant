@@ -87,11 +87,13 @@ public enum ProcessListSort: String, Sendable, Equatable {
 public struct ProcessAppGroup: Identifiable, Hashable, Sendable {
     public let id: String
     public let bundlePath: String?
+    /// 组名：有 App 归属时是 App 名（如 Orca），否则是归属软件名或进程名。
+    public let title: String
+    /// 来源 App 主进程，用于组图标与「置于前台」。
+    public let appProcess: ProcessMemoryInfo?
     public let processes: [ProcessMemoryInfo]
 
-    public var displayName: String {
-        processes.first?.displayName ?? ""
-    }
+    public var displayName: String { title }
 
     public var memoryBytes: UInt64 {
         processes.reduce(0) { $0 + $1.memoryBytes }
@@ -108,9 +110,9 @@ public struct ProcessAppGroup: Identifiable, Hashable, Sendable {
         !processes.isEmpty && processes.allSatisfy(\.isStopped)
     }
 
-    /// 点组头时操作主进程。没有主进程就用组里的第一个。
+    /// 点组头时操作来源 App 主进程；没有 App 归属就用组里的第一个。
     public var primaryProcess: ProcessMemoryInfo? {
-        processes.first(where: MemoryService.isApplicationMainProcess) ?? processes.first
+        appProcess ?? processes.first(where: MemoryService.isApplicationMainProcess) ?? processes.first
     }
 }
 
@@ -119,22 +121,106 @@ public enum ProcessListOrganizer {
         processes.sorted { isBefore($0, $1, sort: sort) }
     }
 
-    /// 有外层 .app 的收成一组；没有的各自成行。组内和组间用同一个排序。
+    /// 分组键：按「来源 App」收组，App 启动的 node / grok 等命令行子进程也归到该 App 下；
+    /// 没有 App 归属的再按归属软件收组；都没有才各自成行。
+    public static func groupKey(for process: ProcessMemoryInfo, among processes: [ProcessMemoryInfo]) -> String {
+        let byPID = Dictionary(processes.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        return groupKey(for: process, byPID: byPID, allProcesses: processes)
+    }
+
+    public static func groupKey(
+        for process: ProcessMemoryInfo,
+        byPID: [Int32: ProcessMemoryInfo],
+        allProcesses: [ProcessMemoryInfo]
+    ) -> String {
+        groupKey(
+            for: process,
+            owningApp: ProcessLineage.owningApplication(for: process, byPID: byPID, allProcesses: allProcesses)
+        )
+    }
+
+    static func groupKey(for process: ProcessMemoryInfo, owningApp: ProcessMemoryInfo?) -> String {
+        if let bundle = owningApp?.applicationBundlePath { return bundle }
+        if let bundle = process.applicationBundlePath { return bundle }
+        if let bundle = process.attribution?.appBundlePath { return bundle }
+        if let owner = process.attribution?.owner, !owner.isEmpty { return "owner:\(owner)" }
+        return "pid:\(process.pid)"
+    }
+
+    /// 同一来源 App（含其启动的命令行子进程）收成一组；无 App 归属的按归属软件收组；其余各自成行。
     public static func groups(from processes: [ProcessMemoryInfo], sort: ProcessListSort) -> [ProcessAppGroup] {
+        let byPID = Dictionary(processes.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        // 无父进程链可追溯、但归属软件名恰好等于某个 App 名（例如被 launchd 接管的 WorkBuddy MCP node），
+        // 合并进同名 App 组，避免列表里出现两个同名分组。
+        var appTitles: [String: String] = [:]
+        for process in processes {
+            if let bundle = process.applicationBundlePath, appTitles[bundle] == nil {
+                appTitles[bundle] = process.displayName
+            }
+        }
+        var bundleByTitle: [String: String] = [:]
+        for (bundle, title) in appTitles where !title.isEmpty {
+            if bundleByTitle[title.lowercased()] == nil { bundleByTitle[title.lowercased()] = bundle }
+        }
+        // 归属软件对应已安装 App 但 App 本身没在运行时，用归属名作为组标题。
+        var attributionTitles: [String: String] = [:]
+        for process in processes {
+            guard let attribution = process.attribution,
+                  let bundle = attribution.appBundlePath,
+                  appTitles[bundle] == nil,
+                  attributionTitles[bundle] == nil else { continue }
+            attributionTitles[bundle] = attribution.owner
+        }
         var buckets: [String: [ProcessMemoryInfo]] = [:]
         var order: [String] = []
+        var appsByKey: [String: ProcessMemoryInfo] = [:]
         for process in processes {
-            let key = process.applicationBundlePath ?? "pid:\(process.pid)"
+            let owningApp = ProcessLineage.owningApplication(
+                for: process,
+                byPID: byPID,
+                allProcesses: processes
+            )
+            var key = groupKey(for: process, owningApp: owningApp)
+            if key.hasPrefix("owner:"), let owner = process.attribution?.owner,
+               let bundle = bundleByTitle[owner.lowercased()] {
+                key = bundle
+            }
             if buckets[key] == nil {
                 order.append(key)
+            }
+            if appsByKey[key] == nil, let app = owningApp, let bundle = app.applicationBundlePath, key == bundle {
+                appsByKey[key] = app
             }
             buckets[key, default: []].append(process)
         }
         let grouped = order.compactMap { key -> ProcessAppGroup? in
             guard let members = buckets[key], !members.isEmpty else { return nil }
+            let app = appsByKey[key]
+            let title: String
+            if let app {
+                title = app.displayName
+            } else if let appTitle = appTitles[key] {
+                title = appTitle
+            } else if let attributionTitle = attributionTitles[key] {
+                title = attributionTitle
+            } else if key.hasPrefix("owner:"), let owner = members.first?.attribution?.owner {
+                title = owner
+            } else {
+                title = members.first?.displayName ?? ""
+            }
+            let bundlePath: String?
+            if let app {
+                bundlePath = app.applicationBundlePath
+            } else if appTitles[key] != nil || attributionTitles[key] != nil {
+                bundlePath = key
+            } else {
+                bundlePath = members[0].applicationBundlePath
+            }
             return ProcessAppGroup(
                 id: key,
-                bundlePath: members[0].applicationBundlePath,
+                bundlePath: bundlePath,
+                title: title,
+                appProcess: app,
                 processes: sorted(members, by: sort)
             )
         }

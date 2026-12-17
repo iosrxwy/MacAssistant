@@ -569,7 +569,7 @@
 "memoryview.runPurge" = "Запустить purge…";
 "memoryview.processes" = "Процессы текущего пользователя";
 "memoryview.processes.total" = "След процессов %@ (это не «использовано системой»)";
-"memoryview.search" = "Поиск по приложению, заметке окна или PID";
+"memoryview.search" = "Поиск по приложению, программе или PID";
 "memoryview.search.accessibility" = "Поиск процессов";
 "memoryview.quit" = "Завершить";
 "memoryview.quit.hint" = "Сначала отправляет SIGTERM";
@@ -607,7 +607,7 @@
 "memoryview.column.memory" = "Память";
 "memoryview.column.cpu.help" = "100% — одно ядро занято полностью. При нескольких ядрах значение может быть больше 100%";
 "memoryview.group" = "По приложению";
-"memoryview.group.help" = "Сворачивает основной процесс приложения и его помощников в одну строку";
+"memoryview.group.help" = "Сворачивает основной процесс приложения, его помощников и запущенные им CLI-инструменты (например, node) в одну строку с общим объёмом";
 "memoryview.group.count" = "%d процессов";
 "memoryview.new" = "Новый";
 "memoryview.detail" = "Подробности";
@@ -623,6 +623,9 @@
 "memoryview.detail.path" = "Путь";
 "memoryview.detail.command" = "Командная строка";
 "memoryview.detail.user" = "Пользователь";
+"memoryview.detail.owningApp" = "Исходное приложение";
+"memoryview.detail.attribution" = "Программа";
+"memoryview.attribution.launchedBy" = "Запущено: %@";
 "memoryview.detail.parent" = "Родитель";
 "memoryview.detail.started" = "Время запуска";
 "memoryview.detail.signature" = "Подпись";

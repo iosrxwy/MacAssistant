@@ -176,6 +176,26 @@
 "memory.purge.title" = "Очистить файловый кэш (purge)";
 "memory.purge.explanation" = "Только для холодного кэша при разработке и бенчмарках. Обычно не освобождает анонимную память приложений, последующее чтение файлов может быть медленнее и ускорения не гарантирует.";
 "memory.process.self" = "сам Mac Assistant";
+"memory.service.metal" = "Системная служба: компиляция шейдеров Metal";
+"memory.service.attributedString" = "Системная служба: отрисовка форматированного текста";
+"memory.service.spotlight" = "Системная служба: индексация файлов Spotlight";
+"memory.service.credentialAutofill" = "Системная служба: автозаполнение паролей и ключей доступа";
+"memory.service.webContent" = "Системная служба: отрисовка веб-содержимого (WebKit)";
+"memory.service.webNetworking" = "Системная служба: веб-запросы (WebKit)";
+"memory.service.webGPU" = "Системная служба: веб-графика (WebKit)";
+"memory.service.openSavePanel" = "Системная служба: диалоги открытия и сохранения";
+"memory.service.appKitControls" = "Системная служба: отрисовка системных элементов (AppKit)";
+"memory.service.videoDecoder" = "Системная служба: декодирование видео (VideoToolbox)";
+"memory.service.iCloud" = "Системная служба: синхронизация iCloud";
+"memory.service.helpIndex" = "Системная служба: индексация справки";
+"memory.service.reminders" = "Системная служба: синхронизация напоминаний";
+"memory.service.biome" = "Системная служба: синхронизация интеллектуальных подсказок";
+"memory.service.mdm" = "Системная служба: управление устройством (MDM)";
+"memory.service.urlSession" = "Системная служба: фоновые сетевые загрузки";
+"memory.service.sharing" = "Системная служба: AirDrop и общий доступ";
+"memory.service.privacy" = "Системная служба: разрешения конфиденциальности";
+"memory.service.safariSupport" = "Системная служба: поддержка платформы Safari";
+"memory.service.generic" = "Системная служба: %@";
 
 /* App repair */
 "repair.resign.preview.layered" = "Подписать вложенные Mach-O и пакеты изнутри наружу";

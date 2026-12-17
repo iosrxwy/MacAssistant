@@ -569,7 +569,7 @@
 "memoryview.runPurge" = "Ejecutar purge…";
 "memoryview.processes" = "Procesos del usuario actual";
 "memoryview.processes.total" = "Huellas de proceso %@ (no es lo usado por el sistema)";
-"memoryview.search" = "Buscar por app, nota de ventana o PID";
+"memoryview.search" = "Buscar por app, software o PID";
 "memoryview.search.accessibility" = "Buscar procesos";
 "memoryview.quit" = "Salir";
 "memoryview.quit.hint" = "Envía SIGTERM primero";
@@ -607,7 +607,7 @@
 "memoryview.column.memory" = "Memoria";
 "memoryview.column.cpu.help" = "100% es un núcleo ocupado por completo. Puede superar el 100% si hay varios núcleos ocupados";
 "memoryview.group" = "Por app";
-"memoryview.group.help" = "Agrupa el proceso principal de una app y sus procesos auxiliares en una fila";
+"memoryview.group.help" = "Agrupa el proceso principal de una app, sus auxiliares y las herramientas CLI que inició (como node) en una fila con el uso combinado";
 "memoryview.group.count" = "%d procesos";
 "memoryview.new" = "Nuevo";
 "memoryview.detail" = "Detalles";
@@ -623,6 +623,9 @@
 "memoryview.detail.path" = "Ruta";
 "memoryview.detail.command" = "Línea de comandos";
 "memoryview.detail.user" = "Usuario";
+"memoryview.detail.owningApp" = "App de origen";
+"memoryview.detail.attribution" = "Software";
+"memoryview.attribution.launchedBy" = "Iniciado por %@";
 "memoryview.detail.parent" = "Proceso padre";
 "memoryview.detail.started" = "Hora de inicio";
 "memoryview.detail.signature" = "Firma";

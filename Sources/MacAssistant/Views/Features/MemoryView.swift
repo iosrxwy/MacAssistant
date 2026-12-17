@@ -6,6 +6,7 @@ struct MemoryView: View {
     @StateObject private var iconProvider = ProcessIconProvider()
     @State private var snapshot: MemorySnapshot?
     @State private var processes: [ProcessMemoryInfo] = []
+    @State private var processByPID: [Int32: ProcessMemoryInfo] = [:]
     @State private var selectedID: String?
     @State private var query = ""
     @State private var sort: ProcessListSort = .memory
@@ -28,21 +29,65 @@ struct MemoryView: View {
     @State private var loadGeneration = 0
     @State private var isLoading = false
     @State private var terminateRefreshTask: Task<Void, Never>?
+    @State private var dataVersion = 0
+    @State private var derivedCache = MemoryListDerivedCache()
 
-    private var filteredProcesses: [ProcessMemoryInfo] {
-        processes.filter { $0.matches(query) }
-    }
+    private var filteredProcesses: [ProcessMemoryInfo] { derived().filteredProcesses }
 
-    private var selectedProcess: ProcessMemoryInfo? {
-        process(for: selectedID, among: processes)
-    }
+    private var selectedProcess: ProcessMemoryInfo? { derived().selectedProcess }
 
     private var searching: Bool {
         !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private var totalMemory: UInt64 {
-        filteredProcesses.reduce(0) { $0 + $1.memoryBytes }
+    private var totalMemory: UInt64 { derived().totalMemory }
+
+    /// 过滤、分组、选中项只在数据或交互状态变化时算一次；
+    /// SwiftUI 单次 body 求值会多次读取这些值，避免重复分组和重复追溯父链。
+    private func derived() -> MemoryListDerived {
+        if let cached = derivedCache.value(
+            version: dataVersion,
+            query: query,
+            sort: sort,
+            grouped: grouped,
+            expandedGroups: expandedGroups,
+            selectedID: selectedID
+        ) {
+            return cached
+        }
+        let filtered = computeFilteredProcesses()
+        let entries = computeListEntries(filtered)
+        let value = MemoryListDerived(
+            filteredProcesses: filtered,
+            totalMemory: filtered.reduce(0) { $0 + $1.memoryBytes },
+            entries: entries,
+            selectedProcess: process(for: selectedID, among: processes)
+        )
+        derivedCache.store(
+            value,
+            version: dataVersion,
+            query: query,
+            sort: sort,
+            grouped: grouped,
+            expandedGroups: expandedGroups,
+            selectedID: selectedID
+        )
+        return value
+    }
+
+    private func computeFilteredProcesses() -> [ProcessMemoryInfo] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return processes }
+        return processes.filter { process in
+            if process.matches(needle) { return true }
+            // 搜 App 名时，把该 App 启动的 node / grok 等命令行子进程也一并筛出来。
+            guard let app = ProcessLineage.owningApplication(
+                for: process,
+                byPID: processByPID,
+                allProcesses: processes
+            ) else { return false }
+            return app.displayName.localizedCaseInsensitiveContains(needle)
+        }
     }
 
     var body: some View {
@@ -257,7 +302,7 @@ struct MemoryView: View {
                     .padding(.vertical, 6)
 
                 List(selection: $selectedID) {
-                    ForEach(listEntries) { entry in
+                    ForEach(derived().entries) { entry in
                         listRow(entry)
                             .tag(entry.id)
                             .sceneListRowFill()
@@ -372,6 +417,9 @@ struct MemoryView: View {
 
     private func rowIcon(_ entry: ProcessListEntry) -> NSImage {
         if let process = entry.iconProcess {
+            if process.applicationBundlePath == nil, process.attribution?.kind == .systemService {
+                return iconProvider.systemServiceIcon(for: process)
+            }
             return iconProvider.icon(for: process)
         }
         return NSImage(systemSymbolName: "app", accessibilityDescription: L("memoryview.icon.app"))
@@ -401,7 +449,8 @@ struct MemoryView: View {
                 cpuPercent: entry.cpuPercent,
                 memoryBytes: entry.memoryBytes,
                 physicalMemory: snapshot?.physical ?? 0,
-                icon: rowIcon(entry)
+                icon: rowIcon(entry),
+                ownerBadge: entry.ownerBadge
             )
         }
         .padding(.vertical, 3)
@@ -453,6 +502,11 @@ struct MemoryView: View {
         }
         if processes != newProcesses {
             processes = newProcesses
+            processByPID = Dictionary(
+                newProcesses.map { ($0.pid, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            dataVersion &+= 1
         }
         if process(for: selectedID, among: processes) == nil {
             selectedID = nil
@@ -596,8 +650,7 @@ struct MemoryView: View {
         }
     }
 
-    private var listEntries: [ProcessListEntry] {
-        let filtered = filteredProcesses
+    private func computeListEntries(_ filtered: [ProcessMemoryInfo]) -> [ProcessListEntry] {
         if grouped {
             return ProcessListOrganizer.groups(from: filtered, sort: sort).flatMap { group in
                 var rows = [groupEntry(group)]
@@ -625,34 +678,74 @@ struct MemoryView: View {
             memoryBytes: group.memoryBytes,
             iconProcess: iconProcess,
             group: group,
-            depth: 0
+            depth: 0,
+            ownerBadge: nil
         )
     }
 
     private func processEntry(_ process: ProcessMemoryInfo, depth: Int) -> ProcessListEntry {
-        ProcessListEntry(
+        let owningApp = ProcessLineage.owningApplication(
+            for: process,
+            byPID: processByPID,
+            allProcesses: processes
+        )
+        // 不在应用组里的命令行子进程，用带 App 图标的小徽标明确标出「由哪个 App 启动」；
+        // 没有启动者但有归属 App（如 agy → Antigravity）时，用归属 App 的图标和名称作徽标。
+        let badge: ProcessOwnerBadge?
+        if depth == 0, let app = owningApp, app.pid != process.pid {
+            badge = ProcessOwnerBadge(name: app.displayName, icon: iconProvider.icon(for: app))
+        } else if depth == 0,
+                  let attribution = process.attribution,
+                  attribution.kind == .cli,
+                  let bundle = attribution.appBundlePath,
+                  bundle != process.applicationBundlePath {
+            badge = ProcessOwnerBadge(name: attribution.owner, icon: iconProvider.bundleIcon(for: bundle))
+        } else {
+            badge = nil
+        }
+        return ProcessListEntry(
             id: "p:\(process.pid)",
             title: process.displayName,
-            subtitle: processSubtitle(process),
+            subtitle: processSubtitle(process, badgeName: badge?.name),
             stopped: process.isStopped,
             fresh: isFresh(process.pid),
             cpuPercent: process.cpuPercent,
             memoryBytes: process.memoryBytes,
             iconProcess: process,
             group: nil,
-            depth: depth
+            depth: depth,
+            ownerBadge: badge
         )
     }
 
-    private func processSubtitle(_ process: ProcessMemoryInfo) -> String {
+    private func processSubtitle(_ process: ProcessMemoryInfo, badgeName: String? = nil) -> String {
         let pid = "PID \(process.pid)"
+        var parts: [String] = []
+        // 归属软件：node → rea-agents / Claude Code 等；来源 App 由标题行徽标或分组头表达。
+        if let attribution = process.attribution {
+            // 徽标已经显示同一个 App 名称时不再重复。
+            if attribution.owner.caseInsensitiveCompare(badgeName ?? "") != .orderedSame {
+                parts.append(attribution.owner)
+            }
+        } else if ProcessLineage.owningApplication(for: process, byPID: processByPID, allProcesses: processes) == nil,
+                  let launcher = ProcessLineage.launcher(for: process, byPID: processByPID) {
+            let launcherName = launcher.attribution?.owner ?? launcher.displayName
+            if launcherName != process.displayName {
+                parts.append(L("memoryview.attribution.launchedBy", launcherName))
+            }
+        }
         if let remark = process.remark, !remark.isEmpty {
-            return "\(remark) · \(pid)"
+            parts.append(remark)
+        } else if parts.isEmpty,
+                  process.displayName.compare(process.name, options: [.caseInsensitive, .diacriticInsensitive]) != .orderedSame {
+            parts.append(process.name)
+        } else if parts.isEmpty,
+                  process.applicationBundlePath != nil,
+                  MemoryService.isApplicationMainProcess(process) {
+            parts.append(L("memoryview.icon.app"))
         }
-        if process.displayName.compare(process.name, options: [.caseInsensitive, .diacriticInsensitive]) != .orderedSame {
-            return "\(process.name) · \(pid)"
-        }
-        return pid
+        parts.append(pid)
+        return parts.joined(separator: " · ")
     }
 
     private func isExpanded(_ group: ProcessAppGroup) -> Bool {
@@ -674,7 +767,14 @@ struct MemoryView: View {
         }
         guard selection.hasPrefix("g:") else { return nil }
         let groupID = String(selection.dropFirst(2))
-        let members = processes.filter { ($0.applicationBundlePath ?? "pid:\($0.pid)") == groupID }
+        let members = processes.filter {
+            ProcessListOrganizer.groupKey(for: $0, byPID: processByPID, allProcesses: processes) == groupID
+        }
+        if let app = members.first(where: {
+            $0.applicationBundlePath == groupID && MemoryService.isApplicationMainProcess($0)
+        }) {
+            return app
+        }
         return members.first(where: MemoryService.isApplicationMainProcess) ?? members.first
     }
 
@@ -775,6 +875,64 @@ struct MemoryView: View {
     }
 }
 
+private struct ProcessOwnerBadge {
+    let name: String
+    let icon: NSImage
+}
+
+private struct MemoryListDerived {
+    let filteredProcesses: [ProcessMemoryInfo]
+    let totalMemory: UInt64
+    let entries: [ProcessListEntry]
+    let selectedProcess: ProcessMemoryInfo?
+}
+
+/// 缓存列表派生结果。命中判断只比较版本号与少量交互状态，O(1)。
+private final class MemoryListDerivedCache {
+    private var version = -1
+    private var query = ""
+    private var sort: ProcessListSort = .memory
+    private var grouped = true
+    private var expandedGroups: Set<String> = []
+    private var selectedID: String?
+    private var stored: MemoryListDerived?
+
+    func value(
+        version: Int,
+        query: String,
+        sort: ProcessListSort,
+        grouped: Bool,
+        expandedGroups: Set<String>,
+        selectedID: String?
+    ) -> MemoryListDerived? {
+        guard version == self.version,
+              query == self.query,
+              sort == self.sort,
+              grouped == self.grouped,
+              expandedGroups == self.expandedGroups,
+              selectedID == self.selectedID else { return nil }
+        return stored
+    }
+
+    func store(
+        _ value: MemoryListDerived,
+        version: Int,
+        query: String,
+        sort: ProcessListSort,
+        grouped: Bool,
+        expandedGroups: Set<String>,
+        selectedID: String?
+    ) {
+        self.version = version
+        self.query = query
+        self.sort = sort
+        self.grouped = grouped
+        self.expandedGroups = expandedGroups
+        self.selectedID = selectedID
+        stored = value
+    }
+}
+
 private struct ProcessListEntry: Identifiable {
     let id: String
     let title: String
@@ -786,6 +944,8 @@ private struct ProcessListEntry: Identifiable {
     let iconProcess: ProcessMemoryInfo?
     let group: ProcessAppGroup?
     let depth: Int
+    /// 未归组时展示「由哪个 App 启动」的小徽标（App 图标 + 名称）。
+    let ownerBadge: ProcessOwnerBadge?
 }
 
 private struct ProcessMemoryRow: View {
@@ -797,6 +957,7 @@ private struct ProcessMemoryRow: View {
     let memoryBytes: UInt64
     let physicalMemory: UInt64
     let icon: NSImage
+    let ownerBadge: ProcessOwnerBadge?
 
     var body: some View {
         HStack(spacing: 10) {
@@ -808,6 +969,9 @@ private struct ProcessMemoryRow: View {
                 HStack(spacing: 6) {
                     Text(title)
                         .lineLimit(1)
+                    if let ownerBadge {
+                        ownerBadgeView(ownerBadge)
+                    }
                     if stopped {
                         badge(L("memoryview.frozen"), color: .orange)
                     }
@@ -850,6 +1014,9 @@ private struct ProcessMemoryRow: View {
 
     private var accessibilityText: String {
         var spoken = subtitle.isEmpty ? title : "\(title)，\(subtitle)"
+        if let ownerBadge {
+            spoken += "，\(L("memoryview.attribution.launchedBy", ownerBadge.name))"
+        }
         if stopped {
             spoken += "，\(L("memoryview.frozen"))"
         }
@@ -869,6 +1036,27 @@ private struct ProcessMemoryRow: View {
             spoken,
             MemoryService.formatBytes(memoryBytes)
         )
+    }
+
+    private func ownerBadgeView(_ badge: ProcessOwnerBadge) -> some View {
+        HStack(spacing: 3) {
+            Image(nsImage: badge.icon)
+                .resizable()
+                .frame(width: 14, height: 14)
+            Text(badge.name)
+                .lineLimit(1)
+        }
+        .font(.caption2.weight(.medium))
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 5)
+        .padding(.vertical, 1)
+        .insetSurfaceBackground(
+            Capsule(),
+            legacyFill: Color.secondary.opacity(0.14),
+            glassFill: AnyShapeStyle(Color.secondary.opacity(0.18)),
+            stroke: Color.secondary.opacity(0.26)
+        )
+        .accessibilityLabel(L("memoryview.attribution.launchedBy", badge.name))
     }
 
     private func badge(_ text: String, color: Color) -> some View {
@@ -925,10 +1113,24 @@ private struct ProcessDetailSheet: View {
     private var detailGrid: some View {
         Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
             gridRow(L("memoryview.detail.user"), inspection.userName)
+            gridRow(L("memoryview.detail.owningApp"), owningAppText)
+            gridRow(L("memoryview.detail.attribution"), attributionText)
             gridRow(L("memoryview.detail.parent"), parentText)
             gridRow(L("memoryview.detail.started"), startText)
             gridRow(L("memoryview.detail.path"), inspection.executablePath)
         }
+    }
+
+    private var owningAppText: String {
+        guard let name = inspection.owningAppName, !name.isEmpty else { return L("memoryview.detail.none") }
+        if let pid = inspection.owningAppPID { return "\(name) · PID \(pid)" }
+        return name
+    }
+
+    private var attributionText: String {
+        guard let attribution = inspection.attribution else { return L("memoryview.detail.none") }
+        guard let detail = attribution.detail, !detail.isEmpty else { return attribution.owner }
+        return "\(attribution.owner) · \(detail)"
     }
 
     private var commandSection: some View {
@@ -996,6 +1198,11 @@ private struct ProcessDetailSheet: View {
     }
 
     private var parentText: String {
+        if !inspection.ancestors.isEmpty {
+            return inspection.ancestors
+                .map { "\($0.name) · PID \($0.pid)" }
+                .joined(separator: " ← ")
+        }
         guard inspection.parentPID > 1 else { return L("memoryview.detail.none") }
         if let parentName = inspection.parentName, !parentName.isEmpty {
             return "\(parentName) · PID \(inspection.parentPID)"
@@ -1097,12 +1304,208 @@ private struct PendingSignal: Identifiable {
 @MainActor
 private final class ProcessIconProvider: ObservableObject {
     private var cache: [ProcessIconCacheKey: NSImage] = [:]
+    private var iconByPID: [Int32: NSImage] = [:]
+    private var bundleIconCache: [String: NSImage] = [:]
+    private var serviceIconCache: [String: NSImage] = [:]
     private let maximumCachedIcons = 96
     private let iconSize = NSSize(width: 32, height: 32)
+    private lazy var appFallbackIcon: NSImage = semanticFallback(hasApplicationBundle: true)
+    private lazy var processFallbackIcon: NSImage = semanticFallback(hasApplicationBundle: false)
+
+    func bundleIcon(for bundlePath: String) -> NSImage {
+        if let cached = bundleIconCache[bundlePath] {
+            return cached
+        }
+        let image = downsizedIcon(NSWorkspace.shared.icon(forFile: bundlePath))
+        if bundleIconCache.count >= 64 {
+            bundleIconCache.removeAll(keepingCapacity: true)
+        }
+        bundleIconCache[bundlePath] = image
+        return image
+    }
+
+    /// 系统服务不再用统一的黑色齿轮：按服务类型选语义符号，画成带柔和渐变底色的圆角图标。
+    func systemServiceIcon(for process: ProcessMemoryInfo) -> NSImage {
+        let raw = (process.attribution?.detail ?? process.name).lowercased()
+        let styleKey = Self.serviceStyles[raw] != nil ? raw : "generic"
+        if let cached = serviceIconCache[styleKey] {
+            return cached
+        }
+        let style = Self.serviceStyles[styleKey] ?? Self.genericServiceStyle
+        let image = makeServiceIcon(
+            style: style,
+            description: process.attribution?.owner ?? process.name
+        )
+        serviceIconCache[styleKey] = image
+        return image
+    }
+
+    private struct ServiceIconStyle {
+        let symbol: String
+        let top: NSColor
+        let bottom: NSColor
+    }
+
+    private static let genericServiceStyle = ServiceIconStyle(
+        symbol: "wrench.and.screwdriver.fill",
+        top: NSColor(srgbRed: 0.66, green: 0.71, blue: 0.79, alpha: 1),
+        bottom: NSColor(srgbRed: 0.45, green: 0.51, blue: 0.60, alpha: 1)
+    )
+
+    private static let serviceStyles: [String: ServiceIconStyle] = {
+        let purple = ServiceIconStyle(
+            symbol: "sparkles",
+            top: NSColor(srgbRed: 0.66, green: 0.55, blue: 0.99, alpha: 1),
+            bottom: NSColor(srgbRed: 0.45, green: 0.32, blue: 0.88, alpha: 1)
+        )
+        let indigo = ServiceIconStyle(
+            symbol: "magnifyingglass",
+            top: NSColor(srgbRed: 0.50, green: 0.60, blue: 0.99, alpha: 1),
+            bottom: NSColor(srgbRed: 0.30, green: 0.38, blue: 0.88, alpha: 1)
+        )
+        let blue = ServiceIconStyle(
+            symbol: "globe",
+            top: NSColor(srgbRed: 0.38, green: 0.68, blue: 1.0, alpha: 1),
+            bottom: NSColor(srgbRed: 0.14, green: 0.46, blue: 0.92, alpha: 1)
+        )
+        let teal = ServiceIconStyle(
+            symbol: "network",
+            top: NSColor(srgbRed: 0.24, green: 0.79, blue: 0.78, alpha: 1),
+            bottom: NSColor(srgbRed: 0.06, green: 0.58, blue: 0.64, alpha: 1)
+        )
+        let green = ServiceIconStyle(
+            symbol: "key.fill",
+            top: NSColor(srgbRed: 0.34, green: 0.80, blue: 0.50, alpha: 1),
+            bottom: NSColor(srgbRed: 0.10, green: 0.60, blue: 0.32, alpha: 1)
+        )
+        let orange = ServiceIconStyle(
+            symbol: "slider.horizontal.3",
+            top: NSColor(srgbRed: 1.0, green: 0.71, blue: 0.32, alpha: 1),
+            bottom: NSColor(srgbRed: 0.94, green: 0.48, blue: 0.12, alpha: 1)
+        )
+        let pink = ServiceIconStyle(
+            symbol: "film.fill",
+            top: NSColor(srgbRed: 0.98, green: 0.54, blue: 0.68, alpha: 1),
+            bottom: NSColor(srgbRed: 0.85, green: 0.28, blue: 0.48, alpha: 1)
+        )
+        let slate = ServiceIconStyle(
+            symbol: "building.2.fill",
+            top: NSColor(srgbRed: 0.62, green: 0.69, blue: 0.78, alpha: 1),
+            bottom: NSColor(srgbRed: 0.40, green: 0.47, blue: 0.58, alpha: 1)
+        )
+        func variant(_ base: ServiceIconStyle, symbol: String) -> ServiceIconStyle {
+            ServiceIconStyle(symbol: symbol, top: base.top, bottom: base.bottom)
+        }
+        let text = ServiceIconStyle(
+            symbol: "textformat",
+            top: NSColor(srgbRed: 0.46, green: 0.62, blue: 0.98, alpha: 1),
+            bottom: NSColor(srgbRed: 0.26, green: 0.40, blue: 0.86, alpha: 1)
+        )
+        let iCloud = variant(blue, symbol: "icloud.fill")
+        let folder = variant(blue, symbol: "folder.fill")
+        let question = variant(blue, symbol: "questionmark.circle.fill")
+        let safari = variant(blue, symbol: "safari.fill")
+        let upload = variant(blue, symbol: "square.and.arrow.up.fill")
+        let arrows = variant(blue, symbol: "arrow.up.arrow.down.circle.fill")
+        let checklist = variant(orange, symbol: "checklist")
+        let privacy = variant(slate, symbol: "hand.raised.fill")
+        let biome = variant(teal, symbol: "arrow.triangle.2.circlepath")
+        let gpu = variant(purple, symbol: "square.stack.3d.up.fill")
+        return [
+            "mtlcompilerservice": purple,
+            "nsattributedstringagent": text,
+            "mdworker_shared": indigo,
+            "mdworker": indigo,
+            "mds": indigo,
+            "mds_stores": indigo,
+            "mdimport": indigo,
+            "credentialproviderextensionhelper": green,
+            "com.apple.webkit.webcontent": blue,
+            "com.apple.webkit.networking": teal,
+            "com.apple.webkit.gpu": gpu,
+            "com.apple.appkit.xpc.openandsavepanelservice": folder,
+            "themewidgetcontrolviewservice": orange,
+            "vtdecoderxpcservice": pink,
+            "com.apple.icloudhelper": iCloud,
+            "cloudd": iCloud,
+            "helpd": question,
+            "remindd": checklist,
+            "biomesyncd": biome,
+            "mdmclient": slate,
+            "nsurlsessiond": arrows,
+            "sharingd": upload,
+            "tccd": privacy,
+            "com.apple.safariplatformsupport.helper": safari
+        ]
+    }()
+
+    private func makeServiceIcon(style: ServiceIconStyle, description: String) -> NSImage {
+        let side: CGFloat = 32
+        let scale: CGFloat = 2
+        let pixels = Int(side * scale)
+        let size = NSSize(width: side, height: side)
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixels,
+            pixelsHigh: pixels,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return NSImage(systemSymbolName: style.symbol, accessibilityDescription: description)
+                ?? NSImage(size: size)
+        }
+        rep.size = size
+        NSGraphicsContext.saveGraphicsState()
+        if let context = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.current = context
+            context.imageInterpolation = .high
+            // 系统 App 图标在画布内四周约留 8% 透明边距，这里用相同内缩让两者视觉尺寸一致。
+            let inset = NSRect(origin: .zero, size: size).insetBy(dx: 2.5, dy: 2.5)
+            let radius = inset.width * 0.24
+            let shape = NSBezierPath(roundedRect: inset, xRadius: radius, yRadius: radius)
+            NSGradient(starting: style.top, ending: style.bottom)?.draw(in: shape, angle: -90)
+            NSColor.white.withAlphaComponent(0.22).setStroke()
+            let highlight = NSBezierPath(
+                roundedRect: inset.insetBy(dx: 0.5, dy: 0.5),
+                xRadius: radius - 0.5,
+                yRadius: radius - 0.5
+            )
+            highlight.lineWidth = 0.9
+            highlight.stroke()
+            if let base = NSImage(systemSymbolName: style.symbol, accessibilityDescription: description) {
+                let configuration = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
+                    .applying(NSImage.SymbolConfiguration(paletteColors: [.white, style.bottom]))
+                let glyph = base.withSymbolConfiguration(configuration) ?? base
+                let glyphSize = glyph.size
+                let target = NSRect(
+                    x: (side - glyphSize.width) / 2,
+                    y: (side - glyphSize.height) / 2,
+                    width: glyphSize.width,
+                    height: glyphSize.height
+                )
+                glyph.draw(in: target, from: .zero, operation: .sourceOver, fraction: 0.96)
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        let image = NSImage(size: size)
+        image.addRepresentation(rep)
+        image.isTemplate = false
+        return image
+    }
 
     func icon(for process: ProcessMemoryInfo) -> NSImage {
+        // 列表每次刷新都会重画所有行，按 PID 直接命中，避免重复解析运行中 App 与 bundle 路径。
+        if let cached = iconByPID[process.pid] {
+            return cached
+        }
         let resolution = resolutionContext(for: process)
         if let cached = cache[resolution.key] {
+            iconByPID[process.pid] = cached
             return cached
         }
 
@@ -1118,7 +1521,7 @@ private final class ProcessIconProvider: ObservableObject {
             source = NSWorkspace.shared.icon(forFile: bundlePath)
         } else {
             // 通用符号无需按数百个 PID 缓存。
-            return semanticFallback(hasApplicationBundle: resolution.key.bundlePath != nil)
+            return resolution.key.bundlePath != nil ? appFallbackIcon : processFallbackIcon
         }
 
         let image = downsizedIcon(source)
@@ -1126,12 +1529,14 @@ private final class ProcessIconProvider: ObservableObject {
             cache.removeValue(forKey: oldest)
         }
         cache[resolution.key] = image
+        iconByPID[process.pid] = image
         return image
     }
 
     func retain(processes: [ProcessMemoryInfo]) {
-        let validKeys = Set(processes.map { resolutionContext(for: $0).key })
-        cache = cache.filter { validKeys.contains($0.key) }
+        // 只清理已退出 PID 的缓存；不再为每个进程重新解析一次图标上下文。
+        let pids = Set(processes.map(\.pid))
+        iconByPID = iconByPID.filter { pids.contains($0.key) }
     }
 
     private func resolutionContext(
@@ -1149,7 +1554,10 @@ private final class ProcessIconProvider: ObservableObject {
         let runningHostPath = runningBundlePath.flatMap {
             ProcessApplicationResolver.applicationBundlePath(forExecutablePath: $0)
         }
-        let bundlePath = executableBundles.first ?? runningHostPath ?? runningBundlePath
+        let bundlePath = executableBundles.first
+            ?? runningHostPath
+            ?? runningBundlePath
+            ?? process.attribution?.appBundlePath
         let nestedExecutable = executableBundles.count > 1
         let nestedRunningBundle = runningBundlePath != nil && runningBundlePath != bundlePath
         return (

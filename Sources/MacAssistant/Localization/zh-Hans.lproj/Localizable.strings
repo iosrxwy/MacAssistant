@@ -569,7 +569,7 @@
 "memoryview.runPurge" = "运行 purge…";
 "memoryview.processes" = "当前用户进程";
 "memoryview.processes.total" = "进程占用合计 %@（不等于系统已用）";
-"memoryview.search" = "搜索应用名、窗口备注或 PID";
+"memoryview.search" = "搜索应用名、归属软件或 PID";
 "memoryview.search.accessibility" = "搜索进程";
 "memoryview.quit" = "结束";
 "memoryview.quit.hint" = "先发送 SIGTERM";
@@ -607,7 +607,7 @@
 "memoryview.column.memory" = "内存";
 "memoryview.column.cpu.help" = "占满一个核心是 100%，多核可以超过 100%";
 "memoryview.group" = "按应用";
-"memoryview.group.help" = "把同一个应用的主进程和辅助进程收成一行";
+"memoryview.group.help" = "把同一个应用的主进程、辅助进程和它启动的命令行工具（如 node）收成一行，合计占用";
 "memoryview.group.count" = "%d 个进程";
 "memoryview.new" = "新出现";
 "memoryview.detail" = "详情";
@@ -623,6 +623,9 @@
 "memoryview.detail.path" = "路径";
 "memoryview.detail.command" = "命令行";
 "memoryview.detail.user" = "用户";
+"memoryview.detail.owningApp" = "来源应用";
+"memoryview.detail.attribution" = "归属软件";
+"memoryview.attribution.launchedBy" = "由 %@ 启动";
 "memoryview.detail.parent" = "父进程";
 "memoryview.detail.started" = "启动时间";
 "memoryview.detail.signature" = "签名";

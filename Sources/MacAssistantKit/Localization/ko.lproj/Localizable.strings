@@ -176,6 +176,26 @@
 "memory.purge.title" = "파일 캐시 지우기(purge)";
 "memory.purge.explanation" = "콜드 캐시 개발·벤치마크 전용입니다. 앱의 익명 메모리는 보통 해제되지 않고, 이후 파일 읽기가 느려질 수 있으며 속도가 빨라진다는 보장은 없습니다.";
 "memory.process.self" = "Mac Assistant 자체";
+"memory.service.metal" = "시스템 서비스: Metal 셰이더 컴파일";
+"memory.service.attributedString" = "시스템 서비스: 리치 텍스트 렌더링";
+"memory.service.spotlight" = "시스템 서비스: Spotlight 파일 인덱싱";
+"memory.service.credentialAutofill" = "시스템 서비스: 암호 및 패스키 자동 완성";
+"memory.service.webContent" = "시스템 서비스: 웹 콘텐츠 렌더링(WebKit)";
+"memory.service.webNetworking" = "시스템 서비스: 웹 네트워크 요청(WebKit)";
+"memory.service.webGPU" = "시스템 서비스: 웹 그래픽 렌더링(WebKit)";
+"memory.service.openSavePanel" = "시스템 서비스: 열기 및 저장 대화상자";
+"memory.service.appKitControls" = "시스템 서비스: 시스템 컨트롤 렌더링(AppKit)";
+"memory.service.videoDecoder" = "시스템 서비스: 비디오 디코딩(VideoToolbox)";
+"memory.service.iCloud" = "시스템 서비스: iCloud 동기화";
+"memory.service.helpIndex" = "시스템 서비스: 도움말 문서 인덱싱";
+"memory.service.reminders" = "시스템 서비스: 미리 알림 동기화";
+"memory.service.biome" = "시스템 서비스: 지능형 제안 데이터 동기화";
+"memory.service.mdm" = "시스템 서비스: 기기 관리(MDM)";
+"memory.service.urlSession" = "시스템 서비스: 백그라운드 네트워크 다운로드";
+"memory.service.sharing" = "시스템 서비스: AirDrop 및 공유";
+"memory.service.privacy" = "시스템 서비스: 개인 정보 보호 권한";
+"memory.service.safariSupport" = "시스템 서비스: Safari 플랫폼 지원";
+"memory.service.generic" = "시스템 서비스: %@";
 
 /* App repair */
 "repair.resign.preview.layered" = "중첩 Mach-O와 번들을 안쪽부터 서명";

@@ -87,6 +87,8 @@ public struct ProcessMemoryInfo: Identifiable, Hashable, Sendable {
     public let cpuTimeNanoseconds: UInt64
     /// 占满一个核心为 100%。还没有第二次采样，或低于可见阈值时为空。
     public let cpuPercent: Double?
+    /// 命令行工具（node / python / 带版本号的 CLI）的归属软件，便于判断内存是谁占的。
+    public let attribution: ProcessAttribution?
 
     public var id: Int32 { pid }
     public var name: String {
@@ -116,7 +118,8 @@ public struct ProcessMemoryInfo: Identifiable, Hashable, Sendable {
         parentPID: Int32 = 0,
         startTime: Date? = nil,
         cpuTimeNanoseconds: UInt64 = 0,
-        cpuPercent: Double? = nil
+        cpuPercent: Double? = nil,
+        attribution: ProcessAttribution? = nil
     ) {
         self.pid = pid
         self.userID = userID
@@ -129,6 +132,7 @@ public struct ProcessMemoryInfo: Identifiable, Hashable, Sendable {
         self.startTime = startTime
         self.cpuTimeNanoseconds = cpuTimeNanoseconds
         self.cpuPercent = cpuPercent
+        self.attribution = attribution
         let fallback = ProcessDisplayNameResolver.executableName(executablePath)
         if let displayName, !displayName.isEmpty {
             self.displayName = displayName
@@ -150,7 +154,8 @@ public struct ProcessMemoryInfo: Identifiable, Hashable, Sendable {
             parentPID: parentPID,
             startTime: startTime,
             cpuTimeNanoseconds: cpuTimeNanoseconds,
-            cpuPercent: percent
+            cpuPercent: percent,
+            attribution: attribution
         )
     }
 
@@ -163,6 +168,9 @@ public struct ProcessMemoryInfo: Identifiable, Hashable, Sendable {
         if executablePath.localizedCaseInsensitiveContains(needle) { return true }
         if !processTitle.isEmpty, processTitle.localizedCaseInsensitiveContains(needle) { return true }
         if let remark, remark.localizedCaseInsensitiveContains(needle) { return true }
+        if let attribution = attribution,
+           attribution.owner.localizedCaseInsensitiveContains(needle) { return true }
+        if let detail = attribution?.detail, detail.localizedCaseInsensitiveContains(needle) { return true }
         if let bundle = applicationBundlePath, bundle.localizedCaseInsensitiveContains(needle) {
             return true
         }
@@ -271,13 +279,44 @@ public enum ProcessDisplayNameResolver {
 }
 
 public enum ProcessApplicationResolver {
+    private static let cacheLock = NSLock()
+    private static var cache: [String: [String]] = [:]
+    private static var cacheOrder: [String] = []
+    private static let maximumCachedPaths = 2048
+
     /// 返回可执行路径所属的最外层 .app。嵌套 Helper.app 会自然映射到宿主 App。
     public static func applicationBundlePath(forExecutablePath path: String) -> String? {
         applicationBundlePaths(forExecutablePath: path).first
     }
 
     /// 从外到内返回路径中的所有 .app bundle，供 UI 判断嵌套 Helper 是否应使用宿主图标。
+    /// 进程列表每 2 秒重算分组与图标，路径解析结果按可执行路径缓存，避免反复 lstat。
     public static func applicationBundlePaths(forExecutablePath path: String) -> [String] {
+        cacheLock.lock()
+        if let cached = cache[path] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
+        let resolved = resolveApplicationBundlePaths(forExecutablePath: path)
+        cacheLock.lock()
+        if cache[path] == nil {
+            if cache.count >= maximumCachedPaths, !cacheOrder.isEmpty {
+                let evictCount = max(1, maximumCachedPaths / 8)
+                for key in cacheOrder.prefix(evictCount) {
+                    cache.removeValue(forKey: key)
+                }
+                cacheOrder.removeFirst(min(evictCount, cacheOrder.count))
+            }
+            cacheOrder.append(path)
+        }
+        cache[path] = resolved
+        cacheLock.unlock()
+        return resolved
+    }
+
+    private static func resolveApplicationBundlePaths(forExecutablePath path: String) -> [String] {
         guard path.hasPrefix("/") else { return [] }
         let components = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
         var candidate = URL(fileURLWithPath: "/", isDirectory: true)
@@ -506,9 +545,15 @@ public enum MemoryService {
             let stopped = isStoppedBSDStatus(info.pbi_status)
             // 冻结成功后 footprint 可能降到 0，仍要留在列表里，否则无法恢复。
             guard shouldListProcess(memoryBytes: memory, isStopped: stopped) else { continue }
-            let arguments = ProcessArguments.shouldReadCommandTitle(executablePath: executable, shortName: short)
-                ? ProcessArguments.read(pid: pid)
-                : nil
+            let executableName = ProcessDisplayNameResolver.executableName(executable)
+            let wantsTitle = ProcessArguments.shouldReadCommandTitle(executablePath: executable, shortName: short)
+            let wantsAttribution = ProcessAttributionResolver.requiresArguments(executableName: executableName)
+            let arguments = (wantsTitle || wantsAttribution) ? ProcessArguments.read(pid: pid) : nil
+            let attribution = ProcessAttributionResolver.resolve(
+                executablePath: executable,
+                executableName: executableName,
+                arguments: arguments
+            )
             listed.append(ProcessMemoryInfo(
                 pid: pid,
                 userID: info.pbi_uid,
@@ -524,7 +569,8 @@ public enum MemoryService {
                 isStopped: stopped,
                 parentPID: Int32(bitPattern: info.pbi_ppid),
                 startTime: startDate(info),
-                cpuTimeNanoseconds: resource?.cpuNanoseconds ?? 0
+                cpuTimeNanoseconds: resource?.cpuNanoseconds ?? 0,
+                attribution: attribution
             ))
         }
         return listed.sorted(by: Self.isHigherMemoryUsage)
@@ -775,13 +821,20 @@ public enum MemoryService {
         return isStoppedBSDStatus(status)
     }
 
-    /// 最外层 .app 相同的进程算同一个应用。没有 .app 时只动选中的那一个。
+    /// 最外层 .app 相同的进程，以及该 App 启动的命令行子进程（如 Orca 拉起的 node / grok）算同一个应用。
+    /// 没有 .app 归属的进程只动选中的那一个。
     public static func applicationGroup(
         for process: ProcessMemoryInfo,
         among processes: [ProcessMemoryInfo]
     ) -> [ProcessMemoryInfo] {
         guard let bundle = process.applicationBundlePath else { return [process] }
-        let group = processes.filter { $0.applicationBundlePath == bundle }
+        let byPID = Dictionary(processes.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        let group = processes.filter { item in
+            if item.applicationBundlePath == bundle { return true }
+            guard item.applicationBundlePath == nil else { return false }
+            let owningApp = ProcessLineage.owningApplication(for: item, byPID: byPID, allProcesses: processes)
+            return owningApp?.applicationBundlePath == bundle
+        }
         return group.isEmpty ? [process] : group
     }
 

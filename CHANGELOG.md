@@ -2,6 +2,25 @@
 
 All notable changes to MacAssistant are recorded here.
 
+## [1.0.9] - 2026-12-18
+
+Ad-hoc signed; not notarized by Apple. Update from **About → Check for updates**.
+
+### Added
+
+- **Memory · process attribution**: command-line processes such as `node`, `grok`, `cursor-agent`, and `agy` now show which product they belong to (Claude Code, Cursor Agent, Grok CLI, Antigravity, WorkBuddy AI, and more) and are grouped under the app that launched them. Ungrouped processes get an owner-app badge, and searching an app name also finds its child processes.
+- **Memory · system services**: services such as `MTLCompilerService`, `mdworker_shared`, `WebKit.WebContent`, and `CredentialProviderExtensionHelper` now show a plain-language description and merge multiple instances. The detail sheet adds the owning app, attribution, and parent chain.
+
+### Improved
+
+- **Memory · icons**: system service icons are redrawn per service type as rounded tiles sized to match app icons.
+- **Memory · performance**: attribution, grouping, and icon lookups are cached to avoid repeated work on refresh; the status bar no longer reads Wi-Fi, mounted volumes, and system preferences every 2 seconds while its panel is closed, lowering CPU usage.
+- **Footprint**: icons in Disk Space, the app library, and the icon picker are cached at small sizes with bounded counts to reduce resident memory.
+
+### Fixed
+
+- **Finder actions**: automatic separators in the Finder extension menu no longer appear as blank rows.
+
 ## [1.0.8] - 2026-12-17
 
 Ad-hoc signed; not notarized by Apple. Update from **About → Check for updates**.
@@ -226,6 +245,7 @@ First public prerelease.
 
 This prerelease is ad-hoc signed and not notarized. macOS may block the first launch. Open the app once, then go to **System Settings → Privacy & Security** and click **Open Anyway**. Full steps: [README](README.md#first-launch-blocked-by-macos).
 
+[1.0.9]: https://github.com/iosrxwy/MacAssistant/releases/tag/v1.0.9
 [1.0.8]: https://github.com/iosrxwy/MacAssistant/releases/tag/v1.0.8
 [1.0.7]: https://github.com/iosrxwy/MacAssistant/releases/tag/v1.0.7
 [1.0.6]: https://github.com/iosrxwy/MacAssistant/releases/tag/v1.0.6
