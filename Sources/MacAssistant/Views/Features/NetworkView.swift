@@ -15,8 +15,11 @@ struct NetworkView: View {
     @State private var pinging = false
     @StateObject private var portTask = TaskState()
     @StateObject private var task = TaskState()
-    @State private var sampler = SystemLiveSampler()
+    @State private var rateTracker = NetworkRateTracker()
     @State private var rate = NetworkRateSnapshot.empty
+    @State private var portRefreshGeneration = 0
+    @State private var lookupGeneration = 0
+    @State private var pendingForceKill: (command: String, pid: String)?
 
     var body: some View {
         FeatureScaffold(title: L("networkview.title"), subtitle: L("networkview.subtitle")) {
@@ -236,6 +239,35 @@ struct NetworkView: View {
                 tickRates()
             }
         }
+        .onChange(of: portFilter) { _ in
+            lookupGeneration &+= 1
+            lookedUp = []
+            lookingUp = false
+        }
+        .confirmationDialog(
+            L("memoryview.alert.forceQuit"),
+            isPresented: Binding(
+                get: { pendingForceKill != nil },
+                set: { if !$0 { pendingForceKill = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = pendingForceKill {
+                Button(L("memoryview.forceQuit"), role: .destructive) {
+                    pendingForceKill = nil
+                    killPids([target.pid], force: true)
+                }
+            }
+            Button(L("common.cancel"), role: .cancel) {
+                pendingForceKill = nil
+            }
+        } message: {
+            if let target = pendingForceKill {
+                let header = Int(target.pid).map { L("memoryview.alert.process", target.command, $0) }
+                    ?? "\(target.command) (PID \(target.pid))"
+                Text("\(header)\n\(L("memoryview.alert.kill.detail"))")
+            }
+        }
     }
 
     private func rateColumn(_ title: String, _ value: String) -> some View {
@@ -283,7 +315,7 @@ struct NetworkView: View {
                 .softActionButtonStyle(.secondary)
                 .controlSize(.small)
                 .disabled(portTask.running)
-            Button(role: .destructive) { killPids([pid], force: true) } label: {
+            Button(role: .destructive) { pendingForceKill = (command, pid) } label: {
                 Text(L("networkview.forceKill"))
             }
             .softActionButtonStyle(.destructive)
@@ -296,62 +328,109 @@ struct NetworkView: View {
     }
 
     private func tickRates() {
-        var next = sampler
-        rate = next.tick().network
-        sampler = next
+        var next = rateTracker
+        rate = next.tick()
+        rateTracker = next
     }
 
     private func refreshPorts() {
-        ports = NetworkService.listeningPorts()
-        if parsedPort != nil {
-            lookupPort()
+        let portToLookup = parsedPort
+        portRefreshGeneration &+= 1
+        let refreshGen = portRefreshGeneration
+        lookupGeneration &+= 1
+        let lookupGen = lookupGeneration
+
+        if portToLookup != nil {
+            lookingUp = true
         } else {
             lookedUp = []
+            lookingUp = false
+        }
+
+        Task { @MainActor in
+            let result = await Task.detached(priority: .userInitiated) { () -> ([ListeningPort], [PortProcess]) in
+                let listening = NetworkService.listeningPorts()
+                let found = portToLookup.map { NetworkService.processes(onPort: $0) } ?? []
+                return (listening, found)
+            }.value
+            guard refreshGen == portRefreshGeneration else { return }
+            ports = result.0
+            if let portToLookup, lookupGen == lookupGeneration, parsedPort == portToLookup {
+                lookedUp = result.1
+                lookingUp = false
+            } else if parsedPort == nil {
+                lookedUp = []
+                lookingUp = false
+            }
         }
     }
 
     private func lookupPort() {
         guard let port = parsedPort else {
+            lookupGeneration &+= 1
             lookedUp = []
+            lookingUp = false
             return
         }
+        lookupGeneration &+= 1
+        let generation = lookupGeneration
         lookingUp = true
-        DispatchQueue.global(qos: .userInitiated).async {
-            let found = NetworkService.processes(onPort: port)
-            DispatchQueue.main.async {
-                lookedUp = found
-                lookingUp = false
-            }
+        Task { @MainActor in
+            let found = await Task.detached(priority: .userInitiated) {
+                NetworkService.processes(onPort: port)
+            }.value
+            guard generation == lookupGeneration, parsedPort == port else { return }
+            lookedUp = found
+            lookingUp = false
         }
     }
 
     private func killPids(_ pids: [String], force: Bool) {
         guard !pids.isEmpty else { return }
         let copy = pids
-        performNetwork(on: portTask) { try NetworkService.kill(pids: copy, force: force) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { refreshPorts() }
+        performNetwork(on: portTask, onComplete: { refreshPorts() }) {
+            try NetworkService.kill(pids: copy, force: force)
+        }
     }
 
     private func flushDNS() {
         performNetwork(on: task) { try NetworkService.flushDNS() }
     }
 
-    private func performNetwork(on target: TaskState, _ work: @escaping @Sendable () throws -> CommandResult) {
+    private func performNetwork(
+        on target: TaskState,
+        onComplete: (@MainActor () -> Void)? = nil,
+        _ work: @escaping @Sendable () throws -> CommandResult
+    ) {
         guard !target.running else { return }
-        performTask(target) {
-            let r = try work()
-            var text = r.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
-            if text.isEmpty {
-                text = r.succeeded ? L("repairview.doneNoOutput") : L("repairview.exitCode", Int(r.exitCode))
+        target.running = true
+        target.ok = nil
+        Task { @MainActor in
+            defer {
+                target.running = false
+                onComplete?()
             }
-            if !r.succeeded {
-                throw NSError(
-                    domain: "Network",
-                    code: Int(r.exitCode),
-                    userInfo: [NSLocalizedDescriptionKey: text]
-                )
+            do {
+                let r = try await Task.detached(priority: .userInitiated) {
+                    try work()
+                }.value
+                var text = r.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+                if text.isEmpty {
+                    text = r.succeeded ? L("repairview.doneNoOutput") : L("repairview.exitCode", Int(r.exitCode))
+                }
+                if !r.succeeded {
+                    throw NSError(
+                        domain: "Network",
+                        code: Int(r.exitCode),
+                        userInfo: [NSLocalizedDescriptionKey: text]
+                    )
+                }
+                target.log = text
+                target.ok = true
+            } catch {
+                target.log = error.localizedDescription
+                target.ok = false
             }
-            return text
         }
     }
 }

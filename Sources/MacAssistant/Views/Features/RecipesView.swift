@@ -7,6 +7,7 @@ struct RecipesView: View {
     @State private var runningID: String?
     @State private var resultText = ""
     @State private var resultOK: Bool?
+    @State private var pendingDangerousRecipe: ShellRecipe?
 
     private var filtered: [ShellRecipe] {
         RecipeLibrary.search(query)
@@ -60,7 +61,8 @@ struct RecipesView: View {
                             RecipeRow(
                                 recipe: recipe,
                                 running: runningID == recipe.id,
-                                onRun: { run(recipe) }
+                                anyRunning: runningID != nil,
+                                onRun: { requestRun(recipe) }
                             )
                         }
                     }
@@ -73,6 +75,28 @@ struct RecipesView: View {
         .onChange(of: workspace.pendingSearchQuery) { _ in
             applyPendingSearch()
         }
+        .confirmationDialog(
+            pendingDangerousRecipe?.name ?? "",
+            isPresented: Binding(
+                get: { pendingDangerousRecipe != nil },
+                set: { if !$0 { pendingDangerousRecipe = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let recipe = pendingDangerousRecipe {
+                Button(L("recipesview.run"), role: .destructive) {
+                    pendingDangerousRecipe = nil
+                    run(recipe)
+                }
+            }
+            Button(L("common.cancel"), role: .cancel) {
+                pendingDangerousRecipe = nil
+            }
+        } message: {
+            if let recipe = pendingDangerousRecipe {
+                Text("\(recipe.detail)\n\(recipe.command)")
+            }
+        }
     }
 
     private func applyPendingSearch() {
@@ -80,19 +104,39 @@ struct RecipesView: View {
         query = pending
     }
 
+    private func requestRun(_ recipe: ShellRecipe) {
+        guard runningID == nil, !recipe.isCopyOnly else { return }
+        if recipe.dangerous {
+            pendingDangerousRecipe = recipe
+        } else {
+            run(recipe)
+        }
+    }
+
     private func run(_ recipe: ShellRecipe) {
+        guard runningID == nil else { return }
         runningID = recipe.id
         resultText = ""
         resultOK = nil
         let r = recipe
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = try? RecipeLibrary.run(r)
-            DispatchQueue.main.async {
-                resultOK = result?.succeeded ?? false
-                resultText = (result?.combinedOutput.isEmpty ?? true)
-                    ? L("recipesview.executed", r.name)
-                    : (result?.combinedOutput ?? "")
-                runningID = nil
+        Task { @MainActor in
+            defer { runningID = nil }
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try RecipeLibrary.run(r)
+                }.value
+                let output = result.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+                resultOK = result.succeeded
+                if !output.isEmpty {
+                    resultText = output
+                } else if result.succeeded {
+                    resultText = L("recipesview.executed", r.name)
+                } else {
+                    resultText = L("repairview.exitCode", Int(result.exitCode))
+                }
+            } catch {
+                resultOK = false
+                resultText = error.localizedDescription
             }
         }
     }
@@ -101,6 +145,7 @@ struct RecipesView: View {
 private struct RecipeRow: View {
     let recipe: ShellRecipe
     let running: Bool
+    let anyRunning: Bool
     let onRun: () -> Void
 
     var body: some View {
@@ -121,7 +166,7 @@ private struct RecipeRow: View {
             }
             Spacer()
             CopyButton(text: recipe.command)
-            if recipe.needsSudo {
+            if recipe.isCopyOnly {
                 Text(L("recipesview.copyToRun")).font(.caption).foregroundStyle(.secondary)
             } else {
                 Button(action: onRun) {
@@ -129,7 +174,7 @@ private struct RecipeRow: View {
                 }
                 .softActionButtonStyle(.secondary)
                 .controlSize(.small)
-                .disabled(running)
+                .disabled(anyRunning)
             }
         }
         .padding(.vertical, 2)

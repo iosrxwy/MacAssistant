@@ -381,7 +381,8 @@ public enum BinaryInspectorService {
                 executableURL: url,
                 bundleRoot: bundleRoot,
                 rpaths: metadata.rpaths,
-                isMacOSHost: isMacOSBundle || bundleRoot == nil
+                isMacOSHost: isMacOSBundle || bundleRoot == nil,
+                isMacOSBundle: isMacOSBundle
             )
         }
         .sorted { lhs, rhs in
@@ -390,13 +391,14 @@ public enum BinaryInspectorService {
             return l == r ? lhs.path.localizedStandardCompare(rhs.path) == .orderedAscending : l < r
         }
 
-        // Signature & Entitlements
+        // Signature & Entitlements（每次分析实时校验签名，避免重签或去签后仍沿用旧快照）
         let rawSign = (try? BinaryService.codesignInfo(fileAt: url)) ?? ""
         let spctlTarget = (target.kind == .mainExecutable && isMacOSBundle) ? (bundleRoot ?? url) : url
         let spctl = (isMacOSBundle || bundleRoot == nil) ? BinaryService.spctlAssess(at: spctlTarget) : nil
+        let liveState = liveSignatureState(fileAt: url)
         let signature = parseSignatureSummary(
             rawOutput: rawSign,
-            state: target.signature,
+            state: liveState,
             gatekeeper: spctl
         )
         let entitlementsXML = BinaryService.entitlementsXML(fileAt: url)
@@ -625,9 +627,7 @@ public enum BinaryInspectorService {
     // MARK: Segments Parsing
 
     public static func parseSegments(fileAt url: URL, fileSize: Int64) -> [BinarySegmentSummary] {
-        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return [] }
-        let bytes = [UInt8](data)
-        guard let parsed = MachOInspector.segments(bytes, sliceIndex: 0) else { return [] }
+        guard let parsed = MachOInspector.segments(fileAt: url, sliceIndex: 0) else { return [] }
         let total = max(UInt64(max(fileSize, 1)), parsed.segments.reduce(0) { $0 + $1.filesize })
 
         return parsed.segments.map { seg in
@@ -660,20 +660,23 @@ public enum BinaryInspectorService {
         minLength: Int = 5,
         maxCount: Int = 3_000
     ) throws -> BinaryStringsResult {
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        let bytes = [UInt8](data)
-        let sliceIdx = MachOInspector.sliceIndex(bytes, arch: arch)
+        let fh = try FileHandle(forReadingFrom: url)
+        defer { try? fh.close() }
+        let rawFileSize = try fh.seekToEnd()
+        let fileSize = Int(min(rawFileSize, UInt64(Int.max)))
 
         var ranges: [(section: String, start: Int, end: Int)] = []
-        if let parsed = MachOInspector.segments(bytes, sliceIndex: sliceIdx) {
+        if let parsed = MachOInspector.segments(fileAt: url, arch: arch) {
             let interestingSections = Set([
                 "__cstring", "__const", "__oslogstring", "__objc_methname", "__objc_classname", "__ustring"
             ])
             for seg in parsed.segments where seg.name == "__TEXT" || seg.name == "__DATA_CONST" || seg.name == "__DATA" {
                 for sect in seg.sections where interestingSections.contains(sect.sectname) && sect.size > 0 {
-                    let start = parsed.sliceOffset + Int(sect.offset)
-                    let end = min(bytes.count, start + Int(min(sect.size, 16 * 1_024 * 1_024)))
-                    if start >= 0 && start < end {
+                    let (start, startOverflow) = parsed.sliceOffset.addingReportingOverflow(Int(sect.offset))
+                    guard !startOverflow, start >= 0, start < fileSize else { continue }
+                    let cappedSize = Int(min(sect.size, UInt64(16 * 1_024 * 1_024)))
+                    let end = min(fileSize, start + min(cappedSize, fileSize - start))
+                    if start < end {
                         ranges.append(("\(seg.name),\(sect.sectname)", start, end))
                     }
                 }
@@ -682,7 +685,7 @@ public enum BinaryInspectorService {
 
         // 回退：扫描前 8MB
         if ranges.isEmpty {
-            let cap = min(bytes.count, 8 * 1_024 * 1_024)
+            let cap = min(fileSize, 8 * 1_024 * 1_024)
             if cap > 0 { ranges.append(("raw", 0, cap)) }
         }
 
@@ -691,6 +694,7 @@ public enum BinaryInspectorService {
         var scannedBytes = 0
         var truncated = false
         let maxByteBudget = 24 * 1_024 * 1_024
+        let chunkSize = 256 * 1_024
 
         // 先扫高价值段 (__cstring / __const)
         let ordered = ranges.sorted { lhs, rhs in
@@ -701,8 +705,9 @@ public enum BinaryInspectorService {
 
         var nextID = 0
         outer: for range in ordered {
-            var i = range.start
-            let limit = min(range.end, range.start + max(0, maxByteBudget - scannedBytes))
+            var remaining = min(range.end - range.start, max(0, maxByteBudget - scannedBytes))
+            guard remaining > 0 else { break }
+            try fh.seek(toOffset: UInt64(range.start))
             var buffer: [UInt8] = []
             buffer.reserveCapacity(128)
 
@@ -729,15 +734,18 @@ public enum BinaryInspectorService {
                 return true
             }
 
-            while i < limit {
-                let byte = bytes[i]
-                scannedBytes += 1
-                if byte >= 0x20 && byte <= 0x7E {
-                    buffer.append(byte)
-                } else {
-                    if !flushBuffer() { break outer }
+            while remaining > 0 {
+                let toRead = min(chunkSize, remaining)
+                guard let chunk = try fh.read(upToCount: toRead), !chunk.isEmpty else { break }
+                remaining -= chunk.count
+                for byte in chunk {
+                    scannedBytes += 1
+                    if byte >= 0x20 && byte <= 0x7E {
+                        buffer.append(byte)
+                    } else {
+                        if !flushBuffer() { break outer }
+                    }
                 }
-                i += 1
             }
             if !flushBuffer() { break outer }
             if scannedBytes >= maxByteBudget {
@@ -953,17 +961,39 @@ public enum BinaryInspectorService {
 
     // MARK: Private Helpers
 
-    private static func categorizeDependency(
+    private static func liveSignatureState(fileAt url: URL) -> DylibSignatureState {
+        guard ExternalTool.codesign.isAvailable,
+              let result = try? BinaryService.codesignVerify(fileAt: url)
+        else { return .unavailable }
+        if result.succeeded { return .valid }
+        let output = result.combinedOutput.lowercased()
+        return output.contains("not signed") || output.contains("code object is not signed")
+            ? .unsigned
+            : .invalid
+    }
+
+    static func categorizeDependency(
         _ dep: DylibDependency,
         executableURL: URL,
         bundleRoot: URL?,
         rpaths: [String],
-        isMacOSHost: Bool
+        isMacOSHost: Bool,
+        isMacOSBundle: Bool = false
     ) -> BinaryDependencyItem {
         let path = dep.path
         let lower = path.lowercased()
 
-        // 1. 常见注入框架 / 越狱插件特征
+        // 1. 系统库（优先于通用关键字，避免系统私有框架含 hook/inject 字样被误判为注入）
+        if path.hasPrefix("/System/Library/") || path.hasPrefix("/usr/lib/") {
+            return BinaryDependencyItem(
+                path: path,
+                compatibilityVersion: dep.compatibilityVersion,
+                currentVersion: dep.currentVersion,
+                category: .system
+            )
+        }
+
+        // 2. 常见注入框架 / 越狱插件特征
         let injectionSignals = [
             "mobilesubstrate", "cydiasubstrate", "libsubstitute", "libhooker",
             "ellekit", "fridagadget", "cycript", "/var/jb/", "tweak", "inject", "hook", "wechatplugin"
@@ -978,25 +1008,16 @@ public enum BinaryInspectorService {
             )
         }
 
-        // 2. 系统库
-        if path.hasPrefix("/System/Library/") || path.hasPrefix("/usr/lib/") {
-            return BinaryDependencyItem(
-                path: path,
-                compatibilityVersion: dep.compatibilityVersion,
-                currentVersion: dep.currentVersion,
-                category: .system
-            )
-        }
-
         // 3. Bundle 内相对路径 (@rpath / @executable_path / @loader_path)
         if path.hasPrefix("@") {
             let exists = resolveRelativeDependency(
                 path,
                 executableURL: executableURL,
                 bundleRoot: bundleRoot,
-                rpaths: rpaths
+                rpaths: rpaths,
+                isMacOSBundle: isMacOSBundle
             )
-            // 非标准 Swift 运行时的松散 dylib 放在 @executable_path 或 @rpath 下，做温和提示
+            // 非标准 Swift 运行时的松散 dylib 放在 @executable_path 下（且不在标准 Frameworks 等目录）做温和提示
             let last = (path as NSString).lastPathComponent.lowercased()
             let isSwiftRuntime = last.hasPrefix("libswift") || last.hasPrefix("libclang")
             if let exists, !exists, !isSwiftRuntime {
@@ -1009,13 +1030,25 @@ public enum BinaryInspectorService {
                 )
             }
             if path.hasPrefix("@executable_path/") && last.hasSuffix(".dylib") && !isSwiftRuntime {
-                return BinaryDependencyItem(
-                    path: path,
-                    compatibilityVersion: dep.compatibilityVersion,
-                    currentVersion: dep.currentVersion,
-                    category: .injectedSuspect,
-                    note: L("binary.dep.note.looseDylib")
-                )
+                let rest = String(path.dropFirst("@executable_path/".count))
+                let normalized = URL(fileURLWithPath: "/Contents/MacOS")
+                    .appendingPathComponent(rest)
+                    .standardizedFileURL.path
+                    .lowercased()
+                let inStandardAppDir = normalized.hasPrefix("/contents/frameworks/")
+                    || normalized.hasPrefix("/contents/plugins/")
+                    || normalized.hasPrefix("/contents/library/")
+                    || normalized.hasPrefix("/contents/helpers/")
+                    || normalized.hasPrefix("/contents/sharedframeworks/")
+                if !inStandardAppDir {
+                    return BinaryDependencyItem(
+                        path: path,
+                        compatibilityVersion: dep.compatibilityVersion,
+                        currentVersion: dep.currentVersion,
+                        category: .injectedSuspect,
+                        note: L("binary.dep.note.looseDylib")
+                    )
+                }
             }
             return BinaryDependencyItem(
                 path: path,
@@ -1043,19 +1076,51 @@ public enum BinaryInspectorService {
         )
     }
 
+    private static func mainExecutableDirectory(
+        bundleRoot: URL?,
+        isMacOSBundle: Bool,
+        fallbackLoaderURL: URL
+    ) -> URL {
+        guard let bundleRoot, bundleRoot.pathExtension.lowercased() == "app" else {
+            return fallbackLoaderURL.deletingLastPathComponent()
+        }
+        let macOS = isMacOSBundle
+            || FileManager.default.fileExists(atPath: bundleRoot.appendingPathComponent("Contents/Info.plist").path)
+            || FileSystemHelper.isDirectory(bundleRoot.appendingPathComponent("Contents/MacOS"))
+        let plist = (try? IpaService.infoPlist(appBundle: bundleRoot)) ?? [:]
+        let exec = nonEmpty(plist["CFBundleExecutable"])
+        if macOS {
+            let macOSDir = bundleRoot.appendingPathComponent("Contents/MacOS", isDirectory: true)
+            if let exec {
+                return macOSDir.appendingPathComponent(exec).deletingLastPathComponent()
+            }
+            return macOSDir
+        }
+        if let exec {
+            return bundleRoot.appendingPathComponent(exec).deletingLastPathComponent()
+        }
+        return bundleRoot
+    }
+
     private static func resolveRelativeDependency(
         _ depPath: String,
         executableURL: URL,
         bundleRoot: URL?,
-        rpaths: [String]
+        rpaths: [String],
+        isMacOSBundle: Bool
     ) -> Bool? {
-        let execDir = executableURL.deletingLastPathComponent()
+        let loaderDir = executableURL.deletingLastPathComponent()
+        let mainExecDir = mainExecutableDirectory(
+            bundleRoot: bundleRoot,
+            isMacOSBundle: isMacOSBundle,
+            fallbackLoaderURL: executableURL
+        )
         func expandToken(_ raw: String) -> URL? {
             if raw.hasPrefix("@executable_path/") {
-                return execDir.appendingPathComponent(String(raw.dropFirst("@executable_path/".count)))
+                return mainExecDir.appendingPathComponent(String(raw.dropFirst("@executable_path/".count)))
             }
             if raw.hasPrefix("@loader_path/") {
-                return execDir.appendingPathComponent(String(raw.dropFirst("@loader_path/".count)))
+                return loaderDir.appendingPathComponent(String(raw.dropFirst("@loader_path/".count)))
             }
             return nil
         }
@@ -1069,8 +1134,10 @@ public enum BinaryInspectorService {
             for rpath in rpaths {
                 if let dir = expandToken(rpath) {
                     searchDirs.append(dir)
-                } else if rpath == "@executable_path" || rpath == "@loader_path" {
-                    searchDirs.append(execDir)
+                } else if rpath == "@executable_path" {
+                    searchDirs.append(mainExecDir)
+                } else if rpath == "@loader_path" {
+                    searchDirs.append(loaderDir)
                 } else if rpath.hasPrefix("/") {
                     searchDirs.append(URL(fileURLWithPath: rpath))
                 }

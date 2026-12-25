@@ -397,6 +397,8 @@ public enum IpaService {
     }
 
     public static func validatePayloadStructure(in extractDir: URL) throws {
+        let topItems = try FileManager.default.contentsOfDirectory(atPath: extractDir.path)
+        try validateZipTopLevelItems(topItems)
         let payload = extractDir.appendingPathComponent("Payload")
         guard FileSystemHelper.isDirectory(payload) else {
             throw IpaError.invalidPayload(L("ipa.invalidPayload.missingPayloadDirectory"))
@@ -409,6 +411,12 @@ public enum IpaService {
         let apps = items.filter { $0.pathExtension.lowercased() == "app" && FileSystemHelper.isDirectory($0) }
         guard apps.count == 1 else {
             throw IpaError.invalidPayload(L("ipa.invalidPayload.appCount", apps.count))
+        }
+    }
+
+    static func validateZipTopLevelItems(_ items: [String]) throws {
+        for item in items where item.hasPrefix("-") {
+            throw ArchiveSafetyError.unsafePath(item)
         }
     }
 
@@ -465,6 +473,7 @@ public enum IpaService {
 
     private static func zipItems(_ items: [String], in directory: URL, to output: URL) throws {
         guard !items.isEmpty else { throw IpaError.commandFailed(L("ipa.error.emptyZipItems")) }
+        try validateZipTopLevelItems(items)
         guard !FileManager.default.fileExists(atPath: output.path) else {
             throw IpaError.outputExists(output.path)
         }
@@ -472,7 +481,7 @@ public enum IpaService {
             .appendingPathComponent(".\(output.lastPathComponent).\(UUID().uuidString).tmp")
         defer { try? FileManager.default.removeItem(at: temporaryOutput) }
         let zipResult = try ExternalTool.zip.run(
-            ["-qry", "-X", temporaryOutput.path] + items,
+            ["-qry", "-X", temporaryOutput.path, "-nw", "--"] + items,
             currentDirectory: directory
         )
         guard zipResult.succeeded else { throw IpaError.commandFailed(zipResult.combinedOutput) }

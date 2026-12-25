@@ -2,6 +2,32 @@
 
 All notable changes to MacAssistant are recorded here.
 
+## [1.1.0] - 2026-12-25
+
+Ad-hoc or local-certificate signed; not notarized by Apple. Update from **About → Check for updates**.
+
+### Added
+
+- **Sidebar · collapsed navigation rail**: collapsing the sidebar reveals a minimal left-edge tick rail marking every section and the active page; hovering expands ticks with a wave animation and floating pill to jump directly to any page.
+- **Battery · persistent background service**: authorize once to install the background battery & energy helper so charge limits persist across app restarts, reboots, and routine updates without repeated password prompts; can be uninstalled anytime from Battery settings.
+- **AI quota · encrypted local credential vault**: caches authorized quota credentials in an owner-only (`0600`) locally encrypted vault bound to the current machine, avoiding repeated Keychain prompts after restarts or updates, with one-click clear in the UI.
+- **Finder actions**: per-item icon visibility toggle in the action list with live menu preview updates (#7).
+- **Updates**: automatic background update checks with a prompt offering Download, Skip This Version, or Remind Later.
+
+### Improved
+
+- **Sidebar expand/collapse animation**: replaced `NavigationSplitView` with a fixed-width sliding split layout and a single full-window decorative backdrop, eliminating reversed sidebar clipping, end-frame snapping, off-screen detail overflow, and duplicate toolbar buttons on macOS 26; supports dragging the divider to resize, double-clicking to reset, and `⌃⌘S` to toggle.
+- **Safety & lifecycle**: hardened archive extraction path checks, cleanup/uninstall safety guards, and automatic resumption of any frozen processes before app termination.
+
+### Fixed
+
+- **macOS 13 compatibility**: removed the hard-linked `kSecCodeInfoStapledNotarizationTicket` Security symbol and pinned clone helper builds to macOS 13.0, fixing launch crashes on macOS 13.7 (#8).
+- **Finder actions**: all-volumes and home-and-volumes monitoring now include mounted external drives and dynamically track mount/unmount events, fixing missing context menus inside external disks (#7).
+- **Desktop icons**: normalized built-in AI folders, folder costumes, and cute sticker artwork to match native macOS folder and icon visual dimensions (#6).
+- **App clones**: added built-in WorkBuddy and WorkBuddy AI recipes; preserved `CFBundleName` when Electron/Chromium helper bundles depend on it and preserved filtered runtime entitlements plus nested `.bundle`/`.node` signing so cloned Electron apps launch properly (#5).
+- **Layout**: feature pages now lock scrolling content to the visible width, so narrow windows wrap subtitles instead of clipping the form horizontally.
+- **DEB · quick package**: overview cards, input-file header, package fields, install layout, and Tweak Filter shrink in a narrow window. Form fields use flexible widths.
+
 ## [1.0.9] - 2026-12-18
 
 Ad-hoc signed; not notarized by Apple. Update from **About → Check for updates**.
@@ -245,6 +271,7 @@ First public prerelease.
 
 This prerelease is ad-hoc signed and not notarized. macOS may block the first launch. Open the app once, then go to **System Settings → Privacy & Security** and click **Open Anyway**. Full steps: [README](README.md#first-launch-blocked-by-macos).
 
+[1.1.0]: https://github.com/iosrxwy/MacAssistant/releases/tag/v1.1.0
 [1.0.9]: https://github.com/iosrxwy/MacAssistant/releases/tag/v1.0.9
 [1.0.8]: https://github.com/iosrxwy/MacAssistant/releases/tag/v1.0.8
 [1.0.7]: https://github.com/iosrxwy/MacAssistant/releases/tag/v1.0.7

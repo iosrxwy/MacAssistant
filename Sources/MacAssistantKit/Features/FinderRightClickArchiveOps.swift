@@ -363,7 +363,7 @@ public enum FinderRightClickArchiveOps {
             throw error
         }
 
-        let unzipped = try Shell.run("/usr/bin/unzip", ["-q", url.path, "-d", staging.path])
+        let unzipped = try Shell.run("/usr/bin/unzip", ["-q", "-o", url.path, "-d", staging.path])
         if unzipped.succeeded { return }
         // 中央目录已经确认是 UTF-8。只有 unzip 明确报编码问题时才改用 ditto。
         guard looksLikeEncodingFailure(unzipped) else {
@@ -394,24 +394,106 @@ public enum FinderRightClickArchiveOps {
         }
     }
 
-    private static func extractGzip(_ url: URL, to staging: URL) throws {
-        let listed = try Shell.run("/usr/bin/gzip", ["-l", url.path])
-        guard listed.succeeded else {
-            throw ArchiveOpError.message(L("rightclick.exec.archive.extractFailed", commandDetail(listed)))
+    internal static func extractGzip(_ url: URL, to staging: URL, limits: ArchiveLimits = .default) throws {
+        if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+           UInt64(max(0, size)) > limits.maxArchiveBytes {
+            throw ArchiveSafetyError.totalSizeLimit(UInt64(max(0, size)))
         }
-        let declared = try gzipUncompressedSize(listed.stdout)
-        let limits = ArchiveLimits.default
-        if declared > limits.maxSingleFileBytes {
-            throw ArchiveSafetyError.singleFileLimit(path: url.lastPathComponent, size: declared)
+
+        let rawName = archiveStem(for: url)
+        let outputName = (rawName.isEmpty || rawName == "." || rawName == ".." || rawName.contains("/"))
+            ? "Archive"
+            : rawName
+        let outputURL = staging.appendingPathComponent(outputName)
+        FileManager.default.createFile(atPath: outputURL.path, contents: nil)
+        let outputHandle = try FileHandle(forWritingTo: outputURL)
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/gzip")
+        process.arguments = ["-dc", "--", url.path]
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+        process.standardInput = FileHandle.nullDevice
+
+        do {
+            try process.run()
+        } catch {
+            try? outputHandle.close()
+            try? FileManager.default.removeItem(at: outputURL)
+            try? stdoutPipe.fileHandleForReading.close()
+            try? stdoutPipe.fileHandleForWriting.close()
+            try? stderrPipe.fileHandleForReading.close()
+            try? stderrPipe.fileHandleForWriting.close()
+            throw ArchiveOpError.message(L("rightclick.exec.archive.extractFailed", error.localizedDescription))
         }
-        if declared > limits.maxTotalBytes {
-            throw ArchiveSafetyError.totalSizeLimit(declared)
+
+        try? stdoutPipe.fileHandleForWriting.close()
+        try? stderrPipe.fileHandleForWriting.close()
+
+        var stderrData = Data()
+        let stderrGroup = DispatchGroup()
+        stderrGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            defer {
+                try? stderrPipe.fileHandleForReading.close()
+                stderrGroup.leave()
+            }
+            stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
         }
-        let copy = staging.appendingPathComponent(url.lastPathComponent)
-        try FileManager.default.copyItem(at: url, to: copy)
-        let inflated = try Shell.run("/usr/bin/gzip", ["-d", "-f", "-q", copy.path])
-        guard inflated.succeeded else {
-            throw ArchiveOpError.message(L("rightclick.exec.archive.extractFailed", commandDetail(inflated)))
+
+        let singleLimit = limits.maxSingleFileBytes
+        let totalLimit = limits.maxTotalBytes
+        let hardLimit = min(singleLimit, totalLimit)
+        let reader = stdoutPipe.fileHandleForReading
+        var written: UInt64 = 0
+        var limitError: Error?
+        var ioError: Error?
+
+        do {
+            while true {
+                guard let chunk = try reader.read(upToCount: 65_536), !chunk.isEmpty else {
+                    break
+                }
+                let chunkLen = UInt64(chunk.count)
+                if written > UInt64.max - chunkLen || written + chunkLen > hardLimit {
+                    let exceeded = written > UInt64.max - chunkLen ? UInt64.max : written + chunkLen
+                    if exceeded > singleLimit {
+                        limitError = ArchiveSafetyError.singleFileLimit(path: outputName, size: exceeded)
+                    } else {
+                        limitError = ArchiveSafetyError.totalSizeLimit(exceeded)
+                    }
+                    break
+                }
+                try outputHandle.write(contentsOf: chunk)
+                written += chunkLen
+            }
+        } catch {
+            ioError = error
+        }
+
+        try? reader.close()
+        try? outputHandle.close()
+
+        if let failure = limitError ?? ioError {
+            if process.isRunning {
+                process.terminate()
+            }
+            process.waitUntilExit()
+            stderrGroup.wait()
+            try? FileManager.default.removeItem(at: outputURL)
+            throw failure
+        }
+
+        process.waitUntilExit()
+        stderrGroup.wait()
+
+        guard process.terminationStatus == 0 else {
+            try? FileManager.default.removeItem(at: outputURL)
+            let stderrText = String(decoding: stderrData, as: UTF8.self)
+            let result = CommandResult(exitCode: process.terminationStatus, stdout: "", stderr: stderrText)
+            throw ArchiveOpError.message(L("rightclick.exec.archive.extractFailed", commandDetail(result)))
         }
     }
 
@@ -427,7 +509,7 @@ public enum FinderRightClickArchiveOps {
     }
 
     private static func extractWith7z(_ tool: String, archive: URL, to staging: URL) throws {
-        let listing = try Shell.run(tool, ["l", "-slt", archive.path])
+        let listing = try Shell.run(tool, ["l", "-slt", "-p", "--", archive.path])
         guard listing.succeeded else {
             if outputIndicatesEncrypted(listing) {
                 throw ArchiveOpError.message(L("rightclick.exec.archive.encrypted", archive.lastPathComponent))
@@ -436,8 +518,8 @@ public enum FinderRightClickArchiveOps {
         }
         let entries = try parse7zTechnicalListing(listing.stdout)
         _ = try ArchiveSafety.validateEntries(entries.map { ($0.path, $0.size, $0.link) })
-        // `-o` 和目录是同一个参数，中间不能有空格。
-        let extracted = try Shell.run(tool, ["x", "-y", "-o\(staging.path)", archive.path])
+        // `-o` 和目录是同一个参数，中间不能有空格；`-p` 避免加密归档阻塞在 stdin 等待密码。
+        let extracted = try Shell.run(tool, ["x", "-y", "-p", "-o\(staging.path)", "--", archive.path])
         guard extracted.succeeded else {
             if outputIndicatesEncrypted(extracted) {
                 throw ArchiveOpError.message(L("rightclick.exec.archive.encrypted", archive.lastPathComponent))
@@ -447,17 +529,18 @@ public enum FinderRightClickArchiveOps {
     }
 
     private static func extractWithUnar(_ unar: String, archive: URL, to staging: URL) throws {
-        if let lsar = Shell.which("lsar") {
-            let listing = try Shell.run(lsar, ["-json", archive.path])
-            guard listing.succeeded else {
-                if outputIndicatesEncrypted(listing) {
-                    throw ArchiveOpError.message(L("rightclick.exec.archive.encrypted", archive.lastPathComponent))
-                }
-                throw ArchiveOpError.message(L("rightclick.exec.archive.extractFailed", commandDetail(listing)))
-            }
-            let entries = try parseLsarJSON(listing.stdout)
-            _ = try ArchiveSafety.validateEntries(entries.map { ($0.path, $0.size, $0.link) })
+        guard let lsar = Shell.which("lsar") else {
+            throw ArchiveOpError.message(L("rightclick.exec.archive.needExtractor", archive.lastPathComponent))
         }
+        let listing = try Shell.run(lsar, ["-json", archive.path])
+        guard listing.succeeded else {
+            if outputIndicatesEncrypted(listing) {
+                throw ArchiveOpError.message(L("rightclick.exec.archive.encrypted", archive.lastPathComponent))
+            }
+            throw ArchiveOpError.message(L("rightclick.exec.archive.extractFailed", commandDetail(listing)))
+        }
+        let entries = try parseLsarJSON(listing.stdout)
+        _ = try ArchiveSafety.validateEntries(entries.map { ($0.path, $0.size, $0.link) })
         let extracted = try Shell.run(unar, ["-q", "-f", "-o", staging.path, archive.path])
         guard extracted.succeeded else {
             if outputIndicatesEncrypted(extracted) {
@@ -574,7 +657,7 @@ public enum FinderRightClickArchiveOps {
 
     // MARK: - tar -tvf
 
-    private struct ListedEntry {
+    internal struct ListedEntry: Equatable {
         var path: String
         var size: Int64
         var link: String?
@@ -637,7 +720,7 @@ public enum FinderRightClickArchiveOps {
 
     // MARK: - 7z / lsar 目录
 
-    private static func parse7zTechnicalListing(_ text: String) throws -> [ListedEntry] {
+    internal static func parse7zTechnicalListing(_ text: String) throws -> [ListedEntry] {
         var blocks: [[String]] = []
         var current: [String] = []
         for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
@@ -674,8 +757,22 @@ public enum FinderRightClickArchiveOps {
                         .map(String.init)
                     if tokens.count >= 2 {
                         mode = tokens[1]
+                    } else if let first = tokens.first {
+                        if first.count >= 10, let c = first.first, "-dlhcbps".contains(c) {
+                            mode = first
+                        } else if first.contains("L"),
+                                  first.allSatisfy({ "RHSDAELNTCOI._".contains($0) }) {
+                            link = link ?? "reparse"
+                        }
                     }
-                } else if line.hasPrefix("Symbolic Link = ") || line.hasPrefix("Link = ") {
+                } else if line.hasPrefix("Mode = ") {
+                    let value = line.dropFirst("Mode = ".count).trimmingCharacters(in: .whitespaces)
+                    if !value.isEmpty {
+                        mode = value
+                    }
+                } else if line.hasPrefix("Symbolic Link = ")
+                    || line.hasPrefix("Hard Link = ")
+                    || line.hasPrefix("Link = ") {
                     let value = line.split(separator: "=", maxSplits: 1).last
                         .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
                     if !value.isEmpty { link = value }
@@ -698,7 +795,7 @@ public enum FinderRightClickArchiveOps {
             }
             if let mode, let kind = mode.first {
                 switch kind {
-                case "l":
+                case "l", "h":
                     link = link ?? mode
                 case "-", "d":
                     break
@@ -717,7 +814,7 @@ public enum FinderRightClickArchiveOps {
         return entries
     }
 
-    private static func parseLsarJSON(_ text: String) throws -> [ListedEntry] {
+    internal static func parseLsarJSON(_ text: String) throws -> [ListedEntry] {
         guard let start = text.firstIndex(of: "{") else {
             throw ArchiveSafetyError.malformed(L("rightclick.exec.archive.listingUnparsed"))
         }
@@ -731,32 +828,32 @@ public enum FinderRightClickArchiveOps {
             guard let path = item["XADFileName"] as? String, !path.isEmpty else {
                 throw ArchiveSafetyError.malformed(L("rightclick.exec.archive.listingUnparsed"))
             }
+            if jsonBool(item["XADIsEncrypted"]) {
+                throw ArchiveOpError.message(L("rightclick.exec.archive.encrypted", path))
+            }
+            if jsonBool(item["XADIsFIFO"])
+                || jsonBool(item["XADIsCharacterDevice"])
+                || jsonBool(item["XADIsBlockDevice"])
+                || jsonBool(item["XADIsSocket"]) {
+                throw ArchiveSafetyError.malformed(L("rightclick.exec.archive.unsupportedEntry", path))
+            }
             let size = (item["XADFileSize"] as? NSNumber)?.int64Value ?? 0
-            let linkValue = item["XADLink"] as? String
-            let isLink = jsonBool(item["XADIsLink"]) || linkValue != nil
+            let linkValue = (item["XADLink"] as? String)
+                ?? (item["XADHardLink"] as? String)
+                ?? (item["XADLinkDestination"] as? String)
+            var isLink = jsonBool(item["XADIsLink"])
+                || jsonBool(item["XADIsHardLink"])
+                || (linkValue?.isEmpty == false)
+            if let rawMode = (item["XADPosixPermissions"] as? NSNumber)?.intValue {
+                let fileType = rawMode & 0o170000
+                if fileType == 0o120000 {
+                    isLink = true
+                } else if fileType != 0 && fileType != 0o100000 && fileType != 0o040000 {
+                    throw ArchiveSafetyError.malformed(L("rightclick.exec.archive.unsupportedEntry", path))
+                }
+            }
             return ListedEntry(path: path, size: size, link: isLink ? (linkValue ?? "link") : nil)
         }
-    }
-
-    private static func gzipUncompressedSize(_ text: String) throws -> UInt64 {
-        var total: UInt64 = 0
-        var found = false
-        for raw in text.split(separator: "\n", omittingEmptySubsequences: true) {
-            let parts = raw.split(separator: " ", omittingEmptySubsequences: true)
-            guard parts.count >= 2,
-                  Int64(parts[0]) != nil,
-                  let size = UInt64(parts[1])
-            else { continue }
-            found = true
-            if total > UInt64.max - size {
-                throw ArchiveSafetyError.totalSizeLimit(UInt64.max)
-            }
-            total += size
-        }
-        guard found else {
-            throw ArchiveSafetyError.malformed(L("rightclick.exec.archive.listingUnparsed"))
-        }
-        return total
     }
 
     // MARK: - 路径与命名

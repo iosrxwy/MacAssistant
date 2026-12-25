@@ -105,7 +105,9 @@ public enum DylibService {
     ) -> (installName: String?, uuids: [String], rpaths: [String], minimumOSVersions: [String]) {
         var installName: String?
         var uuids: [String] = []
+        var seenUUIDs = Set<String>()
         var rpaths: [String] = []
+        var seenRPaths = Set<String>()
         var minimumOSVersions: [String] = []
         var currentCommand = ""
         for line in text.split(separator: "\n") {
@@ -115,14 +117,19 @@ public enum DylibService {
                 continue
             }
             if currentCommand == "LC_ID_DYLIB", value.hasPrefix("name ") {
-                installName = loadCommandValue(value, prefix: "name ")
+                if installName == nil {
+                    installName = loadCommandValue(value, prefix: "name ")
+                }
                 currentCommand = ""
             } else if currentCommand == "LC_RPATH", value.hasPrefix("path ") {
-                if let path = loadCommandValue(value, prefix: "path ") { rpaths.append(path) }
+                if let path = loadCommandValue(value, prefix: "path "),
+                   seenRPaths.insert(path).inserted {
+                    rpaths.append(path)
+                }
                 currentCommand = ""
             } else if currentCommand == "LC_UUID", value.hasPrefix("uuid ") {
                 let uuid = String(value.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-                if !uuid.isEmpty { uuids.append(uuid) }
+                if !uuid.isEmpty, seenUUIDs.insert(uuid).inserted { uuids.append(uuid) }
                 currentCommand = ""
             } else if currentCommand == "LC_BUILD_VERSION", value.hasPrefix("minos ") {
                 let version = String(value.dropFirst("minos ".count))
@@ -167,19 +174,27 @@ public enum DylibService {
 
     static func parseOtoolL(_ text: String) -> [DylibDependency] {
         var deps: [DylibDependency] = []
-        for line in text.split(separator: "\n").dropFirst() {
+        var seen = Set<String>()
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = rawLine.hasSuffix("\r") ? rawLine.dropLast() : rawLine
+            guard let first = line.first, first == "\t" || first == " " else { continue }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty else { continue }
+            guard !trimmed.isEmpty, !trimmed.hasSuffix(":") else { continue }
+            let dependency: DylibDependency
             if let paren = trimmed.range(of: " (compatibility version ") {
                 let path = String(trimmed[..<paren.lowerBound])
                 let rest = String(trimmed[paren.upperBound...]).replacingOccurrences(of: ")", with: "")
                 let parts = rest.components(separatedBy: ", current version ")
-                deps.append(DylibDependency(path: path,
-                                            compatibilityVersion: parts.first,
-                                            currentVersion: parts.count > 1 ? parts[1] : nil))
+                dependency = DylibDependency(
+                    path: path,
+                    compatibilityVersion: parts.first,
+                    currentVersion: parts.count > 1 ? parts[1] : nil
+                )
             } else {
-                deps.append(DylibDependency(path: trimmed, compatibilityVersion: nil, currentVersion: nil))
+                dependency = DylibDependency(path: trimmed, compatibilityVersion: nil, currentVersion: nil)
             }
+            guard !dependency.path.isEmpty, seen.insert(dependency.path).inserted else { continue }
+            deps.append(dependency)
         }
         return deps
     }
@@ -303,6 +318,7 @@ public enum DylibService {
 
     static func parseRPaths(_ text: String) -> [String] {
         var result: [String] = []
+        var seen = Set<String>()
         var inRpath = false
         for line in text.split(separator: "\n") {
             let t = line.trimmingCharacters(in: .whitespaces)
@@ -310,7 +326,10 @@ public enum DylibService {
             if inRpath, t.hasPrefix("path ") {
                 var value = String(t.dropFirst("path ".count))
                 if let r = value.range(of: " (offset") { value = String(value[..<r.lowerBound]) }
-                result.append(value)
+                let cleaned = value.trimmingCharacters(in: .whitespaces)
+                if !cleaned.isEmpty, seen.insert(cleaned).inserted {
+                    result.append(cleaned)
+                }
                 inRpath = false
             } else if t.hasPrefix("cmd ") {
                 inRpath = false

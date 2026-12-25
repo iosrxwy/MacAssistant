@@ -962,6 +962,7 @@ struct BinaryView: View {
                 let opened = try await Task.detached {
                     try BinaryAnalysisSession.open(url)
                 }.value
+                guard sourceURL == url else { return }
                 session = opened
                 selectedTargetID = opened.selectedTargetID
                 inventoryExpanded = opened.targets.count > 1 && opened.targets.count <= 12
@@ -970,13 +971,17 @@ struct BinaryView: View {
                     throw BinaryWorkflowError.unsupportedInput(url.path)
                 }
                 try await analyzeAsync(target)
+                guard sourceURL == url, selectedTargetID == target.id else { return }
                 ok = true
                 log = L("binaryview.opened", opened.targets.count, target.relativePath)
             } catch {
+                guard sourceURL == url else { return }
                 ok = false
                 log = "❌ \(operationError(error, paths: [url]))"
             }
-            busy = false
+            if sourceURL == url {
+                busy = false
+            }
         }
     }
 
@@ -1019,21 +1024,27 @@ struct BinaryView: View {
         Task {
             do {
                 try await analyzeAsync(target)
+                guard selectedTargetID == target.id else { return }
                 ok = true
                 log = L("binaryview.analyzed", target.relativePath)
             } catch {
+                guard selectedTargetID == target.id else { return }
                 ok = false
                 log = "❌ \(operationError(error, paths: [sourceURL ?? target.fileURL]))"
             }
-            busy = false
+            if selectedTargetID == target.id {
+                busy = false
+            }
         }
     }
 
+    @MainActor
     private func analyzeAsync(_ target: BundleMachOTarget) async throws {
         guard let session else { throw BinaryWorkflowError.targetNotFound(target.id) }
         let value = try await Task.detached {
             try session.richAnalysis(targetID: target.id)
         }.value
+        guard selectedTargetID == target.id else { return }
         richAnalysis = value
         selectedArch = target.architectures.first ?? ""
     }
@@ -1047,14 +1058,18 @@ struct BinaryView: View {
                 let dump = try await Task.detached(priority: .userInitiated) {
                     try ClassDumpService.dump(fileAt: fileURL, arch: arch)
                 }.value
+                guard selectedTargetID == target.id else { return }
                 classDumpResult = dump
                 ok = true
                 log = L("binaryview.classes.loaded", dump.classHeaders.count, dump.capabilityReport.methodCount)
             } catch {
+                guard selectedTargetID == target.id else { return }
                 ok = false
                 log = "❌ \(operationError(error, paths: [sourceURL ?? fileURL]))"
             }
-            loadingClasses = false
+            if selectedTargetID == target.id {
+                loadingClasses = false
+            }
         }
     }
 
@@ -1067,14 +1082,18 @@ struct BinaryView: View {
                 let res = try await Task.detached(priority: .userInitiated) {
                     try BinaryInspectorService.extractStrings(fileAt: fileURL, arch: arch)
                 }.value
+                guard selectedTargetID == target.id else { return }
                 stringsResult = res
                 ok = true
                 log = L("binaryview.strings.loaded", res.entries.count)
             } catch {
+                guard selectedTargetID == target.id else { return }
                 ok = false
                 log = "❌ \(operationError(error, paths: [sourceURL ?? fileURL]))"
             }
-            loadingStrings = false
+            if selectedTargetID == target.id {
+                loadingStrings = false
+            }
         }
     }
 
@@ -1087,6 +1106,7 @@ struct BinaryView: View {
             let res = await Task.detached(priority: .userInitiated) {
                 BinaryInspectorService.extractSymbols(fileAt: fileURL, arch: arch, demangleSwift: demangle)
             }.value
+            guard selectedTargetID == target.id else { return }
             symbolsResult = res
             ok = true
             log = L("binaryview.symbols.loaded", res.symbols.count)
@@ -1114,14 +1134,18 @@ struct BinaryView: View {
                         candidateURL: candidate
                     )
                 }.value
+                guard selectedTargetID == target.id else { return }
                 diffReport = report
                 ok = true
                 log = L("binaryview.diff.done", report.candidateName)
             } catch {
+                guard selectedTargetID == target.id else { return }
                 ok = false
                 log = "❌ \(operationError(error, paths: [candidate]))"
             }
-            busy = false
+            if selectedTargetID == target.id {
+                busy = false
+            }
         }
     }
 
@@ -1309,7 +1333,9 @@ struct BinaryView: View {
                 )
             }
             await MainActor.run {
-                classDumpResult = dump
+                if selectedTargetID == target.id {
+                    classDumpResult = dump
+                }
                 revealInFinder(directory)
             }
             let warnings = summary.warnings.isEmpty

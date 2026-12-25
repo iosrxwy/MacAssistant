@@ -47,6 +47,8 @@ struct DesktopIconView: View {
     @State private var pickerBlue = 0.83
     @State private var items: [DesktopIconItem] = []
     @State private var history: [DesktopIconHistoryRecord] = []
+    @State private var historyImages: [String: NSImage] = [:]
+    @State private var colorPersistTask: Task<Void, Never>?
     @State private var browser: BrowserSource = .desktop
     @State private var folderRoot: URL?
     @State private var kindFilter: KindFilter = .all
@@ -123,6 +125,8 @@ struct DesktopIconView: View {
             reloadBrowser()
         }
         .onDisappear {
+            colorPersistTask?.cancel()
+            colorPersistTask = nil
             DesktopIconColorPanel.shared.handler = nil
         }
     }
@@ -302,7 +306,7 @@ struct DesktopIconView: View {
                     if let iconSourceURL {
                         PathBadge(url: iconSourceURL, isDropTargeted: iconDropTargeted, showsDropChrome: false)
                     } else if let selectedPresetID,
-                              let preset = DesktopIconPresets.preset(id: selectedPresetID, customs: customColors) {
+                              let preset = resolvedPreset(for: selectedPresetID) {
                         Text(L("desktopicon.preset.selected", preset.title))
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -604,9 +608,9 @@ struct DesktopIconView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 ForEach(history) { record in
+                    let cachedImage = record.imageFileName.flatMap { historyImages[$0] }
                     HStack(spacing: 10) {
-                        if let name = record.imageFileName,
-                           let image = DesktopIconService.historyImage(named: name) {
+                        if let image = cachedImage {
                             Image(nsImage: image)
                                 .resizable()
                                 .frame(width: 28, height: 28)
@@ -627,7 +631,7 @@ struct DesktopIconView: View {
                             reapply(record)
                         }
                         .buttonStyle(.borderless)
-                        .disabled(busy || DesktopIconService.historyImage(named: record.imageFileName ?? "") == nil)
+                        .disabled(busy || cachedImage == nil)
                         Button(L("desktopicon.restore")) {
                             restoreHistory(record)
                         }
@@ -789,13 +793,28 @@ struct DesktopIconView: View {
         }
     }
 
-    private func selectPreset(_ preset: DesktopIconPreset) {
-        iconImage = DesktopIconPresets.image(for: preset, pixelSize: 1024)
+    private func selectPreset(_ preset: DesktopIconPreset, pixelSize: Int = 256) {
+        iconImage = DesktopIconPresets.image(for: preset, pixelSize: pixelSize)
         iconSourceURL = nil
         iconCopiedFromFile = false
         selectedPresetID = preset.id
         statusText = ""
         statusOK = nil
+    }
+
+    private func resolvedPreset(for presetID: String) -> DesktopIconPreset? {
+        if let editingCustomID {
+            let live = DesktopIconPreset.custom(
+                id: editingCustomID,
+                red: pickerRed,
+                green: pickerGreen,
+                blue: pickerBlue
+            )
+            if presetID == live.id {
+                return live
+            }
+        }
+        return DesktopIconPresets.preset(id: presetID, customs: customColors)
     }
 
     private func openCustomColorPicker() {
@@ -820,12 +839,23 @@ struct DesktopIconView: View {
             blue: pickerBlue
         )
         editingCustomID = custom.id
-        if let saved = try? DesktopIconCustomColorStore.upsert(custom) {
-            editingCustomID = saved.id
-            reloadCustomColors()
-            selectPreset(saved.preset)
-        } else {
-            selectPreset(custom.preset)
+        selectPreset(custom.preset, pixelSize: 256)
+
+        colorPersistTask?.cancel()
+        colorPersistTask = Task {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if let saved = try? DesktopIconCustomColorStore.upsert(custom) {
+                    if self.editingCustomID == custom.id {
+                        self.editingCustomID = saved.id
+                        if self.selectedPresetID == custom.preset.id {
+                            self.selectedPresetID = saved.preset.id
+                        }
+                    }
+                    self.reloadCustomColors()
+                }
+            }
         }
     }
 
@@ -862,19 +892,23 @@ struct DesktopIconView: View {
 
     private func applyInPlace() {
         guard let target, let iconImage else { return }
+        let presetToRender = iconSourceURL == nil ? selectedPresetID.flatMap { resolvedPreset(for: $0) } : nil
         run(L("desktopicon.status.applying")) {
-            try DesktopIconService.applyIcon(iconImage, to: target)
-            try remember(target, image: iconImage)
+            let finalImage = presetToRender.map { DesktopIconPresets.image(for: $0, pixelSize: 1024) } ?? iconImage
+            try DesktopIconService.applyIcon(finalImage, to: target)
+            try remember(target, image: finalImage)
             return (L("desktopicon.status.applied", target.lastPathComponent), target)
         }
     }
 
     private func makeDesktopAlias() {
         guard let target, let iconImage else { return }
+        let presetToRender = iconSourceURL == nil ? selectedPresetID.flatMap { resolvedPreset(for: $0) } : nil
         run(L("desktopicon.status.aliasing")) {
+            let finalImage = presetToRender.map { DesktopIconPresets.image(for: $0, pixelSize: 1024) } ?? iconImage
             let alias = try DesktopIconService.createDesktopAlias(to: target)
-            try DesktopIconService.applyIcon(iconImage, to: alias)
-            try remember(alias, image: iconImage)
+            try DesktopIconService.applyIcon(finalImage, to: alias)
+            try remember(alias, image: finalImage)
             return (L("desktopicon.status.aliased", alias.lastPathComponent), alias)
         }
     }
@@ -897,7 +931,7 @@ struct DesktopIconView: View {
 
     private func reapply(_ record: DesktopIconHistoryRecord) {
         guard let name = record.imageFileName,
-              let image = DesktopIconService.historyImage(named: name)
+              let image = historyImages[name] ?? DesktopIconService.historyImage(named: name)
         else { return }
         iconImage = image
         iconSourceURL = nil
@@ -974,7 +1008,18 @@ struct DesktopIconView: View {
     }
 
     private func reloadHistory() {
-        history = DesktopIconService.loadHistory()
+        let records = DesktopIconService.loadHistory()
+        history = records
+        var next: [String: NSImage] = [:]
+        for record in records {
+            guard let name = record.imageFileName else { continue }
+            if let cached = historyImages[name] {
+                next[name] = cached
+            } else if let loaded = DesktopIconService.historyImage(named: name) {
+                next[name] = loaded
+            }
+        }
+        historyImages = next
     }
 
     private func report(_ error: Error, ok: Bool?) {

@@ -6,17 +6,20 @@ public struct CleanupScanPlan: Sendable {
     public let policy: CleanupPathPolicy
     public let fullDiskAccess: CleanupFullDiskAccessStatus
     public let blockedItems: [CleanupScanItem]
+    public let ignoredTargetIDs: Set<String>
 
     public init(
         definitions: [CleanupTargetDefinition],
         policy: CleanupPathPolicy,
         fullDiskAccess: CleanupFullDiskAccessStatus,
-        blockedItems: [CleanupScanItem]
+        blockedItems: [CleanupScanItem],
+        ignoredTargetIDs: Set<String> = []
     ) {
         self.definitions = definitions
         self.policy = policy
         self.fullDiskAccess = fullDiskAccess
         self.blockedItems = blockedItems
+        self.ignoredTargetIDs = ignoredTargetIDs
     }
 }
 
@@ -61,7 +64,8 @@ enum CleanupDiscovery {
         projectActivity: CleanupProjectArtifacts.Activity = .live,
         customProjectRoots: [URL] = [],
         minimumArtifactAgeDays: Int = 0,
-        referenceDate: Date = Date()
+        referenceDate: Date = Date(),
+        ignoredTargetIDs: Set<String> = []
     ) -> CleanupScanPlan {
         let home = homeDirectory.standardizedFileURL
         let fda = fullDiskAccessProbe.probe(homeDirectory: home)
@@ -97,7 +101,8 @@ enum CleanupDiscovery {
             definitions: definitions,
             policy: CleanupService.makePolicy(definitions: definitions, homeDirectory: home),
             fullDiskAccess: fda,
-            blockedItems: containers.blocked
+            blockedItems: containers.blocked,
+            ignoredTargetIDs: ignoredTargetIDs
         )
     }
 
@@ -130,14 +135,16 @@ enum CleanupDiscovery {
         }
     }
 
-    /// 扫描出体积后，把小于 100 MB 的用户/容器缓存折成一行。大项仍单独列出，和 macos-sysdata 一致。
+    /// 扫描出体积后，把小于 100 MB 且未被用户忽略的用户/容器缓存折成一行。大项与白名单忽略项仍单独列出，避免忽略项被并入合并组误清。
     static func coalesceSmallDynamicCaches(
         _ items: [CleanupScanItem],
-        prominentBytes: Int64 = prominentDynamicCacheBytes
+        prominentBytes: Int64 = prominentDynamicCacheBytes,
+        ignoredTargetIDs: Set<String> = []
     ) -> [CleanupScanItem] {
         let groups = DynamicCacheMergeGroup.all
         var smallByPrefix: [String: [CleanupScanItem]] = [:]
         for item in items {
+            guard !ignoredTargetIDs.contains(item.id) else { continue }
             guard let group = groups.first(where: { item.id.hasPrefix($0.idPrefix) }) else { continue }
             guard isSmallMeasuredCache(item, prominentBytes: prominentBytes) else { continue }
             smallByPrefix[group.idPrefix, default: []].append(item)
@@ -151,7 +158,8 @@ enum CleanupDiscovery {
         var inserted: Set<String> = []
         result.reserveCapacity(items.count)
         for item in items {
-            guard let group = groups.first(where: { item.id.hasPrefix($0.idPrefix) }),
+            guard !ignoredTargetIDs.contains(item.id),
+                  let group = groups.first(where: { item.id.hasPrefix($0.idPrefix) }),
                   mergeable.contains(group.idPrefix),
                   isSmallMeasuredCache(item, prominentBytes: prominentBytes)
             else {
@@ -252,7 +260,12 @@ enum CleanupDiscovery {
         return listChildren(of: root).compactMap { child in
             guard let directory = realDirectory(child) else { return nil }
             if CleanupDeniedPaths.contains(directory, homeDirectory: home) { return nil }
-            if isEmptyDirectory(directory) { return nil }
+            do {
+                if try isEmptyDirectory(directory) { return nil }
+            } catch {
+                // EPERM/EACCES 不能静默当成空目录丢弃，保留给 scan 阶段标出 permissionDenied。
+                guard FileSystemHelper.isAccessPermissionError(error) else { return nil }
+            }
             let name = directory.lastPathComponent
             if skipping.contains(name) { return nil }
             return CleanupTargetDefinition(
@@ -439,7 +452,12 @@ enum CleanupDiscovery {
             }
             guard let cacheDir = realDirectory(caches) else { continue }
             if CleanupDeniedPaths.contains(cacheDir, homeDirectory: home) { continue }
-            if isEmptyDirectory(cacheDir) { continue }
+            do {
+                if try isEmptyDirectory(cacheDir) { continue }
+            } catch {
+                // 无权限读取时保留该容器缓存目标，交由 scan 阶段明确报告 permissionDenied。
+                guard FileSystemHelper.isAccessPermissionError(error) else { continue }
+            }
             items.append(
                 CleanupTargetDefinition(
                     id: "\(idPrefix):\(name)",
@@ -617,12 +635,12 @@ enum CleanupDiscovery {
         )) ?? []
     }
 
-    private static func isEmptyDirectory(_ url: URL) -> Bool {
-        let children = (try? FileManager.default.contentsOfDirectory(
+    private static func isEmptyDirectory(_ url: URL) throws -> Bool {
+        let children = try FileManager.default.contentsOfDirectory(
             at: url,
             includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        )) ?? []
+            options: []
+        )
         return children.isEmpty
     }
 

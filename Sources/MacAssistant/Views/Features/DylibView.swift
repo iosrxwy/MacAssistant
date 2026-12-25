@@ -267,10 +267,16 @@ struct DylibView: View {
                 let d = try await Task.detached { try DylibService.dependencies(fileAt: url) }.value
                 let r = (try? await Task.detached { try DylibService.rpaths(fileAt: url) }.value) ?? []
                 let s = try await Task.detached { try DylibService.analyze(fileAt: url) }.value
+                guard fileURL == url else { return }
                 deps = d; rpaths = r; snapshot = s; ok = true
                 log = L("dylibview.loaded", d.count, r.count)
-            } catch { ok = false; log = error.localizedDescription }
-            analysisBusy = false
+            } catch {
+                guard fileURL == url else { return }
+                ok = false; log = error.localizedDescription
+            }
+            if fileURL == url {
+                analysisBusy = false
+            }
         }
     }
 

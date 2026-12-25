@@ -647,7 +647,6 @@
 "ipaflow.log.dylibReplaced" = "Se ha reemplazado el dylib existente por %@";
 "ipaflow.log.resourceAdded" = "Recurso añadido %@";
 "ipaflow.log.resourceReplaced" = "Recurso reemplazado %@";
-"ipaflow.log.resourceReplaced" = "Recurso reemplazado %@";
 "ipaflow.log.displayNameUpdated" = "Nombre para mostrar actualizado";
 "ipaflow.log.shortVersionUpdated" = "Cadena de versión corta actualizada";
 "ipaflow.log.buildVersionUpdated" = "Versión de build actualizada";
@@ -700,7 +699,6 @@
 "ipaflow.finding.resourceMissing" = "No se encuentra el recurso: %@";
 "ipaflow.finding.resourceConflict" = "El destino del recurso ya existe: %@";
 "ipaflow.finding.resourceRemovedComponent" = "El destino del recurso está dentro de un componente seleccionado para eliminación: %@";
-"ipaflow.finding.resourceReplace" = "El recurso reemplazará el destino existente: %@";
 "ipaflow.finding.resourceReplace" = "El recurso reemplazará el destino existente: %@";
 "ipaflow.finding.iconAssetCatalog" = "Esta app usa un catálogo de recursos de iconos moderno. Esta versión no reescribirá un plist incompleto ni reclamará un éxito falso.";
 "ipaflow.finding.iconUnsupported" = "Solo se aceptan recursos de icono PNG e ICNS: %@";
@@ -1804,3 +1802,8 @@
 "rightclick.tpl.dps" = "WPS Presentation";
 "rightclick.tpl.et" = "WPS Spreadsheets";
 "rightclick.tpl.wps" = "WPS Writer";
+
+/* Servicio persistente de batería y energía */
+"battery.daemon.installPrompt" = "MacAssistant necesita instalar su servicio en segundo plano de batería y energía una sola vez para no volver a pedir la contraseña tras reinicios o actualizaciones.";
+"battery.daemon.uninstalled" = "Servicio de batería en segundo plano desinstalado y carga normal restaurada.";
+"battery.daemon.uninstallFailed" = "No se pudo desinstalar el servicio de batería en segundo plano. Inténtalo de nuevo.";

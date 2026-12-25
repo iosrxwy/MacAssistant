@@ -29,8 +29,11 @@ struct ChainedFixupTable {
         guard let command = chainedFixupsCommand(b, sliceOffset: sliceOffset, littleEndian: le) else {
             return nil
         }
-        let payload = sliceOffset + command.dataoff
-        guard command.datasize >= 28, payload >= 0, payload + command.datasize <= b.count else {
+        guard let payload = safeAdd(sliceOffset, command.dataoff),
+              command.datasize >= 28,
+              payload >= 0,
+              payload <= b.count,
+              command.datasize <= b.count - payload else {
             return ChainedFixupTable(
                 usesChains: true, slots: [:], unsupportedFormats: [], symbolsCompressed: false, malformed: true
             )
@@ -41,10 +44,14 @@ struct ChainedFixupTable {
                 usesChains: true, slots: [:], unsupportedFormats: [], symbolsCompressed: false, malformed: true
             )
         }
-        let startsOffset = Int(MachOInspector.readU32(b, payload + 4, le))
-        let importsOffset = Int(MachOInspector.readU32(b, payload + 8, le))
-        let symbolsOffset = Int(MachOInspector.readU32(b, payload + 12, le))
-        let importsCount = Int(MachOInspector.readU32(b, payload + 16, le))
+        guard let startsOffset = Int(exactly: MachOInspector.readU32(b, payload + 4, le)),
+              let importsOffset = Int(exactly: MachOInspector.readU32(b, payload + 8, le)),
+              let symbolsOffset = Int(exactly: MachOInspector.readU32(b, payload + 12, le)),
+              let importsCount = Int(exactly: MachOInspector.readU32(b, payload + 16, le)) else {
+            return ChainedFixupTable(
+                usesChains: true, slots: [:], unsupportedFormats: [], symbolsCompressed: false, malformed: true
+            )
+        }
         let importsFormat = MachOInspector.readU32(b, payload + 20, le)
         let symbolsFormat = MachOInspector.readU32(b, payload + 24, le)
         guard startsOffset >= 0, importsOffset >= 0, symbolsOffset >= 0,
@@ -187,31 +194,36 @@ private struct ChainedFixupsCommand {
     let datasize: Int
 }
 
+private func safeAdd(_ lhs: Int, _ rhs: Int) -> Int? {
+    let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+    return overflow ? nil : sum
+}
+
 private func chainedFixupsCommand(
     _ b: [UInt8],
     sliceOffset: Int,
     littleEndian le: Bool
 ) -> ChainedFixupsCommand? {
-    guard sliceOffset + 32 <= b.count else { return nil }
+    guard sliceOffset >= 0, sliceOffset <= b.count - 32 else { return nil }
     let magic = MachOInspector.readU32(b, sliceOffset, true)
     let is64 = magic == 0xFEED_FACF || magic == 0xCFFA_EDFE
     guard is64 else { return nil }
     let headerSize = 32
-    let ncmds = Int(MachOInspector.readU32(b, sliceOffset + 16, le))
-    guard ncmds >= 0, ncmds < 100_000 else { return nil }
-    var p = sliceOffset + headerSize
+    guard let ncmds = Int(exactly: MachOInspector.readU32(b, sliceOffset + 16, le)),
+          ncmds >= 0, ncmds < 100_000 else { return nil }
+    guard var p = safeAdd(sliceOffset, headerSize) else { return nil }
     for _ in 0..<ncmds {
-        guard p + 8 <= b.count else { return nil }
+        guard p >= 0, p <= b.count - 8 else { return nil }
         let cmd = MachOInspector.readU32(b, p, le)
-        let cmdsize = Int(MachOInspector.readU32(b, p + 4, le))
-        guard cmdsize >= 8, p + cmdsize <= b.count else { return nil }
-        if cmd == 0x8000_0034, p + 16 <= b.count {
-            return ChainedFixupsCommand(
-                dataoff: Int(MachOInspector.readU32(b, p + 8, le)),
-                datasize: Int(MachOInspector.readU32(b, p + 12, le))
-            )
+        guard let cmdsize = Int(exactly: MachOInspector.readU32(b, p + 4, le)),
+              cmdsize >= 8, cmdsize <= b.count - p else { return nil }
+        if cmd == 0x8000_0034, cmdsize >= 16, p <= b.count - 16 {
+            guard let dataoff = Int(exactly: MachOInspector.readU32(b, p + 8, le)),
+                  let datasize = Int(exactly: MachOInspector.readU32(b, p + 12, le)) else { return nil }
+            return ChainedFixupsCommand(dataoff: dataoff, datasize: datasize)
         }
-        p += cmdsize
+        guard let nextP = safeAdd(p, cmdsize) else { return nil }
+        p = nextP
     }
     return nil
 }
@@ -233,27 +245,33 @@ private func importNames(
     case 3: entrySize = 16
     default: return []
     }
-    let importsAt = payload + importsOffset
-    let symbolsAt = payload + symbolsOffset
-    guard importsAt >= payload, symbolsAt >= payload,
-          importsAt + count * entrySize <= payload + payloadSize,
-          symbolsAt <= payload + payloadSize
+    guard let payloadEnd = safeAdd(payload, payloadSize),
+          payloadEnd <= b.count,
+          let importsAt = safeAdd(payload, importsOffset),
+          let symbolsAt = safeAdd(payload, symbolsOffset),
+          importsAt >= payload, symbolsAt >= payload,
+          symbolsAt <= payloadEnd, importsAt <= payloadEnd
     else { return [] }
+    let (tableBytes, mulOverflow) = count.multipliedReportingOverflow(by: entrySize)
+    guard !mulOverflow, tableBytes >= 0, tableBytes <= payloadEnd - importsAt else { return [] }
     var names: [String] = []
     names.reserveCapacity(count)
     for index in 0..<count {
-        let entry = importsAt + index * entrySize
-        let nameOffset: Int
+        guard let entryOffset = safeAdd(importsAt, index * entrySize),
+              entryOffset <= payloadEnd - entrySize else { break }
+        let nameOffset: Int?
         switch format {
         case 3:
-            let word = MachOInspector.readU64(b, entry, le)
-            nameOffset = Int(word >> 32)
+            let word = MachOInspector.readU64(b, entryOffset, le)
+            nameOffset = Int(exactly: word >> 32)
         default:
-            let word = MachOInspector.readU32(b, entry, le)
-            nameOffset = Int(word >> 9)
+            let word = MachOInspector.readU32(b, entryOffset, le)
+            nameOffset = Int(exactly: word >> 9)
         }
-        let stringAt = symbolsAt + nameOffset
-        guard nameOffset >= 0, stringAt >= symbolsAt, stringAt < payload + payloadSize else {
+        guard let offset = nameOffset,
+              offset >= 0,
+              let stringAt = safeAdd(symbolsAt, offset),
+              stringAt >= symbolsAt, stringAt < payloadEnd else {
             names.append("")
             continue
         }
@@ -275,22 +293,25 @@ private func walkChains(
     slots: inout [Int: ChainedFixupTable.Slot],
     unsupported: inout [UInt16]
 ) {
-    let starts = payload + startsOffset
-    guard starts + 4 <= payload + payloadSize, starts + 4 <= b.count else { return }
-    let segCount = Int(MachOInspector.readU32(b, starts, le))
-    guard segCount > 0, segCount < 10_000, starts + 4 + segCount * 4 <= b.count else { return }
+    guard let payloadEnd = safeAdd(payload, payloadSize), payloadEnd <= b.count,
+          let starts = safeAdd(payload, startsOffset),
+          starts >= payload, starts <= payloadEnd - 4 else { return }
+    guard let segCount = Int(exactly: MachOInspector.readU32(b, starts, le)),
+          segCount > 0, segCount < 10_000,
+          segCount <= (payloadEnd - starts - 4) / 4 else { return }
     let maxSlots = 5_000_000
     for segIndex in 0..<segCount {
-        let infoRel = Int(MachOInspector.readU32(b, starts + 4 + segIndex * 4, le))
+        guard let infoRel = Int(exactly: MachOInspector.readU32(b, starts + 4 + segIndex * 4, le)) else { continue }
         if infoRel == 0 { continue }
-        let info = starts + infoRel
-        guard infoRel > 0, info + 22 <= b.count, info + 22 <= payload + payloadSize else { continue }
-        let size = Int(MachOInspector.readU32(b, info, le))
+        guard infoRel > 0,
+              let info = safeAdd(starts, infoRel),
+              info >= starts, info <= payloadEnd - 22 else { continue }
+        guard let size = Int(exactly: MachOInspector.readU32(b, info, le)) else { continue }
         let pageSize = Int(readU16(b, info + 4, le))
         let pointerFormat = readU16(b, info + 6, le)
         let segmentOffset = MachOInspector.readU64(b, info + 8, le)
         let pageCount = Int(readU16(b, info + 20, le))
-        guard size >= 22, info + size <= b.count, pageSize >= 4, pageCount >= 0, pageCount < 1_000_000 else { continue }
+        guard size >= 22, size <= payloadEnd - info, pageSize >= 4, pageCount >= 0, pageCount < 1_000_000 else { continue }
         guard ChainedFixupPointer.decode(raw: 0, format: pointerFormat, imageBase: imageBase) != nil else {
             unsupported.append(pointerFormat)
             continue
@@ -306,7 +327,10 @@ private func walkChains(
             let startsOnPage = chainStartOffsets(pageStarts[pageIndex], pageStarts: pageStarts)
             for offsetInPage in startsOnPage {
                 guard offsetInPage < pageSize else { continue }
-                let pageVM = imageBase &+ segmentOffset &+ UInt64(pageIndex * pageSize) &+ UInt64(offsetInPage)
+                let pageVM = imageBase
+                    &+ segmentOffset
+                    &+ (UInt64(pageIndex) &* UInt64(pageSize))
+                    &+ UInt64(offsetInPage)
                 walkOneChain(
                     b,
                     startVM: pageVM,
@@ -359,14 +383,19 @@ private func walkOneChain(
     while steps < 1_000_000, slots.count < maxSlots {
         steps += 1
         guard let fileOff = fileOffset(forVMAddr: vm, segments: segments, sliceOffset: sliceOffset),
-              fileOff + 8 <= b.count,
+              fileOff >= 0,
+              fileOff <= b.count - 8,
               seen.insert(fileOff).inserted
         else { return }
         let raw = MachOInspector.readU64(b, fileOff, le)
         guard let decoded = ChainedFixupPointer.decode(raw: raw, format: format, imageBase: imageBase) else { return }
         if let ordinal = decoded.bindOrdinal {
-            let index = Int(ordinal)
-            let name = (index >= 0 && index < imports.count && !imports[index].isEmpty) ? imports[index] : nil
+            let name: String?
+            if let index = Int(exactly: ordinal), index >= 0, index < imports.count, !imports[index].isEmpty {
+                name = imports[index]
+            } else {
+                name = nil
+            }
             slots[fileOff] = .bind(name)
         } else if let rebase = decoded.rebase {
             slots[fileOff] = .rebase(rebase)
@@ -377,11 +406,15 @@ private func walkOneChain(
 }
 
 private func fileOffset(forVMAddr vmaddr: UInt64, segments: [MachOSegment], sliceOffset: Int) -> Int? {
-    guard vmaddr != 0 else { return nil }
+    guard vmaddr != 0, sliceOffset >= 0 else { return nil }
     for seg in segments where seg.filesize > 0 {
-        if vmaddr >= seg.vmaddr, vmaddr < seg.vmaddr &+ seg.filesize {
-            return sliceOffset + Int(seg.fileoff &+ (vmaddr &- seg.vmaddr))
-        }
+        guard vmaddr >= seg.vmaddr else { continue }
+        let delta = vmaddr - seg.vmaddr
+        guard delta < seg.filesize else { continue }
+        let (relOff, relOverflow) = seg.fileoff.addingReportingOverflow(delta)
+        guard !relOverflow, let relInt = Int(exactly: relOff) else { continue }
+        guard let absOff = safeAdd(sliceOffset, relInt), absOff >= 0 else { continue }
+        return absOff
     }
     return nil
 }

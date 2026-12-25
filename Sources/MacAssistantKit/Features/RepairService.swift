@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// 占用某端口的进程。
@@ -67,28 +68,18 @@ public enum RepairService {
         if fullReset {
             return "xattr -cr \(q)"
         }
-        return "xattr -rd com.apple.quarantine \(q); xattr -rd com.apple.provenance \(q)"
+        return "xattr -rd com.apple.quarantine \(q)"
     }
 
     /// 去除隔离属性。先尝试普通权限,失败(权限不足)再走系统授权框。
     @discardableResult
     public static func removeQuarantine(app: URL, fullReset: Bool) throws -> CommandResult {
-        let cmd = dequarantineCommand(appPath: app.path, fullReset: fullReset)
-        let local = try Shell.script(cmd)
+        let arguments = fullReset
+            ? ["-cr", app.path]
+            : ["-rd", "com.apple.quarantine", app.path]
+        let local = try Shell.run("/usr/bin/xattr", arguments)
         if needsPrivilege(local) {
-            if fullReset {
-                return try AdminRunner.run(executable: "/usr/bin/xattr", arguments: ["-cr", app.path])
-            }
-            return try AdminRunner.runSequence([
-                try AdminRunner.PrivilegedCommand(
-                    executable: "/usr/bin/xattr",
-                    arguments: ["-rd", "com.apple.quarantine", app.path]
-                ),
-                try AdminRunner.PrivilegedCommand(
-                    executable: "/usr/bin/xattr",
-                    arguments: ["-rd", "com.apple.provenance", app.path]
-                )
-            ])
+            return try AdminRunner.run(executable: "/usr/bin/xattr", arguments: arguments)
         }
         return local
     }
@@ -106,35 +97,194 @@ public enum RepairService {
         return lines.joined(separator: "\n")
     }
 
-    /// ad-hoc 重签名：由内向外逐层签名；`--deep` 不用于签名。
+    /// ad-hoc 重签名：由内向外逐层签名并保留过滤后的 entitlements；`--deep` 不用于签名，仅用于最终校验。
     public static func adhocResign(app: URL, removeSignatureFirst: Bool) throws -> (result: CommandResult, usedLayered: Bool) {
+        let target = try validateResignTarget(app)
+
+        let entWorkDir = try FileSystemHelper.makeTemporaryDirectory(prefix: "repair-resign-ent")
+        defer { try? FileManager.default.removeItem(at: entWorkDir) }
+
+        let (machOs, nestedBundles) = collectResignTargets(in: target)
+
+        // 先在移除旧签名之前提取原包与嵌套 bundle 的 entitlements，并过滤掉团队/沙盒受限键。
+        var entitlementsFiles: [String: URL] = [:]
+        for bundle in nestedBundles + [target] {
+            let ext = bundle.pathExtension.lowercased()
+            guard ext == "app" || ext == "appex" || ext == "xpc" else { continue }
+            guard let original = try? SigningService.signedEntitlements(at: bundle) else { continue }
+            let filtered = filteredResignEntitlements(original)
+            guard !filtered.isEmpty else { continue }
+            let file = entWorkDir.appendingPathComponent("ent-\(UUID().uuidString).plist")
+            let data = try PropertyListSerialization.data(fromPropertyList: filtered, format: .xml, options: 0)
+            try data.write(to: file, options: .atomic)
+            entitlementsFiles[bundle.standardizedFileURL.path] = file
+        }
+
         if removeSignatureFirst {
-            let removal = try BinaryService.removeSignature(fileAt: app)
+            let removal = try BinaryService.removeSignature(fileAt: target)
             guard removal.succeeded else {
                 throw NSError(domain: "RepairService", code: Int(removal.exitCode),
                               userInfo: [NSLocalizedDescriptionKey: removal.combinedOutput])
             }
         }
-        let inner = FileSystemHelper.allFiles(in: app) { MachOIdentifier.isMachO(fileAt: $0) }
-            .sorted { $0.pathComponents.count > $1.pathComponents.count }
-        for file in inner {
-            let result = try BinaryService.adhocSign(fileAt: file)
+
+        // 1. 先签 dylib 与独立 Mach-O（深度倒序）
+        for file in machOs {
+            let result = try BinaryService.adhocSign(fileAt: file, deep: false)
             guard result.succeeded else {
                 throw NSError(domain: "RepairService", code: Int(result.exitCode),
                               userInfo: [NSLocalizedDescriptionKey: L("repair.error.sign-failed", file.lastPathComponent, result.combinedOutput)])
             }
         }
-        let final = try BinaryService.adhocSign(fileAt: app)
+
+        // 2. 再签嵌套 .xpc / .appex / .app / .framework（深度倒序）
+        for bundle in nestedBundles {
+            let ent = entitlementsFiles[bundle.standardizedFileURL.path]
+            let result = try BinaryService.adhocSign(fileAt: bundle, entitlements: ent, deep: false)
+            guard result.succeeded else {
+                throw NSError(domain: "RepairService", code: Int(result.exitCode),
+                              userInfo: [NSLocalizedDescriptionKey: L("repair.error.sign-failed", bundle.lastPathComponent, result.combinedOutput)])
+            }
+        }
+
+        // 3. 最后签主 .app
+        let mainEnt = entitlementsFiles[target.standardizedFileURL.path]
+        let final = try BinaryService.adhocSign(fileAt: target, entitlements: mainEnt, deep: false)
         guard final.succeeded else {
             throw NSError(domain: "RepairService", code: Int(final.exitCode),
                           userInfo: [NSLocalizedDescriptionKey: final.combinedOutput])
         }
-        let verify = try ExternalTool.codesign.run(["--verify", "--strict", "--verbose=4", app.path])
+
+        let verify = try ExternalTool.codesign.run(["--verify", "--deep", "--strict", "--verbose=4", target.path])
         guard verify.succeeded else {
             throw NSError(domain: "RepairService", code: Int(verify.exitCode),
                           userInfo: [NSLocalizedDescriptionKey: L("repair.error.verify-failed", verify.combinedOutput)])
         }
         return (verify, true)
+    }
+
+    internal static func validateResignTarget(_ app: URL) throws -> URL {
+        let original = app.standardizedFileURL
+        let resolved = original.resolvingSymlinksInPath().standardizedFileURL
+
+        let blockedRoots = ["/System", "/Library/Apple"]
+        for root in blockedRoots {
+            if original.path.caseInsensitiveCompare(root) == .orderedSame
+                || original.path.lowercased().hasPrefix(root.lowercased() + "/")
+                || resolved.path.caseInsensitiveCompare(root) == .orderedSame
+                || resolved.path.lowercased().hasPrefix(root.lowercased() + "/")
+            {
+                throw NSError(
+                    domain: "RepairService",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: L("appuninstall.block.systemLocation")]
+                )
+            }
+        }
+
+        let currentApp = Bundle.main.bundleURL.standardizedFileURL.resolvingSymlinksInPath().standardizedFileURL
+        if resolved.path.caseInsensitiveCompare(currentApp.path) == .orderedSame
+            || resolved.path.lowercased().hasPrefix(currentApp.path.lowercased() + "/")
+        {
+            throw NSError(
+                domain: "RepairService",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: L("appuninstall.block.currentApp")]
+            )
+        }
+
+        if let bundleID = MacAppLibrary.bundleID(of: resolved) {
+            if bundleID.lowercased().hasPrefix("com.apple.") {
+                throw NSError(
+                    domain: "RepairService",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: L("appuninstall.block.appleBundle")]
+                )
+            }
+            if let own = Bundle.main.bundleIdentifier,
+               bundleID.caseInsensitiveCompare(own) == .orderedSame {
+                throw NSError(
+                    domain: "RepairService",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: L("appuninstall.block.currentApp")]
+                )
+            }
+        }
+
+        return resolved
+    }
+
+    internal static func filteredResignEntitlements(_ entitlements: [String: Any]) -> [String: Any] {
+        var filtered = AppCloneService.filteredEntitlements(entitlements)
+        filtered.removeValue(forKey: "application-identifier")
+        return filtered
+    }
+
+    private static func isSymbolicLink(_ url: URL) -> Bool {
+        var st = stat()
+        return lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
+    }
+
+    private static func collectResignTargets(in app: URL) -> (machOs: [URL], nestedBundles: [URL]) {
+        let rootPath = app.standardizedFileURL.path
+        let nestedBundleExtensions: Set<String> = ["xpc", "appex", "app", "framework"]
+
+        var nestedBundles: [URL] = []
+        var machOs: [URL] = []
+
+        guard let enumerator = FileManager.default.enumerator(
+            at: app,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        ) else {
+            return ([], [])
+        }
+
+        for case let url as URL in enumerator {
+            if url.lastPathComponent == "_CodeSignature" {
+                enumerator.skipDescendants()
+                continue
+            }
+            if isSymbolicLink(url) {
+                enumerator.skipDescendants()
+                continue
+            }
+            let std = url.standardizedFileURL
+            if std.path == rootPath { continue }
+
+            let ext = std.pathExtension.lowercased()
+            let isDir = FileSystemHelper.isDirectory(std)
+            if isDir {
+                if nestedBundleExtensions.contains(ext) {
+                    nestedBundles.append(std)
+                }
+                continue
+            }
+
+            if MachOIdentifier.isMachO(fileAt: std) {
+                machOs.append(std)
+            }
+        }
+
+        let byDepthDesc: (URL, URL) -> Bool = { lhs, rhs in
+            if lhs.pathComponents.count != rhs.pathComponents.count {
+                return lhs.pathComponents.count > rhs.pathComponents.count
+            }
+            return lhs.path < rhs.path
+        }
+
+        // 主 App 的主可执行文件会在最后签主 .app 时连同 entitlements 一并签名，不必提前裸签一次
+        var mainExecutablePath: String?
+        if let plist = try? IpaService.infoPlist(appBundle: app),
+           let execName = plist["CFBundleExecutable"] as? String,
+           !execName.isEmpty {
+            mainExecutablePath = app.appendingPathComponent("Contents/MacOS/\(execName)").standardizedFileURL.path
+        }
+        let filteredMachOs = machOs
+            .filter { $0.path != mainExecutablePath }
+            .sorted(by: byDepthDesc)
+
+        return (filteredMachOs, nestedBundles.sorted(by: byDepthDesc))
     }
 
     // MARK: - 3. Gatekeeper 只读诊断与官方覆盖流程

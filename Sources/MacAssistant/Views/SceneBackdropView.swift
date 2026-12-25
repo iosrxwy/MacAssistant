@@ -511,9 +511,6 @@ struct WindowSceneChrome: NSViewRepresentable {
                 if let effect = view as? NSVisualEffectView {
                     tuneVisualEffect(effect)
                 }
-                if let field = view as? NSTextField {
-                    NativeFieldChrome.stripBezel(field)
-                }
                 tuneGlassEffect(view)
                 if let split = view as? NSSplitView {
                     tuneSplitView(split)
@@ -596,8 +593,7 @@ struct WindowSceneChrome: NSViewRepresentable {
         }
 
         private func isGlassEffectView(_ view: NSView) -> Bool {
-            let name = String(describing: type(of: view))
-            return name.contains("GlassEffectView") && !name.contains("Container")
+            NSClassFromString("NSGlassEffectView").map { view.isKind(of: $0) } ?? false
         }
 
         private func setGlassStyle(_ view: NSView, clear: Bool) {
@@ -609,6 +605,7 @@ struct WindowSceneChrome: NSViewRepresentable {
                 return
             }
 #endif
+            guard view.responds(to: NSSelectorFromString("setStyle:")) else { return }
             view.setValue(clear ? 1 : 0, forKey: "style")
         }
 
@@ -617,11 +614,17 @@ struct WindowSceneChrome: NSViewRepresentable {
 #if compiler(>=6.2)
             if #available(macOS 26.0, *), let glass = view as? NSGlassEffectView {
                 content = glass.contentView
-            } else {
+            } else if view.responds(to: NSSelectorFromString("contentView")) {
                 content = view.value(forKey: "contentView") as? NSView
+            } else {
+                content = nil
             }
 #else
-            content = view.value(forKey: "contentView") as? NSView
+            if view.responds(to: NSSelectorFromString("contentView")) {
+                content = view.value(forKey: "contentView") as? NSView
+            } else {
+                content = nil
+            }
 #endif
             for sub in view.subviews where sub !== content {
                 let name = String(describing: type(of: sub))
@@ -710,16 +713,18 @@ private struct SceneMotionPauseProbe: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             clearObservers()
+            guard let window else {
+                publish()
+                return
+            }
             observeDefault(NSApplication.didBecomeActiveNotification, object: NSApp)
             observeDefault(NSApplication.didResignActiveNotification, object: NSApp)
             observeDefault(NSApplication.didHideNotification, object: NSApp)
             observeDefault(NSApplication.didUnhideNotification, object: NSApp)
             observeDefault(.NSProcessInfoPowerStateDidChange, object: nil)
-            if let window {
-                observeDefault(NSWindow.didChangeOcclusionStateNotification, object: window)
-                observeDefault(NSWindow.didMiniaturizeNotification, object: window)
-                observeDefault(NSWindow.didDeminiaturizeNotification, object: window)
-            }
+            observeDefault(NSWindow.didChangeOcclusionStateNotification, object: window)
+            observeDefault(NSWindow.didMiniaturizeNotification, object: window)
+            observeDefault(NSWindow.didDeminiaturizeNotification, object: window)
             observeWorkspace(NSWorkspace.screensDidSleepNotification) { [weak self] in
                 self?.displayAsleep = true
                 self?.publish()

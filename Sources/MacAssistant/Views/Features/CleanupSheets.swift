@@ -206,6 +206,7 @@ struct CleanupHistorySheet: View {
 
     @SwiftUI.Environment(\.dismiss) private var dismiss
     @State private var entries: [CleanupHistoryEntry] = []
+    @State private var restorableByID: [String: Bool] = [:]
     @State private var loadError: String?
     @State private var restoringKey: String?
     @State private var restoredKeys: Set<String> = []
@@ -309,14 +310,14 @@ struct CleanupHistorySheet: View {
             .padding(.vertical, 10)
         }
         .frame(width: 640, height: 500)
-        .task { reload() }
+        .task { await reload() }
     }
 
     private func historyEntryCard(_ entry: CleanupHistoryEntry) -> some View {
         let isExpanded = expandedEntryIDs.contains(entry.id)
         let restorableCount = entry.items
             .flatMap(\.trashedItems)
-            .filter { !restoredKeys.contains($0.id) && CleanupService.canRestoreFromTrash($0) }
+            .filter { !restoredKeys.contains($0.id) && (restorableByID[$0.id] ?? false) }
             .count
 
         return VStack(alignment: .leading, spacing: 8) {
@@ -383,7 +384,7 @@ struct CleanupHistorySheet: View {
 
     private func historyItemRow(_ item: CleanupHistoryEntry.Item) -> some View {
         let restorable = item.trashedItems.filter {
-            !restoredKeys.contains($0.id) && CleanupService.canRestoreFromTrash($0)
+            !restoredKeys.contains($0.id) && (restorableByID[$0.id] ?? false)
         }
 
         return VStack(alignment: .leading, spacing: 4) {
@@ -415,7 +416,7 @@ struct CleanupHistorySheet: View {
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(item.trashedItems.prefix(8)) { trashed in
                         let alreadyRestored = restoredKeys.contains(trashed.id)
-                        let canRestore = !alreadyRestored && CleanupService.canRestoreFromTrash(trashed)
+                        let canRestore = !alreadyRestored && (restorableByID[trashed.id] ?? false)
                         HStack(spacing: 6) {
                             Text(URL(fileURLWithPath: trashed.originalPath).lastPathComponent)
                                 .font(.caption2)
@@ -460,17 +461,54 @@ struct CleanupHistorySheet: View {
         }
     }
 
-    private func reload() {
-        do {
-            let loaded = try CleanupService.loadHistory()
-            entries = loaded.reversed()
+    private func reload() async {
+        let outcome: Result<([CleanupHistoryEntry], [String: Bool]), Error> = await Task.detached(
+            priority: .userInitiated
+        ) {
+            do {
+                let loaded = try CleanupService.loadHistory()
+                let reversed = Array(loaded.reversed())
+                var restorable: [String: Bool] = [:]
+                for entry in reversed {
+                    for item in entry.items {
+                        for trashed in item.trashedItems where restorable[trashed.id] == nil {
+                            restorable[trashed.id] = CleanupService.canRestoreFromTrash(trashed)
+                        }
+                    }
+                }
+                return .success((reversed, restorable))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        switch outcome {
+        case let .success((loadedEntries, restorable)):
+            entries = loadedEntries
+            restorableByID = restorable
             if let first = entries.first {
                 expandedEntryIDs.insert(first.id)
             }
             loadError = nil
-        } catch {
+        case let .failure(error):
             loadError = error.localizedDescription
         }
+    }
+
+    private func refreshRestorableFlags() async {
+        let snapshot = entries
+        let updated = await Task.detached(priority: .utility) {
+            var restorable: [String: Bool] = [:]
+            for entry in snapshot {
+                for item in entry.items {
+                    for trashed in item.trashedItems where restorable[trashed.id] == nil {
+                        restorable[trashed.id] = CleanupService.canRestoreFromTrash(trashed)
+                    }
+                }
+            }
+            return restorable
+        }.value
+        restorableByID = updated
     }
 
     private func restoreSingle(_ trashed: CleanupTrashedItem) {
@@ -483,12 +521,15 @@ struct CleanupHistorySheet: View {
             switch outcome {
             case let .success(dest):
                 restoredKeys.insert(trashed.id)
+                restorableByID[trashed.id] = false
                 feedbackIsError = false
                 feedbackMessage = L("cleanupview.history.restoreSuccess", dest.lastPathComponent)
                 onRestored()
+                await refreshRestorableFlags()
             case let .failure(error):
                 feedbackIsError = true
                 feedbackMessage = error.localizedDescription
+                await refreshRestorableFlags()
             }
         }
     }
@@ -512,6 +553,9 @@ struct CleanupHistorySheet: View {
             }.value
             restoringKey = nil
             restoredKeys.formUnion(result.restored)
+            for id in result.restored {
+                restorableByID[id] = false
+            }
             if !result.restored.isEmpty {
                 onRestored()
             }
@@ -522,6 +566,7 @@ struct CleanupHistorySheet: View {
                 feedbackIsError = false
                 feedbackMessage = L("cleanupview.history.restoreBatchSuccess", targetName, result.restored.count)
             }
+            await refreshRestorableFlags()
         }
     }
 

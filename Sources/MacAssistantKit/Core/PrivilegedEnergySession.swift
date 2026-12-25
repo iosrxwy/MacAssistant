@@ -1,10 +1,18 @@
+import CryptoKit
 import Darwin
 import Foundation
+import Security
 
 /// 快捷导航里的能耗模式。`pmset` 必须由 root 执行，系统授权框每次 `osascript` 都会再问一次。
-/// 这里只在第一次切换时拉起一个常驻 root 辅助进程，之后切模式只往它的套接字写一行。
+/// 这里只在第一次切换时安装常驻 LaunchDaemon（或开发模式下拉起临时 root 辅助进程），之后切模式只往它的套接字写一行。
 public final class PrivilegedEnergySession {
     public static let shared = PrivilegedEnergySession()
+
+    public static let daemonLabel = "com.opensource.macassistant.energy"
+    public static let daemonBinaryPath = "/Library/PrivilegedHelperTools/com.opensource.macassistant.energy"
+    public static let daemonPlistPath = "/Library/LaunchDaemons/com.opensource.macassistant.energy.plist"
+    public static let daemonSocketPath = "/var/run/com.opensource.macassistant.energy.sock"
+    public static let expectedProtocolVersion = "2"
 
     public enum Outcome: Equatable {
         case applied
@@ -18,30 +26,87 @@ public final class PrivilegedEnergySession {
         case failed
     }
 
-    private let lock = NSLock()
+    /// 通过 ARC 托管已连接的 Unix 套接字 fd，避免 `stop()` 与阻塞 I/O 并发关闭引发 fd 复用竞态。
+    private final class ManagedSocket {
+        let fd: Int32
+        private let lock = NSLock()
+        private var closed = false
+
+        init(fd: Int32) {
+            self.fd = fd
+        }
+
+        deinit {
+            closeIfNeeded()
+        }
+
+        func shutdown() {
+            lock.lock()
+            let active = !closed && fd >= 0
+            lock.unlock()
+            if active {
+                _ = Darwin.shutdown(fd, SHUT_RDWR)
+            }
+        }
+
+        func closeIfNeeded() {
+            lock.lock()
+            let shouldClose = !closed && fd >= 0
+            closed = true
+            lock.unlock()
+            if shouldClose {
+                Darwin.close(fd)
+            }
+        }
+    }
+
+    /// 仅保护内存状态短读写，绝不跨 180s `openSession` 或 20s `readLine` 持有。
+    private let stateLock = NSLock()
+    /// 串行化所有发往辅助进程的请求与会话建立，防止命令交错。
+    private let ioQueue = DispatchQueue(label: "com.macassistant.privileged-energy.io")
     private var launcher: Process?
-    private var client: Int32 = -1
+    private var socket: ManagedSocket?
+    private var usingDaemon = false
     private var outputPipe: Pipe?
     private var errorPipe: Pipe?
-    private var notes = ""
+    private var generation: UInt64 = 0
 
     private init() {}
 
     /// 常驻 root 辅助进程当前是否已授权并在线。
     public var isAuthorized: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return isReady
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return isReadyLocked
+    }
+
+    /// 常驻 LaunchDaemon 是否已安装（磁盘文件就绪或当前正连接至常驻服务）。
+    public var isDaemonInstalled: Bool {
+        stateLock.lock()
+        let connectedToDaemon = usingDaemon && socket != nil
+        stateLock.unlock()
+        if connectedToDaemon {
+            return true
+        }
+        let fm = FileManager.default
+        return fm.fileExists(atPath: Self.daemonPlistPath)
+            && fm.fileExists(atPath: Self.daemonBinaryPath)
+    }
+
+    /// 尝试静默连接已安装的常驻 LaunchDaemon（零密码弹窗）。
+    @discardableResult
+    public func connectToDaemonIfAvailable() -> Bool {
+        ioQueue.sync {
+            connectToDaemonOnIOQueue()
+        }
     }
 
     /// 改当前电源的能耗模式。0 自动，1 低电量，2 高电量。
     public func apply(onBattery: Bool, mode: Int) -> Outcome {
-        lock.lock()
-        defer { lock.unlock() }
         guard let line = Self.commandLine(onBattery: onBattery, mode: mode) else {
             return .failed
         }
-        switch sendLocked(line, prompt: L("energy.auth.once")) {
+        switch ioQueue.sync(execute: { sendOnIOQueue(line, prompt: L("energy.auth.once")) }) {
         case .ok:
             return .applied
         case .cancelled:
@@ -53,71 +118,147 @@ public final class PrivilegedEnergySession {
 
     /// 执行电池充电控制白名单 SMC 指令（复用同一个常驻 root 辅助进程，只弹一次授权框）。
     public func applyBatterySMC(_ command: String, prompt: String? = nil) -> BatteryHelperOutcome {
-        lock.lock()
-        defer { lock.unlock() }
         guard Self.isAllowedBatterySMCCommand(command) else {
             return .failed
         }
-        return sendLocked(command, prompt: prompt ?? L("battery.auth.once"))
+        let message = prompt ?? L("battery.auth.once")
+        return ioQueue.sync { sendOnIOQueue(command, prompt: message) }
     }
 
     /// 仅在已授权时发指令（不会弹出系统授权框），用于退出/休眠时的清理恢复。
     public func applyBatterySMCIfAuthorized(_ command: String) -> BatteryHelperOutcome {
-        lock.lock()
-        defer { lock.unlock() }
-        guard isReady, Self.isAllowedBatterySMCCommand(command) else {
+        guard Self.isAllowedBatterySMCCommand(command) else {
             return .failed
         }
-        return sendOnExistingSocketLocked(command)
-    }
-
-    /// 退出应用时关掉 root 辅助进程，避免它留在后台。
-    public func stop() {
-        lock.lock()
-        defer { lock.unlock() }
-        if client >= 0 {
-            _ = PrivilegedEnergyIO.writeLine(client, "quit")
+        return ioQueue.sync {
+            if !isAuthorized && !connectToDaemonOnIOQueue() {
+                return .failed
+            }
+            return sendOnExistingSocketOnIOQueue(command)
         }
-        invalidate()
     }
 
-    private func sendLocked(_ line: String, prompt: String) -> BatteryHelperOutcome {
-        if !isReady {
+    /// 退出应用时断开与辅助进程的连接。若是常驻 LaunchDaemon 仅断开客户端套接字，绝不杀死常驻服务。
+    public func stop() {
+        let (sock, proc, wasDaemon) = detachSession()
+        if let sock {
+            _ = PrivilegedEnergyIO.sendQuitNonblocking(sock.fd)
+            sock.shutdown()
+        }
+        if !wasDaemon, let proc, proc.isRunning {
+            proc.terminate()
+        }
+    }
+
+    /// 卸载常驻 LaunchDaemon 并恢复硬件正常充电。
+    public func uninstallDaemon(prompt: String? = nil) -> BatteryHelperOutcome {
+        ioQueue.sync {
+            if isAuthorized || connectToDaemonOnIOQueue() {
+                _ = sendOnExistingSocketOnIOQueue("smc reset")
+            }
+            let (sock, proc, wasDaemon) = detachSession()
+            if let sock {
+                _ = PrivilegedEnergyIO.sendQuitNonblocking(sock.fd)
+                sock.shutdown()
+            }
+            if !wasDaemon, let proc, proc.isRunning {
+                proc.terminate()
+            }
+
+            let script = Self.daemonUninstallScript()
+            let appleScript = AdminRunner.makeScript(for: script, prompt: prompt ?? L("battery.auth.once"))
+            do {
+                let result = try Shell.run("/usr/bin/osascript", ["-e", appleScript])
+                if result.succeeded {
+                    return .ok("")
+                }
+                if AdminRunner.isCancelled(result) {
+                    return .cancelled
+                }
+                return .failed
+            } catch {
+                return .failed
+            }
+        }
+    }
+
+    private func sendOnIOQueue(_ line: String, prompt: String) -> BatteryHelperOutcome {
+        if !isAuthorized {
             invalidate()
             switch openSession(prompt: prompt) {
             case .ready:
                 break
             case .cancelled:
+                invalidate()
                 return .cancelled
             case .failed:
                 invalidate()
                 return .failed
             }
         }
-        return sendOnExistingSocketLocked(line)
+        return sendOnExistingSocketOnIOQueue(line)
     }
 
-    private func sendOnExistingSocketLocked(_ line: String) -> BatteryHelperOutcome {
-        drainPipes()
-        guard client >= 0, PrivilegedEnergyIO.writeLine(client, line) else {
-            invalidate()
-            return .failed
+    private enum SocketSendResult {
+        case outcome(BatteryHelperOutcome)
+        case transportError(wasDaemon: Bool)
+    }
+
+    private func sendOnceOnExistingSocket(_ line: String) -> SocketSendResult {
+        stateLock.lock()
+        let sock = socket
+        let gen = generation
+        let outPipe = outputPipe
+        let errPipe = errorPipe
+        let ready = isReadyLocked
+        let wasDaemon = usingDaemon
+        stateLock.unlock()
+
+        guard ready, let sock else {
+            invalidate(expectedGeneration: gen)
+            return .transportError(wasDaemon: wasDaemon)
+        }
+
+        if let outPipe { _ = PrivilegedEnergyIO.drain(outPipe) }
+        if let errPipe { _ = PrivilegedEnergyIO.drain(errPipe) }
+
+        guard PrivilegedEnergyIO.writeLine(sock.fd, line) else {
+            invalidate(expectedGeneration: gen)
+            return .transportError(wasDaemon: wasDaemon)
         }
         do {
-            let reply = try PrivilegedEnergyIO.readLine(client, timeout: 20)
+            let reply = try PrivilegedEnergyIO.readLine(sock.fd, timeout: 20)
             if reply == "ok" {
-                return .ok("")
+                return .outcome(.ok(""))
             }
             if reply.hasPrefix("ok ") {
-                return .ok(String(reply.dropFirst(3)))
+                return .outcome(.ok(String(reply.dropFirst(3))))
             }
             if reply == "no" {
-                return .failed
+                return .outcome(.failed)
             }
-            invalidate()
-            return .failed
+            invalidate(expectedGeneration: gen)
+            return .transportError(wasDaemon: wasDaemon)
         } catch {
-            invalidate()
+            invalidate(expectedGeneration: gen)
+            return .transportError(wasDaemon: wasDaemon)
+        }
+    }
+
+    private func sendOnExistingSocketOnIOQueue(_ line: String) -> BatteryHelperOutcome {
+        switch sendOnceOnExistingSocket(line) {
+        case let .outcome(result):
+            return result
+        case let .transportError(wasDaemon):
+            // 常驻 daemon 空闲 30s 会断开客户端连接，此处无感重连一次并重试命令。
+            if wasDaemon, connectToDaemonOnIOQueue() {
+                switch sendOnceOnExistingSocket(line) {
+                case let .outcome(retryResult):
+                    return retryResult
+                case .transportError:
+                    return .failed
+                }
+            }
             return .failed
         }
     }
@@ -175,24 +316,168 @@ public final class PrivilegedEnergySession {
 
     static func helperPath() -> String? {
         guard let executable = Bundle.main.executableURL else { return nil }
+        return helperPath(bundleURL: Bundle.main.bundleURL, executableURL: executable)
+    }
+
+    static func helperPath(bundleURL: URL, executableURL: URL) -> String? {
         let name = "MacAssistantEnergyHelper"
-        let helpers = executable
+        let helpers = executableURL
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .appendingPathComponent("Helpers")
             .appendingPathComponent(name)
-        let sibling = executable
+        let sibling = executableURL
             .deletingLastPathComponent()
             .appendingPathComponent(name)
-        let files = FileManager.default
-        for url in [helpers, sibling] where files.isExecutableFile(atPath: url.path) {
-            return url.path
+
+        let resolvedBundle = bundleURL.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedExecDir = executableURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        let resolvedExecutable = executableURL.resolvingSymlinksInPath().standardizedFileURL
+        let isAppBundle = resolvedBundle.pathExtension.lowercased() == "app"
+
+        for candidate in [helpers, sibling] {
+            guard isRegularNonSymlinkExecutable(at: candidate) else { continue }
+            let resolved = candidate.resolvingSymlinksInPath().standardizedFileURL
+            guard isRegularNonSymlinkExecutable(at: resolved) else { continue }
+            guard isContained(resolved, within: resolvedBundle) || isContained(resolved, within: resolvedExecDir) else {
+                continue
+            }
+            if isAppBundle, !verifyHelperCodeSignatureIfHostSigned(helperURL: resolved, hostExecutableURL: resolvedExecutable) {
+                continue
+            }
+            return resolved.path
         }
         return nil
     }
 
-    private var isReady: Bool {
-        client >= 0 && launcher?.isRunning == true
+    private static func isRegularNonSymlinkExecutable(at url: URL) -> Bool {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return false }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        return FileManager.default.isExecutableFile(atPath: url.path)
+    }
+
+    private static func isContained(_ url: URL, within root: URL) -> Bool {
+        let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        return url.path.hasPrefix(prefix)
+    }
+
+    private static func verifyHelperCodeSignatureIfHostSigned(helperURL: URL, hostExecutableURL: URL) -> Bool {
+        var hostCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(hostExecutableURL as CFURL, [], &hostCode) == errSecSuccess,
+              let hostCode else {
+            return true
+        }
+        // 只验证宿主可执行文件本身，避免恶意替换 Contents/Helpers 后反过来导致宿主校验失败而绕过检查。
+        let hostCheckFlags = SecCSFlags(rawValue: kSecCSDoNotValidateResources)
+        guard SecStaticCodeCheckValidity(hostCode, hostCheckFlags, nil) == errSecSuccess else {
+            return true
+        }
+
+        var helperCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(helperURL as CFURL, [], &helperCode) == errSecSuccess,
+              let helperCode,
+              SecStaticCodeCheckValidity(helperCode, [], nil) == errSecSuccess else {
+            return false
+        }
+
+        let hostInfo = signingDetails(for: hostCode)
+        let helperInfo = signingDetails(for: helperCode)
+        if let hostTeam = hostInfo.teamID {
+            guard helperInfo.teamID == hostTeam else { return false }
+        }
+        if !hostInfo.isAdHoc && helperInfo.isAdHoc {
+            return false
+        }
+        return true
+    }
+
+    private static func signingDetails(for code: SecStaticCode) -> (teamID: String?, isAdHoc: Bool) {
+        var info: CFDictionary?
+        let noNetFlags = SecCSFlags(rawValue: kSecCSSigningInformation | (1 << 29))
+        var status = SecCodeCopySigningInformation(code, noNetFlags, &info)
+        if status != errSecSuccess || info == nil {
+            status = SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info)
+        }
+        guard status == errSecSuccess, let dict = info as? [String: Any] else {
+            return (nil, true)
+        }
+        let rawTeam = (dict[kSecCodeInfoTeamIdentifier as String] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let teamID = (rawTeam?.isEmpty == false) ? rawTeam : nil
+        let flags = (dict[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value ?? 0
+        let isAdHoc = (flags & SecCodeSignatureFlags.adhoc.rawValue) != 0
+        return (teamID, isAdHoc)
+    }
+
+    static func daemonInstallScript(helperPath: String, expectedSHA256: String, uid: uid_t) -> String {
+        let qHelper = AdminRunner.shellQuote(helperPath)
+        let qHash = AdminRunner.shellQuote(expectedSHA256.lowercased())
+        let qBinDir = AdminRunner.shellQuote("/Library/PrivilegedHelperTools")
+        let qBin = AdminRunner.shellQuote(daemonBinaryPath)
+        let qDaemonDir = AdminRunner.shellQuote("/Library/LaunchDaemons")
+        let qPlist = AdminRunner.shellQuote(daemonPlistPath)
+        let qTarget = AdminRunner.shellQuote("system/\(daemonLabel)")
+        let plistLines = [
+            #"<?xml version="1.0" encoding="UTF-8"?>"#,
+            #"<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">"#,
+            #"<plist version="1.0">"#,
+            #"<dict>"#,
+            #"    <key>Label</key>"#,
+            #"    <string>\#(daemonLabel)</string>"#,
+            #"    <key>ProgramArguments</key>"#,
+            #"    <array>"#,
+            #"        <string>\#(daemonBinaryPath)</string>"#,
+            #"        <string>--daemon</string>"#,
+            #"        <string>\#(daemonSocketPath)</string>"#,
+            #"        <string>--uid</string>"#,
+            #"        <string>\#(uid)</string>"#,
+            #"    </array>"#,
+            #"    <key>RunAtLoad</key>"#,
+            #"    <true/>"#,
+            #"    <key>KeepAlive</key>"#,
+            #"    <true/>"#,
+            #"</dict>"#,
+            #"</plist>"#
+        ]
+        let quotedPlistLines = plistLines.map(AdminRunner.shellQuote).joined(separator: " ")
+        return [
+            "set -e",
+            "ACTUAL=$(/usr/bin/shasum -a 256 \(qHelper) | /usr/bin/awk '{print $1}')",
+            "[ \"$ACTUAL\" = \(qHash) ]",
+            "/bin/launchctl bootout \(qTarget) 2>/dev/null || true",
+            "/usr/bin/install -d -o root -g wheel -m 0755 \(qBinDir)",
+            "/usr/bin/install -o root -g wheel -m 0755 \(qHelper) \(qBin)",
+            "/usr/bin/install -d -o root -g wheel -m 0755 \(qDaemonDir)",
+            "TMP_PLIST=\(AdminRunner.shellQuote(daemonPlistPath + ".tmp."))$$",
+            "/usr/bin/printf '%s\\n' \(quotedPlistLines) > \"$TMP_PLIST\"",
+            "/usr/sbin/chown root:wheel \"$TMP_PLIST\"",
+            "/bin/chmod 0644 \"$TMP_PLIST\"",
+            "/bin/mv -f \"$TMP_PLIST\" \(qPlist)",
+            "/bin/launchctl enable \(qTarget) 2>/dev/null || true",
+            "/bin/launchctl bootstrap system \(qPlist)"
+        ].joined(separator: "; ")
+    }
+
+    static func daemonUninstallScript() -> String {
+        let qTarget = AdminRunner.shellQuote("system/\(daemonLabel)")
+        let qPlist = AdminRunner.shellQuote(daemonPlistPath)
+        let qBin = AdminRunner.shellQuote(daemonBinaryPath)
+        let qSock = AdminRunner.shellQuote(daemonSocketPath)
+        return [
+            "/bin/launchctl bootout \(qTarget) 2>/dev/null || true",
+            "/bin/rm -f \(qPlist) \(qBin) \(qSock)"
+        ].joined(separator: "; ")
+    }
+
+    private static func sha256Hex(ofFileAt path: String) -> String? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private var isReadyLocked: Bool {
+        socket != nil && (usingDaemon || launcher?.isRunning == true)
     }
 
     private enum Start {
@@ -201,7 +486,117 @@ public final class PrivilegedEnergySession {
         case failed
     }
 
+    private func connectToDaemonOnIOQueue() -> Bool {
+        if isAuthorized {
+            return true
+        }
+        var st = stat()
+        guard lstat(Self.daemonSocketPath, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFSOCK
+        else {
+            return false
+        }
+        let fd = PrivilegedEnergyIO.connect(Self.daemonSocketPath)
+        guard fd >= 0 else {
+            return false
+        }
+        guard PrivilegedEnergyIO.isRootPeer(fd) else {
+            Darwin.close(fd)
+            return false
+        }
+        guard PrivilegedEnergyIO.writeLine(fd, "version") else {
+            Darwin.close(fd)
+            return false
+        }
+        do {
+            let reply = try PrivilegedEnergyIO.readLine(fd, timeout: 2)
+            guard reply == "ok \(Self.expectedProtocolVersion)" else {
+                Darwin.close(fd)
+                return false
+            }
+        } catch {
+            Darwin.close(fd)
+            return false
+        }
+
+        stateLock.lock()
+        generation &+= 1
+        let oldSock = socket
+        let oldProc = launcher
+        let oldWasDaemon = usingDaemon
+        socket = ManagedSocket(fd: fd)
+        usingDaemon = true
+        launcher = nil
+        outputPipe = nil
+        errorPipe = nil
+        stateLock.unlock()
+
+        oldSock?.shutdown()
+        if !oldWasDaemon, let oldProc, oldProc.isRunning {
+            oldProc.terminate()
+        }
+        return true
+    }
+
     private func openSession(prompt: String) -> Start {
+        if connectToDaemonOnIOQueue() {
+            return .ready
+        }
+        if Bundle.main.bundleURL.pathExtension.lowercased() == "app" {
+            switch installAndConnectDaemon(prompt: prompt) {
+            case .ready:
+                return .ready
+            case .cancelled:
+                return .cancelled
+            case .failed:
+                return openTemporarySession(prompt: prompt)
+            }
+        }
+        return openTemporarySession(prompt: prompt)
+    }
+
+    private func installAndConnectDaemon(prompt: String) -> Start {
+        guard let helper = Self.helperPath(),
+              let hash = Self.sha256Hex(ofFileAt: helper)
+        else {
+            return .failed
+        }
+
+        stateLock.lock()
+        let startGeneration = generation
+        stateLock.unlock()
+
+        let script = Self.daemonInstallScript(helperPath: helper, expectedSHA256: hash, uid: getuid())
+        let appleScript = AdminRunner.makeScript(for: script, prompt: prompt)
+        do {
+            let result = try Shell.run("/usr/bin/osascript", ["-e", appleScript])
+            if !result.succeeded {
+                if AdminRunner.isCancelled(result) {
+                    return .cancelled
+                }
+                return .failed
+            }
+        } catch {
+            return .failed
+        }
+
+        let deadline = Date().addingTimeInterval(3.5)
+        while Date() < deadline {
+            stateLock.lock()
+            let invalidated = generation != startGeneration
+            stateLock.unlock()
+            if invalidated {
+                return .failed
+            }
+            if connectToDaemonOnIOQueue() {
+                return .ready
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        return connectToDaemonOnIOQueue() ? .ready : .failed
+    }
+
+    private func openTemporarySession(prompt: String) -> Start {
         guard let helper = Self.helperPath(),
               let listener = PrivilegedEnergyIO.makeListener()
         else { return .failed }
@@ -219,20 +614,53 @@ public final class PrivilegedEnergySession {
         process.standardError = errors
         PrivilegedEnergyIO.setNonblocking(output)
         PrivilegedEnergyIO.setNonblocking(errors)
-        outputPipe = output
-        errorPipe = errors
+
+        stateLock.lock()
+        let startGeneration = generation
+        stateLock.unlock()
+
         do {
             try process.run()
         } catch {
             return .failed
         }
-        launcher = process
+
+        stateLock.lock()
+        let stoppedBeforeLaunch = generation != startGeneration
+        if !stoppedBeforeLaunch {
+            launcher = process
+            usingDaemon = false
+            outputPipe = output
+            errorPipe = errors
+        }
+        stateLock.unlock()
+        if stoppedBeforeLaunch {
+            if process.isRunning { process.terminate() }
+            return .failed
+        }
+
+        var notes = ""
+        func appendPipes() {
+            notes += PrivilegedEnergyIO.drain(output)
+            notes += PrivilegedEnergyIO.drain(errors)
+            if notes.count > 4000 {
+                notes = String(notes.suffix(2000))
+            }
+        }
 
         let deadline = Date().addingTimeInterval(180)
         while true {
-            drainPipes()
+            stateLock.lock()
+            let invalidated = generation != startGeneration
+            stateLock.unlock()
+            if invalidated {
+                if process.isRunning { process.terminate() }
+                return .failed
+            }
+
+            appendPipes()
             if !process.isRunning {
-                drainPipes()
+                appendPipes()
                 let text = notes
                 if AdminRunner.isCancelled(CommandResult(exitCode: process.terminationStatus, stdout: text, stderr: text)) {
                     return .cancelled
@@ -247,8 +675,19 @@ public final class PrivilegedEnergySession {
             do {
                 let fd = try PrivilegedEnergyIO.acceptOne(listener.fd, timeout: min(0.2, remaining))
                 if PrivilegedEnergyIO.isRootPeer(fd) {
-                    client = fd
-                    return .ready
+                    stateLock.lock()
+                    let stillValid = generation == startGeneration && launcher === process
+                    if stillValid {
+                        socket = ManagedSocket(fd: fd)
+                        usingDaemon = false
+                    }
+                    stateLock.unlock()
+                    if stillValid {
+                        return .ready
+                    }
+                    Darwin.close(fd)
+                    if process.isRunning { process.terminate() }
+                    return .failed
                 }
                 Darwin.close(fd)
             } catch EnergyPipeError.timeout {
@@ -260,31 +699,29 @@ public final class PrivilegedEnergySession {
         }
     }
 
-    private func invalidate() {
-        let fd = client
-        client = -1
-        if fd >= 0 {
-            Darwin.close(fd)
+    private func detachSession(expectedGeneration: UInt64? = nil) -> (ManagedSocket?, Process?, Bool) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if let expectedGeneration, generation != expectedGeneration {
+            return (nil, nil, false)
         }
-        if let launcher, launcher.isRunning {
-            launcher.terminate()
-        }
+        generation &+= 1
+        let sock = socket
+        socket = nil
+        let proc = launcher
         launcher = nil
-        drainPipes()
+        let wasDaemon = usingDaemon
+        usingDaemon = false
         outputPipe = nil
         errorPipe = nil
-        notes = ""
+        return (sock, proc, wasDaemon)
     }
 
-    private func drainPipes() {
-        if let outputPipe {
-            notes += PrivilegedEnergyIO.drain(outputPipe)
-        }
-        if let errorPipe {
-            notes += PrivilegedEnergyIO.drain(errorPipe)
-        }
-        if notes.count > 4000 {
-            notes = String(notes.suffix(2000))
+    private func invalidate(expectedGeneration: UInt64? = nil) {
+        let (sock, proc, wasDaemon) = detachSession(expectedGeneration: expectedGeneration)
+        sock?.shutdown()
+        if !wasDaemon, let proc, proc.isRunning {
+            proc.terminate()
         }
     }
 }
@@ -365,6 +802,15 @@ enum PrivilegedEnergyIO {
         var uid: uid_t = 1
         var gid: gid_t = 1
         return getpeereid(fd, &uid, &gid) == 0 && uid == 0
+    }
+
+    static func sendQuitNonblocking(_ fd: Int32) -> Bool {
+        let bytes = Array("quit\n".utf8)
+        return bytes.withUnsafeBytes { buffer -> Bool in
+            guard let base = buffer.baseAddress else { return false }
+            let sent = Darwin.send(fd, base, bytes.count, MSG_DONTWAIT)
+            return sent == bytes.count
+        }
     }
 
     static func writeLine(_ fd: Int32, _ line: String) -> Bool {

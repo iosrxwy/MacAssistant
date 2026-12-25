@@ -321,7 +321,6 @@
 "ipaview.resourceDestination" = "App 內目標相對路徑";
 "ipaview.replaceExisting" = "替換已有內容";
 "ipaview.removeResource" = "移除資源";
-"ipaview.replaceExisting" = "替換已有內容";
 
 "ipaview.section.targets" = "3. 每個 dylib 的目標 Mach-O";
 "ipaview.targets.note" = "預設只打主程式。3→2→ProtobufLite 只是某一條外掛的可選指定，不是預設。列表裡點哪檔就打哪檔。微信主程式和分享擴充套件共用同一份 framework 時，一般不用再打 WeChatShareExtensionNew。Watch/App Clip 不會預設選擇。";
@@ -1110,6 +1109,9 @@
 /* RootView */
 "root.appName" = "Mac 小助手";
 "root.tagline" = "原生系統與開發工具箱";
+"root.sidebar.show" = "顯示側邊欄";
+"root.sidebar.hide" = "隱藏側邊欄";
+"root.sidebar.toggle" = "切換側邊欄";
 "root.accessibility.selected" = "已選擇";
 "root.section.system" = "系統工具";
 "root.section.apps" = "應用管理";
@@ -1200,6 +1202,10 @@
 "about.automaticUpdateCheck.hint" = "開啟後每天最多自動檢查一次";
 "about.updatePrivacy" = "僅向 GitHub 查詢版本號，不上傳任何資訊；不會自動下載或安裝。";
 "about.revealDownload" = "在訪達中顯示";
+"update.alert.title" = "發現新版本";
+"update.alert.download" = "下載更新";
+"update.alert.skip" = "略過此版本";
+"update.alert.later" = "稍後提醒";
 "about.buildKind.notarized" = "已公證發行版（Developer ID）";
 "about.buildKind.development" = "開發構建（ad-hoc，未公證）";
 "about.buildKind.development.hint" = "這是未經 Apple 公證的 ad-hoc 構建，首次開啟時 macOS 可能會攔截。若被攔截，請前往「系統設定 → 隱私與安全性」，找到對應提示後點「仍要開啟」。";
@@ -2515,3 +2521,18 @@
 "rightclick.qr.saveTitle" = "儲存二維碼";
 "rightclick.qr.title" = "產生二維碼";
 "rightclick.qr.tooLong" = "內容過長，無法產生二維碼";
+
+/* 背景電池服務與額度本機快取 */
+"battery.authPrompt.title" = "電池充電限制需要授權";
+"battery.authPrompt.message" = "已開啟充電上限（%d%%）。授權安裝背景電池服務後，重啟應用、重啟電腦與一般更新都無需再次輸入密碼。";
+"battery.authPrompt.authorize" = "立即授權";
+"battery.authPrompt.later" = "稍後再說";
+"battery.authPrompt.disable" = "關閉充電限制";
+"battery.auth.banner.activeLimit" = "已開啟充電上限（%d%%），但背景電池服務尚未授權。授權一次後，重啟與一般更新無需再輸密碼。";
+"battery.daemon.active" = "背景服務已常駐 · 重啟免授權";
+"battery.daemon.uninstall" = "卸載背景服務";
+"battery.daemon.uninstall.title" = "卸載背景電池服務？";
+"battery.daemon.uninstall.message" = "將移除常駐背景服務並恢復正常充電。下次開啟充電限制時需要重新輸入一次管理員密碼。";
+"aiquota.vault.title" = "本機加密憑據快取";
+"aiquota.vault.detail" = "已安全加密快取一次授權讀取的額度憑據（0600 僅目前使用者可讀），重啟應用與更新版本後無需重複輸入鑰匙圈密碼。";
+"aiquota.vault.clear" = "清除快取";

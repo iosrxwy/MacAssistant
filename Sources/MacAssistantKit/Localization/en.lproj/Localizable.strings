@@ -647,7 +647,6 @@
 "ipaflow.log.dylibReplaced" = "Replaced the existing dylib with %@";
 "ipaflow.log.resourceAdded" = "Added resource %@";
 "ipaflow.log.resourceReplaced" = "Replaced resource %@";
-"ipaflow.log.resourceReplaced" = "Replaced resource %@";
 "ipaflow.log.displayNameUpdated" = "Updated the display name";
 "ipaflow.log.shortVersionUpdated" = "Updated the short version string";
 "ipaflow.log.buildVersionUpdated" = "Updated the build version";
@@ -658,7 +657,7 @@
 "ipaflow.log.iconsCopied" = "Copied and registered %d icon files";
 "ipaflow.log.fileSharingEnabled" = "Enabled Files app / iTunes file sharing";
 "ipaflow.log.whiteIconRepaired" = "Repaired icon metadata";
-"ipaflow.log.assetsCarRenditionRemoved" = "是%@删除Assets.car中%@";
+"ipaflow.log.assetsCarRenditionRemoved" = "Removed from %@ Assets.car: %@";
 "ipaflow.log.voipRemoved" = "Removed VOIP background mode";
 "ipaflow.log.urlSchemesRemoved" = "Removed app URL scheme registrations";
 "ipaflow.log.componentRemoved" = "Removed %@ as confirmed in the plan";
@@ -675,7 +674,7 @@
 "ipaflow.progress.removeWatch" = "Remove Watch components";
 "ipaflow.progress.removeAppClips" = "Remove App Clip";
 "ipaflow.progress.fileSharing" = "Enable file sharing";
-"ipaflow.progress.assetsCarRemoved" = "是%@删除Assets.car中%@";
+"ipaflow.progress.assetsCarRemoved" = "Removed from %@ Assets.car: %@";
 "ipaflow.progress.zip" = "Zip injected project";
 "ipaflow.progress.zipPercent" = "Zip progress (%d%%)";
 "ipaflow.progress.zipOK" = "Zipped IPA %@";
@@ -700,7 +699,6 @@
 "ipaflow.finding.resourceMissing" = "Can't find the resource: %@";
 "ipaflow.finding.resourceConflict" = "The resource destination already exists: %@";
 "ipaflow.finding.resourceRemovedComponent" = "The resource destination is inside a component selected for removal: %@";
-"ipaflow.finding.resourceReplace" = "The resource will replace the existing destination: %@";
 "ipaflow.finding.resourceReplace" = "The resource will replace the existing destination: %@";
 "ipaflow.finding.iconAssetCatalog" = "This app uses a modern icon asset catalog. This version won't rewrite an incomplete plist and claim a false success.";
 "ipaflow.finding.iconUnsupported" = "Only PNG and ICNS icon resources are accepted: %@";
@@ -1804,3 +1802,8 @@
 "rightclick.tpl.dps" = "WPS Presentation";
 "rightclick.tpl.et" = "WPS Spreadsheets";
 "rightclick.tpl.wps" = "WPS Writer";
+
+/* Persistent Battery & Energy Service */
+"battery.daemon.installPrompt" = "MacAssistant needs to install its background battery & energy service once so restarts and routine updates won't prompt for your password again.";
+"battery.daemon.uninstalled" = "Background battery service uninstalled and normal charging restored.";
+"battery.daemon.uninstallFailed" = "Failed to uninstall the background battery service. Please try again.";

@@ -7,6 +7,7 @@ struct BatteryView: View {
     @State private var copiedDiagnostics = false
     @State private var sliderValue: Double = 80
     @State private var isDraggingSlider = false
+    @State private var showUninstallDaemonConfirm = false
 
     private var snap: BatteryDetailedSnapshot { controller.snapshot }
     private var settings: BatteryChargeSettings { controller.settings }
@@ -19,7 +20,10 @@ struct BatteryView: View {
             title: SidebarItem.battery.title,
             subtitle: L("battery.subtitle")
         ) {
-            if !snap.isPresent {
+            if !controller.hasLoadedSnapshot {
+                ProgressView()
+                    .frame(maxWidth: .infinity, minHeight: 160)
+            } else if !snap.isPresent {
                 noBatteryCard
             } else {
                 feedbackBanners
@@ -67,6 +71,17 @@ struct BatteryView: View {
                 sliderValue = Double(newVal)
             }
         }
+        .alert(
+            L("battery.daemon.uninstall.title"),
+            isPresented: $showUninstallDaemonConfirm
+        ) {
+            Button(L("battery.daemon.uninstall"), role: .destructive) {
+                controller.uninstallBackgroundService()
+            }
+            Button(L("common.cancel"), role: .cancel) {}
+        } message: {
+            Text(L("battery.daemon.uninstall.message"))
+        }
     }
 
     // MARK: - 无电池提示（Mac mini / Mac Studio / iMac）
@@ -95,6 +110,19 @@ struct BatteryView: View {
 
     @ViewBuilder
     private var feedbackBanners: some View {
+        if settings.limitEnabled && probe.canControlCharging && !controller.isHelperAuthorized && !controller.isAuthorizing {
+            NoticeBanner(
+                text: L("battery.auth.banner.activeLimit", settings.chargeLimitPercent),
+                icon: "exclamationmark.shield.fill",
+                tint: .orange
+            ) {
+                Button(L("battery.auth.button")) {
+                    controller.authorizeHelper()
+                }
+                .softActionButtonStyle(.prominent)
+                .controlSize(.small)
+            }
+        }
         if let error = controller.lastError, !error.isEmpty {
             NoticeBanner(text: error, icon: "exclamationmark.triangle.fill", tint: .orange)
         }
@@ -157,9 +185,15 @@ struct BatteryView: View {
                             if probe.canControlCharging {
                                 Text("·")
                                     .foregroundStyle(.tertiary)
-                                Text(controller.isHelperAuthorized ? L("battery.auth.ready") : L("battery.auth.needed"))
-                                    .font(.caption)
-                                    .foregroundStyle(controller.isHelperAuthorized ? .green : .secondary)
+                                if controller.isDaemonInstalled {
+                                    Text(L("battery.daemon.active"))
+                                        .font(.caption)
+                                        .foregroundStyle(.green)
+                                } else {
+                                    Text(controller.isHelperAuthorized ? L("battery.auth.ready") : L("battery.auth.needed"))
+                                        .font(.caption)
+                                        .foregroundStyle(controller.isHelperAuthorized ? .green : .secondary)
+                                }
                             }
                         }
                     }
@@ -180,12 +214,23 @@ struct BatteryView: View {
                         if controller.isAuthorizing {
                             ProgressView()
                                 .controlSize(.small)
-                        } else if probe.canControlCharging && !controller.isHelperAuthorized {
-                            Button(L("battery.auth.button")) {
-                                controller.authorizeHelper()
+                        } else if probe.canControlCharging {
+                            HStack(spacing: 6) {
+                                if !controller.isHelperAuthorized {
+                                    Button(L("battery.auth.button")) {
+                                        controller.authorizeHelper()
+                                    }
+                                    .softActionButtonStyle(.secondary)
+                                    .controlSize(.small)
+                                }
+                                if controller.isDaemonInstalled {
+                                    Button(L("battery.daemon.uninstall")) {
+                                        showUninstallDaemonConfirm = true
+                                    }
+                                    .softActionButtonStyle(.secondary)
+                                    .controlSize(.small)
+                                }
                             }
-                            .softActionButtonStyle(.secondary)
-                            .controlSize(.small)
                         }
                     }
                 }
@@ -423,24 +468,26 @@ struct BatteryView: View {
                     }
                 }
 
-                Divider()
+                if probe.backend == .bclm {
+                    Divider()
 
-                // 退出时恢复默认充电
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L("battery.restoreOnQuit.title"))
-                            .font(.subheadline.weight(.medium))
-                        Text(L("battery.restoreOnQuit.detail"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    // 退出时恢复默认充电（仅 Intel 硬件 BCLM 支持退出后继续保持上限）
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L("battery.restoreOnQuit.title"))
+                                .font(.subheadline.weight(.medium))
+                            Text(L("battery.restoreOnQuit.detail"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { settings.restoreOnQuit },
+                            set: { controller.setRestoreOnQuit($0) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
                     }
-                    Spacer()
-                    Toggle("", isOn: Binding(
-                        get: { settings.restoreOnQuit },
-                        set: { controller.setRestoreOnQuit($0) }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
                 }
             }
         }

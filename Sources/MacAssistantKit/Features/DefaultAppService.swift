@@ -2,6 +2,7 @@
 import AppKit
 #endif
 import CoreServices
+import Darwin
 import Foundation
 import UniformTypeIdentifiers
 
@@ -112,10 +113,11 @@ public enum DefaultAppTypeScope: Equatable, Sendable {
     }
 
     /// `public.png` 只影响 png。`public.plain-text` 会连带 txt 以外的纯文本。
-    /// `public.data` 几乎是所有文件，直接拒绝。
+    /// `public.data` 几乎是所有文件，直接拒绝；动态 UTI (`dyn.*`) 不可可靠持久化，按未知类型处理。
     public static func classify(_ identifier: String?) -> DefaultAppTypeScope {
         guard let identifier, !identifier.isEmpty else { return .unknown }
-        if identifier.hasPrefix("dyn.") { return .specific(identifier) }
+        if identifier.hasPrefix("dyn.") { return .unknown }
+        if let type = UTType(identifier), type.isDynamic { return .unknown }
         if unsafeIdentifiers.contains(identifier) { return .unsafe(identifier) }
         if sharedIdentifiers.contains(identifier) { return .shared(identifier) }
         return .specific(identifier)
@@ -539,13 +541,14 @@ public enum DefaultAppNaming {
 }
 
 #if canImport(AppKit)
-public struct SystemDefaultAppLaunchServices: DefaultAppLaunchServices {
+public struct SystemDefaultAppLaunchServices: DefaultAppLaunchServices, Sendable {
     public init() {}
 
     public func contentTypeIdentifier(forExtension fileExtension: String) -> String? {
         let ext = fileExtension.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !ext.isEmpty else { return nil }
-        return UTType(filenameExtension: ext)?.identifier
+        guard let type = UTType(filenameExtension: ext), !type.isDynamic else { return nil }
+        return type.identifier
     }
 
     public func defaultApplication(forContentType identifier: String) -> URL? {
@@ -563,17 +566,17 @@ public struct SystemDefaultAppLaunchServices: DefaultAppLaunchServices {
     }
 
     public func setDefaultApplication(at app: URL, forContentType identifier: String) async throws {
-        guard let type = UTType(identifier) else { throw DefaultAppError.unknownType }
+        guard let type = UTType(identifier), !type.isDynamic else { throw DefaultAppError.unknownType }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             NSWorkspace.shared.setDefaultApplication(at: app, toOpen: type) { error in
-                if error == nil {
+                guard let error else {
                     continuation.resume()
                     return
                 }
-                // 有的应用能打开这种文件，但没有声明这个 UTI。系统接口会拒绝，
-                // 再按 bundle ID 交给 Launch Services。同意框走上面的回调，这里不再卡住主线程。
-                guard let bundleID = Bundle(url: app)?.bundleIdentifier else {
-                    continuation.resume(throwing: error!)
+                // 用户取消或权限拒绝绝不回退到已废弃的 LaunchServices 接口，避免绕过系统授权提示。
+                guard Self.shouldAttemptLegacyFallback(for: error),
+                      let bundleID = Bundle(url: app)?.bundleIdentifier else {
+                    continuation.resume(throwing: error)
                     return
                 }
                 let status = LSSetDefaultRoleHandlerForContentType(
@@ -581,13 +584,71 @@ public struct SystemDefaultAppLaunchServices: DefaultAppLaunchServices {
                     .all,
                     bundleID as CFString
                 )
-                if status == noErr {
+                guard status == noErr else {
+                    continuation.resume(throwing: error)
+                    return
+                }
+                if let updated = self.defaultApplication(forContentType: identifier),
+                   Self.matchesApplication(updated, targetApp: app, targetBundleID: bundleID) {
                     continuation.resume()
                 } else {
-                    continuation.resume(throwing: error!)
+                    continuation.resume(throwing: error)
                 }
             }
         }
+    }
+
+    internal static func shouldAttemptLegacyFallback(for error: Error) -> Bool {
+        if error is CancellationError { return false }
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && (
+            nsError.code == NSUserCancelledError
+                || nsError.code == NSFileWriteNoPermissionError
+                || nsError.code == NSFileReadNoPermissionError
+        ) {
+            return false
+        }
+        if nsError.domain == NSOSStatusErrorDomain && (
+            nsError.code == -128      // userCanceledErr
+                || nsError.code == -60006 // errAuthorizationCanceled
+                || nsError.code == -60005 // errAuthorizationDenied
+                || nsError.code == -60007 // errAuthorizationInteractionNotAllowed
+                || nsError.code == -54    // permErr
+        ) {
+            return false
+        }
+        if nsError.domain == NSPOSIXErrorDomain && (
+            nsError.code == Int(EACCES)
+                || nsError.code == Int(EPERM)
+                || nsError.code == Int(ECANCELED)
+        ) {
+            return false
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error,
+           !shouldAttemptLegacyFallback(for: underlying) {
+            return false
+        }
+        let desc = nsError.localizedDescription.lowercased()
+        if desc.contains("cancel")
+            || desc.contains("denied")
+            || desc.contains("not permitted")
+            || desc.contains("not authorized") {
+            return false
+        }
+        return true
+    }
+
+    internal static func matchesApplication(_ actual: URL, targetApp: URL, targetBundleID: String) -> Bool {
+        let actualPath = actual.standardizedFileURL.resolvingSymlinksInPath().path
+        let targetPath = targetApp.standardizedFileURL.resolvingSymlinksInPath().path
+        if actualPath.caseInsensitiveCompare(targetPath) == .orderedSame {
+            return true
+        }
+        if let actualBundleID = Bundle(url: actual)?.bundleIdentifier,
+           actualBundleID.caseInsensitiveCompare(targetBundleID) == .orderedSame {
+            return true
+        }
+        return false
     }
 }
 
@@ -823,14 +884,20 @@ public struct DefaultAppService {
         )
     }
 
-    /// 一次恢复所有能恢复的类型。调用方已经确认过，因此共享类型不再逐个询问。
+    /// 一次恢复所有在 MacAssistant 中修改过且记录在 `state.originals` 里的类型，不触碰外部系统偏好。
     public func restoreAll() async throws -> DefaultAppBulkRestore {
+        let state = try history.load()
+        let trackedIdentifiers = Set(state.originals.keys)
+        guard !trackedIdentifiers.isEmpty else {
+            return DefaultAppBulkRestore(restoredExtensions: [], failures: [])
+        }
         let snapshot = try rows()
         var restored: [String] = []
         var failures: [DefaultAppBulkRestore.Failure] = []
         var seen: Set<String> = []
         for row in snapshot where row.canRestore {
-            let identifier = row.contentTypeIdentifier ?? row.fileExtension
+            guard let identifier = row.contentTypeIdentifier,
+                  trackedIdentifiers.contains(identifier) else { continue }
             guard seen.insert(identifier).inserted else { continue }
             do {
                 _ = try await restore(fileExtension: row.fileExtension, allowShared: true)
@@ -927,8 +994,8 @@ public struct DefaultAppService {
     }
 
     private func systemDefaultURL(_ identifier: String, bundles: [DefaultAppBundleInfo]? = nil) -> URL? {
-        let bundles = bundles ?? claims.bundles(forContentType: identifier)
-        guard let url = DefaultAppClaimReader.preferredDefault(identifier: identifier, among: bundles) else {
+        let appleBundles = (bundles ?? claims.bundles(forContentType: identifier)).filter(\.isAppleBundle)
+        guard let url = DefaultAppClaimReader.preferredDefault(identifier: identifier, among: appleBundles) else {
             return nil
         }
         guard fileManager.fileExists(atPath: url.path) else { return nil }
@@ -940,11 +1007,13 @@ public struct DefaultAppService {
         state: DefaultAppDiskState,
         bundles: [DefaultAppBundleInfo]
     ) -> ResolvedTarget? {
+        if let original = state.originals[identifier], let url = resolve(original) {
+            return ResolvedTarget(url: url, kind: .previous)
+        }
         if let system = systemDefaultURL(identifier, bundles: bundles) {
             return ResolvedTarget(url: system, kind: .system)
         }
-        guard let original = state.originals[identifier], let url = resolve(original) else { return nil }
-        return ResolvedTarget(url: url, kind: .previous)
+        return nil
     }
 
     private func resolve(_ original: DefaultAppOriginal) -> URL? {

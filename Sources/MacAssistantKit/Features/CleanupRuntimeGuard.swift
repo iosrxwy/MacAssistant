@@ -68,12 +68,39 @@ public struct CleanupRuntimeGuard: Sendable {
         return nil
     }
 
+    public static func isCoalescedDynamicCache(_ targetID: String) -> Bool {
+        targetID == "user-caches"
+            || targetID == "container-cache-rest"
+            || targetID == "group-cache-rest"
+    }
+
+    /// 针对合并后的动态缓存项，按单个路径检查对应宿主进程是否在运行。
+    public func skipReason(forPath url: URL, targetID: String) -> String? {
+        let watched = Self.watchedProcessNames(forPath: url, targetID: targetID)
+        guard !watched.isEmpty else { return nil }
+        guard let running = runningProcessNames() else {
+            return L("cleanup.message.process-unknown")
+        }
+        let runningLower = Set(running.map { $0.lowercased() })
+        if let hit = watched.first(where: { runningLower.contains($0.lowercased()) }) {
+            return L("cleanup.message.process-running", hit)
+        }
+        return nil
+    }
+
+    public static func watchedProcessNames(forPath url: URL, targetID: String) -> [String] {
+        guard let identifier = cacheIdentifier(for: url, targetID: targetID) else {
+            return []
+        }
+        return processHints(fromCacheName: identifier)
+    }
+
     public static func watchedProcessNames(for definition: CleanupTargetDefinition) -> [String] {
         if definition.id.hasPrefix("xcode-derived")
             || definition.id.hasPrefix("xcode-devicesupport")
             || ["xcode-caches", "xcode-xctestdevices",
                 "xcode-previews", "xcode-swiftpm", "simulator-caches"].contains(definition.id) {
-            return ["Xcode", "Simulator"]
+            return ["Xcode", "Simulator", "xcodebuild", "swift-build"]
         }
         if definition.id == "vm-utm" || definition.id.hasPrefix("vm:vm-utm:") {
             return ["UTM", "QEMU"]
@@ -96,9 +123,22 @@ public struct CleanupRuntimeGuard: Sendable {
         if definition.id == "android-studio-caches" || definition.id.hasPrefix("android-studio-cache:") {
             return ["studio", "Android Studio"]
         }
+        if isCoalescedDynamicCache(definition.id) {
+            var seen = Set<String>()
+            var combined: [String] = []
+            for path in definition.paths {
+                for hint in watchedProcessNames(forPath: path, targetID: definition.id) {
+                    let key = hint.lowercased()
+                    if seen.insert(key).inserted {
+                        combined.append(hint)
+                    }
+                }
+            }
+            return combined
+        }
         switch definition.id {
         case "chrome", "chrome-on-device-model":
-            return ["Google Chrome"]
+            return ["Google Chrome", "Google Chrome Canary"]
         case "firefox":
             return ["Firefox", "firefox"]
         case "safari":
@@ -200,6 +240,33 @@ public struct CleanupRuntimeGuard: Sendable {
         }
     }
 
+    private static func cacheIdentifier(for url: URL, targetID: String) -> String? {
+        let components = url.standardizedFileURL.pathComponents
+        switch targetID {
+        case "container-cache-rest":
+            if let idx = components.firstIndex(where: { $0.caseInsensitiveCompare("Containers") == .orderedSame }),
+               idx + 1 < components.count {
+                return components[idx + 1]
+            }
+            return nil
+        case "group-cache-rest":
+            if let idx = components.firstIndex(where: { $0.caseInsensitiveCompare("Group Containers") == .orderedSame }),
+               idx + 1 < components.count {
+                return components[idx + 1]
+            }
+            return nil
+        case "user-caches":
+            if let idx = components.lastIndex(where: { $0.caseInsensitiveCompare("Caches") == .orderedSame }),
+               idx + 1 < components.count {
+                return components[idx + 1]
+            }
+            let last = url.standardizedFileURL.lastPathComponent
+            return last.caseInsensitiveCompare("Caches") == .orderedSame || last.isEmpty ? nil : last
+        default:
+            return nil
+        }
+    }
+
     private static func processHints(fromCacheName name: String) -> [String] {
         guard !name.isEmpty else { return [] }
         var names = [name]
@@ -215,9 +282,16 @@ public struct CleanupRuntimeGuard: Sendable {
             }
         }
         let lowered = name.lowercased()
-        if lowered.contains("xcode") { names.append("Xcode") }
+        if lowered.contains("xcode") {
+            names.append("Xcode")
+            names.append("xcodebuild")
+            names.append("swift-build")
+        }
         if lowered.contains("safari") { names.append("Safari") }
-        if lowered.contains("chrome") { names.append("Google Chrome") }
+        if lowered.contains("chrome") {
+            names.append("Google Chrome")
+            names.append("Google Chrome Canary")
+        }
         if lowered.contains("firefox") { names.append("Firefox") }
         return names
     }
@@ -319,7 +393,7 @@ enum CleanupProcessTable {
         guard let enumerator = FileManager.default.enumerator(
             at: url,
             includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey],
-            options: [.skipsHiddenFiles],
+            options: [],
             errorHandler: { _, _ in
                 sawError = true
                 return true
@@ -328,7 +402,10 @@ enum CleanupProcessTable {
             return nil
         }
         for case let child as URL in enumerator {
-            if found.count >= limit || visited >= sqliteVisitLimit { break }
+            // 超出遍历上限即失败关闭（返回 nil），绝不把未完整检查的目录误判为空闲。
+            if visited >= sqliteVisitLimit {
+                return nil
+            }
             visited += 1
             let values = try? child.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
             if values?.isSymbolicLink == true { continue }
@@ -339,10 +416,13 @@ enum CleanupProcessTable {
                 continue
             }
             if values?.isRegularFile == true, isSQLiteFamily(child) {
+                if found.count >= limit {
+                    return nil
+                }
                 found.append(child)
             }
         }
-        if found.isEmpty && sawError { return nil }
+        if sawError { return nil }
         return found
     }
 
@@ -351,7 +431,12 @@ enum CleanupProcessTable {
         return name.hasSuffix(".sqlite")
             || name.hasSuffix(".sqlite-wal")
             || name.hasSuffix(".sqlite-shm")
+            || name.hasSuffix(".sqlite3")
+            || name.hasSuffix(".sqlite3-wal")
+            || name.hasSuffix(".sqlite3-shm")
             || name.hasSuffix(".db")
+            || name.hasSuffix(".db-wal")
+            || name.hasSuffix(".db-shm")
             || name.hasSuffix(".wal")
     }
 
@@ -361,13 +446,22 @@ enum CleanupProcessTable {
         guard FileManager.default.isExecutableFile(atPath: executable) else { return nil }
         guard !urls.isEmpty else { return false }
 
-        let arguments = ["-nP", "-F", "p"] + urls.map(\.path)
+        let arguments = ["-nP", "-F", "p", "--"] + urls.map(\.path)
         do {
             let result = try Shell.run(executable, arguments)
-            if result.stdout.contains("p"), result.stdout.rangeOfCharacter(from: .decimalDigits) != nil {
+            let hasPid = result.stdout
+                .split(whereSeparator: \.isNewline)
+                .contains { line in
+                    line.first == "p" && line.count > 1 && line.dropFirst().allSatisfy(\.isNumber)
+                }
+            if hasPid {
                 return true
             }
-            // lsof 在没有占用者时通常以 1 退出且无 pid 行。
+            // stderr 非空说明 lsof 遇到警告/权限异常，必须失败关闭返回 nil。
+            if !result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return nil
+            }
+            // lsof 在没有占用者时通常以 1 退出且无 pid 行、无 stderr。
             if result.exitCode == 0 || result.exitCode == 1 {
                 return false
             }

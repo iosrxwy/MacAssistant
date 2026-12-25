@@ -10,6 +10,7 @@ final class AIQuotaCenter: ObservableObject {
     @Published private(set) var snapshots: [AIQuotaSnapshot]
     @Published private(set) var refreshing = false
     @Published private(set) var accessibilityTrusted = false
+    @Published private(set) var hasCachedCredentials = AIQuotaVault.shared.hasCachedCredentials
     @Published var menuBarEnabled: Bool {
         didSet { persistAndApply(Keys.menuBar, menuBarEnabled, old: oldValue) }
     }
@@ -27,7 +28,9 @@ final class AIQuotaCenter: ObservableObject {
     private let dock = DockQuotaOverlay()
     private var refreshTimer: Timer?
     private var refreshTask: Task<Void, Never>?
+    private var activeObserver: NSObjectProtocol?
     private var generation = 0
+    private var interactiveInFlight = false
 
     private enum Keys {
         static let menuBar = "aiquota.menuBar"
@@ -49,8 +52,22 @@ final class AIQuotaCenter: ObservableObject {
 
     func install() {
         accessibilityTrusted = AXIsProcessTrusted()
+        hasCachedCredentials = AIQuotaVault.shared.hasCachedCredentials
         status.setVisible(false, snapshots: snapshots)
         pushDock()
+        if let activeObserver {
+            NotificationCenter.default.removeObserver(activeObserver)
+        }
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            let center = self
+            Task { @MainActor in
+                center?.recheckAccessibility()
+            }
+        }
         refresh(interactive: false)
         refreshTimer?.invalidate()
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 180, repeats: true) { [weak self] _ in
@@ -61,9 +78,14 @@ final class AIQuotaCenter: ObservableObject {
     }
 
     func prepareForTermination() {
+        if let activeObserver {
+            NotificationCenter.default.removeObserver(activeObserver)
+            self.activeObserver = nil
+        }
         refreshTimer?.invalidate()
         refreshTimer = nil
         generation += 1
+        interactiveInFlight = false
         refreshTask?.cancel()
         refreshTask = nil
         dock.stop()
@@ -71,12 +93,21 @@ final class AIQuotaCenter: ObservableObject {
     }
 
     func refresh(interactive: Bool) {
+        if !interactive && interactiveInFlight {
+            return
+        }
         generation += 1
         let ticket = generation
+        interactiveInFlight = interactive
         refreshing = true
         status.render(snapshots, refreshing: true)
         refreshTask?.cancel()
         refreshTask = Task { @MainActor in
+            defer {
+                if ticket == self.generation {
+                    self.interactiveInFlight = false
+                }
+            }
             let stream = AIQuotaClient.load(interactiveKeychain: interactive)
             for await snapshot in stream {
                 if Task.isCancelled || ticket != self.generation { break }
@@ -85,9 +116,24 @@ final class AIQuotaCenter: ObservableObject {
             guard !Task.isCancelled, ticket == self.generation else { return }
             self.refreshing = false
             self.accessibilityTrusted = AXIsProcessTrusted()
+            self.hasCachedCredentials = AIQuotaVault.shared.hasCachedCredentials
             self.status.render(self.snapshots, refreshing: false)
             self.pushDock()
         }
+    }
+
+    func clearCachedCredentials() {
+        AIQuotaVault.shared.clear()
+        hasCachedCredentials = false
+        refresh(interactive: false)
+    }
+
+    private func recheckAccessibility() {
+        let trusted = AXIsProcessTrusted()
+        if accessibilityTrusted != trusted {
+            accessibilityTrusted = trusted
+        }
+        pushDock()
     }
 
     /// 一家返回就换上。网络抖动时留着上次读到的数字，不要把整行抹掉。
@@ -274,7 +320,11 @@ final class DockQuotaOverlay {
     private var cardHost: NSHostingView<AIQuotaHoverCard>?
     private var cached: [DockIconLocator.Icon] = []
     private var lastLookup = Date.distantPast
+    private var lookupTask: Task<Void, Never>?
+    private var lookupInFlight = false
     private var shown: AIQuotaProviderID?
+    private var shownSnapshot: AIQuotaSnapshot?
+    private var shownCardFrame: NSRect = .zero
     private var misses = 0
     private var onTrust: ((Bool) -> Void)?
 
@@ -291,18 +341,27 @@ final class DockQuotaOverlay {
         detailEnabled = detail
         self.snapshots = snapshots
         self.onTrust = onTrust
-        if enabled {
-            start()
-            tick()
-        } else {
+        guard enabled else {
             stop()
+            return
         }
+        let trusted = AXIsProcessTrusted()
+        onTrust(trusted)
+        guard trusted else {
+            stop()
+            return
+        }
+        start()
+        tick()
     }
 
     func stop() {
         running = false
         timer?.invalidate()
         timer = nil
+        lookupTask?.cancel()
+        lookupTask = nil
+        lookupInFlight = false
         hideAll()
     }
 
@@ -320,15 +379,47 @@ final class DockQuotaOverlay {
         let trusted = AXIsProcessTrusted()
         onTrust?(trusted)
         guard trusted, hoverEnabled || alwaysOn else {
-            hideAll()
+            stop()
             return
         }
         let mouse = NSEvent.mouseLocation
         let nearCache = cached.contains { $0.frame.insetBy(dx: -90, dy: -90).contains(mouse) }
-        if nearCache || alwaysOn || shown != nil || Date().timeIntervalSince(lastLookup) > 1 {
-            cached = DockIconLocator.icons()
-            lastLookup = Date()
+        if !lookupInFlight, (nearCache || alwaysOn || shown != nil || Date().timeIntervalSince(lastLookup) > 1) {
+            scheduleIconLookup()
         }
+        renderOverlay(mouse: mouse)
+    }
+
+    private func scheduleIconLookup() {
+        lookupInFlight = true
+        lastLookup = Date()
+        let dockPID = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first?.processIdentifier
+        let screenFrames = NSScreen.screens.map(\.frame)
+        let primaryHeight = (NSScreen.screens.first { $0.frame.origin == .zero } ?? NSScreen.screens.first)?.frame.height ?? 0
+        lookupTask?.cancel()
+        lookupTask = Task { @MainActor [weak self] in
+            let icons: [DockIconLocator.Icon]
+            if let dockPID {
+                icons = await Task.detached(priority: .utility) {
+                    DockIconLocator.icons(
+                        dockPID: dockPID,
+                        screenFrames: screenFrames,
+                        primaryHeight: primaryHeight
+                    )
+                }.value
+            } else {
+                icons = []
+            }
+            guard let self else { return }
+            self.lookupInFlight = false
+            guard !Task.isCancelled, self.running else { return }
+            self.cached = icons
+            self.lastLookup = Date()
+            self.renderOverlay(mouse: NSEvent.mouseLocation)
+        }
+    }
+
+    private func renderOverlay(mouse: NSPoint) {
         let hits: [Hit] = cached.compactMap { icon in
             guard let id = icon.provider,
                   let snapshot = snapshots.first(where: { $0.id == id && $0.state == .ready && $0.headline != nil }) else {
@@ -393,15 +484,26 @@ final class DockQuotaOverlay {
     private func showCard(_ hit: Hit, edge: DockEdge) {
         let height = AIQuotaHoverCard.preferredHeight(for: hit.snapshot)
         let size = CGSize(width: 320, height: height)
-        let panel = card ?? makeCard()
-        let host = cardHost
-        host?.rootView = AIQuotaHoverCard(snapshot: hit.snapshot)
         let origin = DockEdge.origin(icon: hit.frame, card: size, edge: edge)
-        panel.setFrame(NSRect(origin: origin, size: size), display: true)
-        if let content = panel.contentView {
-            content.subviews.first?.frame = content.bounds
+        let targetFrame = NSRect(origin: origin, size: size).integral
+        let panel = card ?? makeCard()
+        let snapshotChanged = shown != hit.id || shownSnapshot != hit.snapshot
+        let frameChanged = shownCardFrame != targetFrame
+
+        if snapshotChanged {
+            cardHost?.rootView = AIQuotaHoverCard(snapshot: hit.snapshot)
+            shownSnapshot = hit.snapshot
         }
-        clipCardCorners(panel)
+        if frameChanged || !panel.isVisible {
+            panel.setFrame(targetFrame, display: snapshotChanged || frameChanged)
+            if let content = panel.contentView {
+                content.subviews.first?.frame = content.bounds
+            }
+            if frameChanged {
+                clipCardCorners(panel)
+                shownCardFrame = targetFrame
+            }
+        }
         if !panel.isVisible { panel.orderFrontRegardless() }
     }
 
@@ -521,6 +623,8 @@ final class DockQuotaOverlay {
 
     private func hideCard() {
         card?.orderOut(nil)
+        shownSnapshot = nil
+        shownCardFrame = .zero
     }
 
     private func hideAll() {
@@ -564,40 +668,62 @@ private final class QuotaBadgeView: NSView {
     }
 
     func update(percent: String, level: CGFloat, juice: NSColor, icon: NSImage) {
-        self.percent = percent
-        target = min(1, max(0, level))
-        self.juice = juice
+        let clamped = min(1, max(0, level))
         icon.isTemplate = false
-        if sourceIcon !== icon {
+        let iconChanged = sourceIcon !== icon
+        let levelChanged = abs(target - clamped) > 0.0005
+        let changed = self.percent != percent || levelChanged || !self.juice.isEqual(juice) || iconChanged
+        guard changed else { return }
+        self.percent = percent
+        target = clamped
+        self.juice = juice
+        if iconChanged {
             sourceIcon = icon
             vessel = nil
         }
-        if running { needsDisplay = true }
+        if running {
+            if levelChanged {
+                startAnimationTimer()
+            } else {
+                needsDisplay = true
+            }
+        }
     }
 
     func setRunning(_ on: Bool) {
         guard on != running else { return }
         running = on
-        timer?.invalidate()
-        timer = nil
+        stopAnimationTimer()
         guard on else { return }
         displayed = 0
+        startAnimationTimer()
+        step()
+    }
+
+    private func startAnimationTimer() {
+        guard timer == nil else { return }
         let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
             self?.step()
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
-        step()
+    }
+
+    private func stopAnimationTimer() {
+        timer?.invalidate()
+        timer = nil
     }
 
     private func step() {
         let delta = target - displayed
         if abs(delta) < 0.004 {
             displayed = target
+            needsDisplay = true
+            stopAnimationTimer()
         } else {
             displayed += delta * 0.07
+            needsDisplay = true
         }
-        needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -897,27 +1023,47 @@ private enum DockEdge {
 }
 
 enum DockIconLocator {
-    struct Icon {
+    struct Icon: Sendable {
         var provider: AIQuotaProviderID?
         var frame: CGRect
     }
 
+    private static let axTimeout: Float = 0.25
+    private static let bundleCacheLock = NSLock()
+    private static var bundleIDCache: [String: String?] = [:]
+    private static let maxBundleCacheEntries = 256
+
+    @MainActor
     static func icons() -> [Icon] {
-        guard AXIsProcessTrusted(),
-              let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else {
+        guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else {
             return []
         }
-        let application = AXUIElementCreateApplication(dock.processIdentifier)
+        let screenFrames = NSScreen.screens.map(\.frame)
+        let primaryHeight = (NSScreen.screens.first { $0.frame.origin == .zero } ?? NSScreen.screens.first)?.frame.height ?? 0
+        return icons(dockPID: dock.processIdentifier, screenFrames: screenFrames, primaryHeight: primaryHeight)
+    }
+
+    static func icons(dockPID: pid_t, screenFrames: [CGRect], primaryHeight: CGFloat) -> [Icon] {
+        guard AXIsProcessTrusted(), dockPID > 0 else { return [] }
+        let application = AXUIElementCreateApplication(dockPID)
+        AXUIElementSetMessagingTimeout(application, axTimeout)
         var found: [Icon] = []
         for child in axChildren(application) {
-            walk(child, into: &found, depth: 0)
+            walk(child, screenFrames: screenFrames, primaryHeight: primaryHeight, into: &found, depth: 0)
         }
         return found
     }
 
-    private static func walk(_ element: AXUIElement, into found: inout [Icon], depth: Int) {
+    private static func walk(
+        _ element: AXUIElement,
+        screenFrames: [CGRect],
+        primaryHeight: CGFloat,
+        into found: inout [Icon],
+        depth: Int
+    ) {
         guard depth <= 6 else { return }
-        if let frame = axFrame(element), isIcon(frame) {
+        AXUIElementSetMessagingTimeout(element, axTimeout)
+        if let frame = axFrame(element, screenFrames: screenFrames, primaryHeight: primaryHeight), isIcon(frame) {
             let title = axString(element, kAXTitleAttribute) ?? ""
             let bundle = axString(element, kAXURLAttribute).flatMap(bundleID(from:))
             let provider = AIQuotaProviderID.allCases.first { id in
@@ -928,7 +1074,7 @@ enum DockIconLocator {
             return
         }
         for child in axChildren(element) {
-            walk(child, into: &found, depth: depth + 1)
+            walk(child, screenFrames: screenFrames, primaryHeight: primaryHeight, into: &found, depth: depth + 1)
         }
     }
 
@@ -960,7 +1106,7 @@ enum DockIconLocator {
         return nil
     }
 
-    private static func axFrame(_ element: AXUIElement) -> CGRect? {
+    private static func axFrame(_ element: AXUIElement, screenFrames: [CGRect], primaryHeight: CGFloat) -> CGRect? {
         var position: CFTypeRef?
         var size: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &position) == .success,
@@ -973,15 +1119,14 @@ enum DockIconLocator {
         guard AXValueGetValue(position as! AXValue, .cgPoint, &point),
               AXValueGetValue(size as! AXValue, .cgSize, &dimensions) else { return nil }
         let raw = CGRect(origin: point, size: dimensions)
-        let primary = NSScreen.screens.first { $0.frame.origin == .zero } ?? NSScreen.screens.first
         let flipped = CGRect(
             x: point.x,
-            y: (primary?.frame.height ?? 0) - point.y - dimensions.height,
+            y: primaryHeight - point.y - dimensions.height,
             width: dimensions.width,
             height: dimensions.height
         )
         func onScreen(_ rect: CGRect) -> Bool {
-            NSScreen.screens.contains { $0.frame.intersects(rect) }
+            screenFrames.contains { $0.intersects(rect) }
         }
         if onScreen(flipped) { return flipped }
         if onScreen(raw) { return raw }
@@ -989,6 +1134,25 @@ enum DockIconLocator {
     }
 
     private static func bundleID(from raw: String) -> String? {
+        bundleCacheLock.lock()
+        if let cached = bundleIDCache[raw] {
+            bundleCacheLock.unlock()
+            return cached
+        }
+        bundleCacheLock.unlock()
+
+        let resolved = resolveBundleID(from: raw)
+
+        bundleCacheLock.lock()
+        if bundleIDCache.count >= maxBundleCacheEntries {
+            bundleIDCache.removeAll(keepingCapacity: true)
+        }
+        bundleIDCache[raw] = resolved
+        bundleCacheLock.unlock()
+        return resolved
+    }
+
+    private static func resolveBundleID(from raw: String) -> String? {
         let url: URL?
         if raw.hasPrefix("file:") {
             url = URL(string: raw)

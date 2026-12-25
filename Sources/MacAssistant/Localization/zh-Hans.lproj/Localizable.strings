@@ -321,7 +321,6 @@
 "ipaview.resourceDestination" = "App 内目标相对路径";
 "ipaview.replaceExisting" = "替换已有内容";
 "ipaview.removeResource" = "移除资源";
-"ipaview.replaceExisting" = "替换已有内容";
 
 "ipaview.section.targets" = "3. 每个 dylib 的目标 Mach-O";
 "ipaview.targets.note" = "默认只打主程序。3→2→ProtobufLite 只是某一条插件的可选指定，不是默认。列表里点哪档就打哪档。微信主程序和分享扩展共用同一份 framework 时，一般不用再打 WeChatShareExtensionNew。Watch/App Clip 不会默认选择。";
@@ -1110,6 +1109,9 @@
 /* RootView */
 "root.appName" = "Mac 小助手";
 "root.tagline" = "原生系统与开发工具箱";
+"root.sidebar.show" = "显示边栏";
+"root.sidebar.hide" = "隐藏边栏";
+"root.sidebar.toggle" = "切换边栏";
 "root.accessibility.selected" = "已选择";
 "root.section.system" = "系统工具";
 "root.section.apps" = "应用管理";
@@ -1200,6 +1202,10 @@
 "about.automaticUpdateCheck.hint" = "开启后每天最多自动检查一次";
 "about.updatePrivacy" = "仅向 GitHub 查询版本号，不上传任何信息；不会自动下载或安装。";
 "about.revealDownload" = "在访达中显示";
+"update.alert.title" = "发现新版本";
+"update.alert.download" = "下载更新";
+"update.alert.skip" = "跳过此版本";
+"update.alert.later" = "稍后提醒";
 "about.buildKind.notarized" = "已公证发行版（Developer ID）";
 "about.buildKind.development" = "开发构建（ad-hoc，未公证）";
 "about.buildKind.development.hint" = "这是未经 Apple 公证的 ad-hoc 构建，首次打开时 macOS 可能会拦截。若被拦截，请前往「系统设置 → 隐私与安全性」，找到对应提示后点「仍要打开」。";
@@ -2514,3 +2520,18 @@
 "rightclick.qr.saveTitle" = "保存二维码";
 "rightclick.qr.title" = "二维码生成";
 "rightclick.qr.tooLong" = "内容过长，无法生成二维码";
+
+/* 后台电池服务与额度本地缓存 */
+"battery.authPrompt.title" = "电池充电限制需要授权";
+"battery.authPrompt.message" = "已开启充电上限（%d%%）。授权安装后台电池服务后，重启应用、重启电脑和常规更新都无需再次输入密码。";
+"battery.authPrompt.authorize" = "立即授权";
+"battery.authPrompt.later" = "稍后再说";
+"battery.authPrompt.disable" = "关闭充电限制";
+"battery.auth.banner.activeLimit" = "已开启充电上限（%d%%），但后台电池服务尚未授权。授权一次后，重启和常规更新无需再输密码。";
+"battery.daemon.active" = "后台服务已常驻 · 重启免授权";
+"battery.daemon.uninstall" = "卸载后台服务";
+"battery.daemon.uninstall.title" = "卸载后台电池服务？";
+"battery.daemon.uninstall.message" = "将移除常驻后台服务并恢复正常充电。下次开启充电限制时需要重新输入一次管理员密码。";
+"aiquota.vault.title" = "本地加密凭据缓存";
+"aiquota.vault.detail" = "已安全加密缓存一次授权读取的额度凭据（0600 仅当前用户可读），重启应用与更新版本后无需重复输入钥匙串密码。";
+"aiquota.vault.clear" = "清除缓存";

@@ -43,12 +43,24 @@ public struct CleanupPathPolicy: Sendable {
         let home = homeDirectory.standardizedFileURL
         self.homeDirectory = home
         self.allowedRoots = allowedRoots.map(\.standardizedFileURL)
-        homeComponents = home.pathComponents
-        canonicalHome = home.resolvingSymlinksInPath().standardizedFileURL
-        canonicalHomeComponents = canonicalHome.pathComponents
+        let homeComps = home.pathComponents
+        let canonHome = home.resolvingSymlinksInPath().standardizedFileURL
+        let canonHomeComps = canonHome.pathComponents
+        homeComponents = homeComps
+        canonicalHome = canonHome
+        canonicalHomeComponents = canonHomeComps
         allowedRootComponents = self.allowedRoots.map(\.pathComponents)
-        canonicalRootComponents = self.allowedRoots.map {
-            $0.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        // 对于位于主目录下的允许根，由 canonicalHome + 相对分量构造预期规范根，
+        // 绝不在构造期跟随主目录内部的中间符号链接。
+        canonicalRootComponents = self.allowedRoots.map { root in
+            let comps = root.pathComponents
+            if comps.count >= homeComps.count && comps.starts(with: homeComps) {
+                return canonHomeComps + Array(comps.dropFirst(homeComps.count))
+            }
+            if comps.count >= canonHomeComps.count && comps.starts(with: canonHomeComps) {
+                return comps
+            }
+            return comps
         }
     }
 
@@ -59,24 +71,57 @@ public struct CleanupPathPolicy: Sendable {
 
         let requested = url.standardizedFileURL
         let requestedComponents = requested.pathComponents
-        guard requestedComponents != homeComponents else {
-            throw CleanupPathError.protectedRoot
-        }
-        guard isDescendantOrEqual(requestedComponents, of: homeComponents) else {
+        let relativeComponents: [String]
+        if isDescendantOrEqual(requestedComponents, of: homeComponents) {
+            guard requestedComponents != homeComponents else {
+                throw CleanupPathError.protectedRoot
+            }
+            guard allowedRootComponents.contains(where: {
+                isDescendantOrEqual(requestedComponents, of: $0)
+            }) else {
+                throw CleanupPathError.outsideAllowedRoots
+            }
+            relativeComponents = Array(requestedComponents.dropFirst(homeComponents.count))
+        } else if isDescendantOrEqual(requestedComponents, of: canonicalHomeComponents) {
+            guard requestedComponents != canonicalHomeComponents else {
+                throw CleanupPathError.protectedRoot
+            }
+            guard canonicalRootComponents.contains(where: {
+                isDescendantOrEqual(requestedComponents, of: $0)
+            }) else {
+                throw CleanupPathError.outsideAllowedRoots
+            }
+            relativeComponents = Array(requestedComponents.dropFirst(canonicalHomeComponents.count))
+        } else {
             throw CleanupPathError.outsideHome
-        }
-        guard allowedRootComponents.contains(where: {
-            isDescendantOrEqual(requestedComponents, of: $0)
-        }) else {
-            throw CleanupPathError.outsideAllowedRoots
         }
         guard !isDenied(requested) else {
             throw CleanupPathError.denied
         }
 
+        // 逐级 lstat 校验 canonicalHome 到目标之间的每一个路径分量，防止中间段符号链接绕过。
+        var current = canonicalHome
+        var walkedInfo: (identity: CleanupFileIdentity, isDirectory: Bool, isSymbolicLink: Bool)?
+        for component in relativeComponents {
+            current.appendPathComponent(component)
+            let stepInfo = try identity(at: current)
+            guard !stepInfo.isSymbolicLink else {
+                throw CleanupPathError.symbolicLink
+            }
+            walkedInfo = stepInfo
+        }
+        guard let targetInfo = walkedInfo else {
+            throw CleanupPathError.protectedRoot
+        }
+
         let fileInfo = try identity(at: requested)
         guard !fileInfo.isSymbolicLink else {
             throw CleanupPathError.symbolicLink
+        }
+        guard fileInfo.identity == targetInfo.identity,
+              fileInfo.isDirectory == targetInfo.isDirectory
+        else {
+            throw CleanupPathError.outsideHome
         }
 
         let canonical = requested.resolvingSymlinksInPath().standardizedFileURL
@@ -126,9 +171,13 @@ public struct CleanupPathPolicy: Sendable {
     }
 
     public func contains(_ child: CleanupValidatedPath, within root: CleanupValidatedPath) -> Bool {
-        child.requestedURL != root.requestedURL
-            && isDescendantOrEqual(child.requestedURL, of: root.requestedURL)
+        let canonicalWithin = child.canonicalURL != root.canonicalURL
             && isDescendantOrEqual(child.canonicalURL, of: root.canonicalURL)
+        let requestedWithin = (child.requestedURL != root.requestedURL
+            && isDescendantOrEqual(child.requestedURL, of: root.requestedURL))
+            || (child.requestedURL != root.canonicalURL
+                && isDescendantOrEqual(child.requestedURL, of: root.canonicalURL))
+        return canonicalWithin && requestedWithin
     }
 
     private func identity(

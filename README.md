@@ -1,70 +1,121 @@
-<p align="center">
-  <img src="docs/assets/app-icon.png" width="96" alt="MacAssistant">
-</p>
+<div align="center">
+  <img src="docs/assets/app-icon.png" width="104" height="104" alt="MacAssistant">
+  <h1>MacAssistant</h1>
+  <p><b>Native macOS all-in-one toolkit — system care, disk &amp; battery, menu bar manager, AI quota, app clones, and Mach-O / IPA developer workbench.</b></p>
+  <p><sub>Written natively in SwiftUI · Universal (Apple Silicon &amp; Intel) · Zero telemetry · Preview before every destructive action</sub></p>
 
-<h1 align="center">MacAssistant</h1>
+  <p>
+    <b>English</b>
+    · <a href="docs/README.zh-CN.md">简体中文</a>
+    · <a href="docs/README.es.md">Español</a>
+    · <a href="docs/README.ko.md">한국어</a>
+    · <a href="docs/README.ru.md">Русский</a>
+  </p>
 
-<p align="center">
-  Native macOS all-in-one toolkit — system care, disk & battery, menu bar manager, AI quota, app clones, and Mach-O / IPA developer workbench.
-</p>
+  <p>
+    <a href="https://github.com/iosrxwy/MacAssistant/stargazers"><img src="https://img.shields.io/github/stars/iosrxwy/MacAssistant?style=flat-square&logo=github&label=Stars&labelColor=18181B&color=0A84FF" alt="GitHub Stars"></a>
+    <a href="https://github.com/iosrxwy/MacAssistant/releases/latest"><img src="https://img.shields.io/github/v/release/iosrxwy/MacAssistant?style=flat-square&logo=apple&label=Release&labelColor=18181B&color=27272A" alt="Latest Release"></a>
+    <a href="https://github.com/iosrxwy/MacAssistant/releases"><img src="https://img.shields.io/github/downloads/iosrxwy/MacAssistant/total?style=flat-square&label=Downloads&labelColor=18181B&color=16A34A" alt="Total Downloads"></a>
+    <a href="https://github.com/iosrxwy/MacAssistant/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/iosrxwy/MacAssistant/ci.yml?branch=master&style=flat-square&logo=githubactions&logoColor=white&label=CI&labelColor=18181B" alt="CI"></a>
+    <img src="https://img.shields.io/badge/macOS-13%2B_Universal-27272A?style=flat-square&logo=apple&logoColor=white&labelColor=18181B" alt="macOS 13+ Universal">
+    <img src="https://img.shields.io/badge/Swift-5.9%2B-F05138?style=flat-square&logo=swift&logoColor=white&labelColor=18181B" alt="Swift 5.9+">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-16A34A?style=flat-square&labelColor=18181B" alt="License GPL-3.0"></a>
+  </p>
 
-<p align="center">
-  <a href="docs/README.zh-CN.md">简体中文</a>
-  · <a href="docs/README.es.md">Español</a>
-  · <a href="docs/README.ko.md">한국어</a>
-  · <a href="docs/README.ru.md">Русский</a>
-</p>
+  <p>
+    <a href="https://github.com/iosrxwy/MacAssistant/releases/latest"><img src="https://img.shields.io/badge/Download-Latest_Release-0A84FF?style=for-the-badge&logo=apple&logoColor=white" alt="Download Latest Release"></a>
+    <a href="https://t.me/iosrxwy"><img src="https://img.shields.io/badge/Telegram-@iosrxwy-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="Telegram Channel"></a>
+    <a href="https://x.com/iOSRXWY"><img src="https://img.shields.io/badge/X-@iOSRXWY-111111?style=for-the-badge&logo=x&logoColor=white" alt="Follow on X"></a>
+    <a href="https://github.com/iosrxwy/MacAssistant/issues"><img src="https://img.shields.io/badge/Feedback-Issues-27272A?style=for-the-badge&logo=github&logoColor=white" alt="GitHub Issues"></a>
+  </p>
 
-<p align="center">
-  <a href="https://github.com/iosrxwy/MacAssistant/actions/workflows/ci.yml"><img src="https://github.com/iosrxwy/MacAssistant/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/macOS-13%2B-111111?logo=apple&logoColor=white" alt="macOS 13+">
-  <img src="https://img.shields.io/badge/Swift-5.9%2B-F05138?logo=swift&logoColor=white" alt="Swift 5.9+">
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/iosrxwy/MacAssistant" alt="GPL-3.0"></a>
-</p>
+  <p>
+    <a href="#highlights">Highlights</a>
+    · <a href="#showcase">Showcase</a>
+    · <a href="#feature-matrix">Feature Matrix</a>
+    · <a href="#download">Download</a>
+    · <a href="#build">Build</a>
+    · <a href="#community">Community</a>
+    · <a href="#contributors">Contributors</a>
+    · <a href="#star-history">Star History</a>
+  </p>
 
-<p align="center">
-  <a href="https://github.com/iosrxwy/MacAssistant/releases"><img src="https://img.shields.io/badge/Download-Releases-0A84FF?style=flat-square&logo=apple&logoColor=white" alt="Download"></a>
-  <a href="https://x.com/iOSRXWY"><img src="https://img.shields.io/badge/X-@iOSRXWY-111111?style=flat-square&logo=x&logoColor=white" alt="X"></a>
-  <a href="https://t.me/iosrxwy"><img src="https://img.shields.io/badge/Telegram-@iosrxwy-26A5E4?style=flat-square&logo=telegram&logoColor=white" alt="Telegram"></a>
-</p>
+  <br>
 
-<p align="center">
-  <img src="docs/assets/macassistant-hero-brand.png" alt="System overview" width="880">
-</p>
+  <img src="docs/assets/macassistant-hero-brand.png" alt="MacAssistant System Overview" width="900">
 
-<p align="center">
-  <sub>Live CPU, memory, disk, and battery. Screenshots in Simplified Chinese; six languages and six app icons are in About.</sub>
-</p>
+  <p>
+    <sub>Live CPU, memory, disk, and battery overview. Screenshots shown in Simplified Chinese — 6 languages, 6 app icons, Liquid Glass, and animated scene backdrops are built in.</sub>
+  </p>
+</div>
 
-## Why MacAssistant?
+---
 
-A small native toolbox. Open source, no telemetry. Anything that changes files can be previewed first.
+## Highlights
 
-- **An app will not open: drop it in and repair it.** When a download says it is damaged or cannot be opened, drop it on App Repair. The usual cause is the download quarantine flag. One click removes it, and the app’s own data stays untouched.
-- **Disk space and cleanup.** Treemap, bubble, and sunburst charts show what is using the disk. Cleanup of caches, old Xcode device support, project builds, and Docker stays inside your home folder.
-- **Battery and charge limit.** Health, cycle count, and USB-C PD. While plugged in, charging can stop at 60%–90% and the Mac can run from the adapter.
-- **Menu bar.** Icons sit in Visible, Hidden, or Always Hidden, or on a floating shelf. Another icon shows battery, Wi-Fi, volume, Bluetooth, energy mode, and screen cleaning.
-- **Finder actions.** Parent folder, new file, Terminal, path, archive. The menu can sit in place or fold into Mac Assistant.
-- **AI quota.** The menu bar, or a hover on the Dock icon, shows what is left for Cursor, Codex, Gemini, Antigravity, Claude, Grok, Grok Bot, and Muse.
-- **Uninstall, clones, and default apps.** Uninstall moves the app and its Library data to the Trash, and can find leftovers from apps already deleted. WeChat, browsers, and editors can have isolated clones.
-- **Developer tools.** Binary inspection, IPA, DEB, DYLIB, and local injection.
-- **Appearance.** ⌘K command palette, Liquid Glass, scene backgrounds, 6 icons, and 6 languages.
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <b>One-Click App Repair</b><br>
+      <sub>Drop in an app that says it is damaged or cannot be opened. Diagnose Gatekeeper and signatures, strip download quarantine without touching user data, re-sign, or pause automatic macOS update checks.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <b>Disk Space &amp; Home-Safe Cleanup</b><br>
+      <sub>Explore large folders with treemap, bubble, and sunburst charts. Clean caches, per-version Xcode DeviceSupport, project build folders, Docker, and local snapshots — strictly confined to your home folder.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Battery Health &amp; SMC Charge Limit</b><br>
+      <sub>Inspect health, cycles, cell voltage, and USB-C PD live. Cap charging at 60%–90% while plugged in and run directly from the adapter, with sailing mode and heat protection.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <b>Menu Bar Manager &amp; Unified Navigation</b><br>
+      <sub>Organize icons into Visible, Hidden, and Always Hidden zones or a floating shelf, adjust spacing, and consolidate battery, Wi-Fi, volume, Bluetooth, energy mode, and screen cleaning into one icon.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Finder Right-Click Actions &amp; Desktop Icons</b><br>
+      <sub>Parent folder, pinned locations, templates &amp; clipboard new files, Terminal/editors, paths &amp; checksums, archives, and hidden files — flat or folded. Recolor icons or apply clay stickers, folder costumes, and AI folders.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <b>Live AI Quota (Menu Bar &amp; Dock Hover)</b><br>
+      <sub>Check remaining quota for Cursor, Codex, Gemini, Antigravity, Claude, Grok, Grok Bot, and Muse directly from the menu bar or by hovering over their Dock icons.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Uninstall, Orphan Leftovers &amp; App Clones</b><br>
+      <sub>Move apps and Library data safely to the Trash, scan leftovers from deleted apps, choose default apps by extension, or create isolated soft/hard clones with per-clone proxies.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <b>Mach-O / IPA / DEB Developer Workbench</b><br>
+      <sub>Signing, entitlements, dependencies, ObjC header dump, binary diff, DEB/Theos workflows, DYLIB install-name/rpath editing, IPA workbench &amp; Apple ID signing, and local Mac injection.</sub>
+    </td>
+  </tr>
+</table>
 
-## Feature tour
+> [!TIP]
+> **Safety first**: Every destructive operation shows a preview first, moves recoverable files to the Trash, and always protects macOS system apps and the running copy of MacAssistant.
+
+---
+
+## Showcase
 
 <table>
   <tr>
     <td align="center" width="50%" valign="top">
-      <img src="docs/assets/showcase/disk-space.png" alt="Disk Space & Cleanup" width="430">
+      <img src="docs/assets/showcase/disk-space.png" alt="Disk Space & System Cleanup" width="430">
       <br>
       <b>Disk Space &amp; System Cleanup</b><br>
-      <sub>Treemap, bubbles, and sunburst for large folders. Cleanup of caches, old DeviceSupport, project builds, and Docker stays in your home folder.</sub>
+      <sub>Treemap, bubbles, and sunburst for large folders. Caches, old DeviceSupport, project builds, and Docker stay inside your home folder.</sub>
     </td>
     <td align="center" width="50%" valign="top">
       <img src="docs/assets/showcase/battery-smc.png" alt="Battery & SMC Charge Limit" width="430">
       <br>
       <b>Battery &amp; SMC Charge Limit</b><br>
-      <sub>While plugged in, stop charging at 60%–90% and run from the adapter. Health, cycles, temperature, and USB-C PD stay on screen.</sub>
+      <sub>Cap charging at 60%–90% while plugged in and run from the adapter, with health, cycles, temperature, and USB-C PD live.</sub>
     </td>
   </tr>
   <tr>
@@ -72,36 +123,42 @@ A small native toolbox. Open source, no telemetry. Anything that changes files c
       <img src="docs/assets/showcase/menubar-manager.png" alt="Menu Bar Manager & Navigation" width="430">
       <br>
       <b>Menu Bar Manager &amp; Navigation</b><br>
-      <sub>Visible, Hidden, and Always Hidden, plus a floating shelf. One icon covers energy, Bluetooth, Wi-Fi, and screen cleaning.</sub>
+      <sub>Visible, Hidden, and Always Hidden zones plus a floating shelf. One icon covers energy, Bluetooth, Wi-Fi, and screen cleaning.</sub>
     </td>
     <td align="center" width="50%" valign="top">
       <img src="docs/assets/showcase/ai-quota.png" alt="AI Quota Lookup" width="430">
       <br>
       <b>AI Quota Lookup</b><br>
-      <sub>Cursor, Codex, Gemini, Antigravity, Claude, Grok, Grok Bot, and Muse. The menu bar lists them, and a Dock hover shows the juice level.</sub>
+      <sub>Cursor, Codex, Gemini, Antigravity, Claude, Grok, Grok Bot, and Muse — in the menu bar and via Dock hover juice badges.</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%" valign="top">
-      <img src="docs/assets/showcase/app-care-clones.png" alt="App Clones, Repair & Orphan Leftovers" width="430">
+      <img src="docs/assets/showcase/app-care-clones.png" alt="App Repair, Clones & Orphan Leftovers" width="430">
       <br>
-      <b>Will not open · One-click repair</b><br>
-      <sub>Drop in an app that says it is damaged or cannot be opened. You can also make an isolated clone, or scan leftovers from deleted apps.</sub>
+      <b>One-Click Repair, Clones &amp; Leftovers</b><br>
+      <sub>Fix damaged or quarantined apps in one click, spin up isolated clones, or sweep leftovers from uninstalled software.</sub>
     </td>
     <td align="center" width="50%" valign="top">
       <img src="docs/assets/showcase/binary-inspector.png" alt="Binary Inspector & Developer Workbench" width="430">
       <br>
       <b>Binary Inspector &amp; Developer Workbench</b><br>
-      <sub>Signing, entitlements, dependencies, suspected injection, Objective-C headers, and binary diff, next to IPA, DEB, DYLIB, and local injection.</sub>
+      <sub>Signing, entitlements, dependencies, suspected injection, Objective-C headers, and binary diff alongside IPA, DEB, DYLIB, and local injection.</sub>
     </td>
   </tr>
 </table>
 
-<sub>Screenshots are illustrations. The installed app is what you get.</sub>
+<p align="center"><sub>Screenshots are illustrative; exact layout adapts to your macOS version, appearance, and selected language.</sub></p>
 
-## Full feature matrix
+---
 
-Same groups as the sidebar, one feature per row.
+## Feature Matrix
+
+**30 built-in modules** across **6 sidebar groups**: `System (7)` · `Apps (4)` · `Everyday (7)` · `Developer (5)` · `Support (3)` · `Appearance (4)`.
+
+<details>
+<summary><b>Browse the complete 30-feature matrix</b></summary>
+<br>
 
 <table>
   <thead>
@@ -123,11 +180,11 @@ Same groups as the sidebar, one feature per row.
     </tr>
     <tr>
       <td>Disk Space</td>
-      <td>Treemap, bubbles, sunburst, and large files. The scan is read-only. Items move to the Trash only after confirmation</td>
+      <td>Treemap, bubbles, sunburst, and large files. Read-only scan; items move to the Trash only after confirmation</td>
     </tr>
     <tr>
       <td>Memory</td>
-      <td>Pressure, CPU, grouping by app, freeze and resume, stack trace</td>
+      <td>Pressure, CPU, grouping by app, process attribution, freeze and resume, stack trace</td>
     </tr>
     <tr>
       <td>Battery</td>
@@ -135,16 +192,16 @@ Same groups as the sidebar, one feature per row.
     </tr>
     <tr>
       <td>Login Items</td>
-      <td>User and global login items and background services. Turn items off, and find leftovers from deleted software</td>
+      <td>User and global login items and background services. Disable items and find leftovers from deleted software</td>
     </tr>
     <tr>
       <td>Network</td>
-      <td>Live speed, ports, ping, DNS flush, public IP, system proxy, and hosts profiles</td>
+      <td>Live speed, ports, ping, DNS flush, public IP, system proxy, and multi-profile <code>/etc/hosts</code> switching</td>
     </tr>
     <tr>
       <td rowspan="4"><b>Apps</b></td>
       <td>Repair</td>
-      <td>Diagnose signing and Gatekeeper, clear quarantine, re-sign, and turn off automatic macOS update checks</td>
+      <td>Diagnose signing and Gatekeeper, clear quarantine, re-sign, and manage automatic macOS update checks</td>
     </tr>
     <tr>
       <td>Uninstall</td>
@@ -152,11 +209,11 @@ Same groups as the sidebar, one feature per row.
     </tr>
     <tr>
       <td>Clones</td>
-      <td>Soft or hard clones, isolated data, per-clone proxy</td>
+      <td>Soft or hard clones, isolated data directories, per-clone proxy</td>
     </tr>
     <tr>
       <td>Default Apps</td>
-      <td>Choose or restore the app that opens a file extension</td>
+      <td>Choose or restore the default app for a file extension</td>
     </tr>
     <tr>
       <td rowspan="7"><b>Everyday</b></td>
@@ -165,11 +222,11 @@ Same groups as the sidebar, one feature per row.
     </tr>
     <tr>
       <td>Menu Bar</td>
-      <td>Visible, hidden, and always hidden, plus a floating shelf, shortcuts, and icon spacing</td>
+      <td>Visible, hidden, and always hidden zones, floating shelf, shortcuts, and icon spacing</td>
     </tr>
     <tr>
       <td>Finder Actions</td>
-      <td>Parent folders, pinned locations, new files from templates or the clipboard, Terminal and editors, paths and checksums, archives, send and copy, hidden files, folder icons. Flat, mixed, or a submenu</td>
+      <td>Parent folders, pinned locations, new files from templates or clipboard, Terminal &amp; editors, paths &amp; checksums, archives, send/copy, hidden files, folder icons</td>
     </tr>
     <tr>
       <td>Desktop Icons</td>
@@ -185,7 +242,7 @@ Same groups as the sidebar, one feature per row.
     </tr>
     <tr>
       <td>Quick Toggles</td>
-      <td>Finder, screenshots, hidden files, and similar switches</td>
+      <td>Finder, screenshots, hidden files, and similar macOS switches</td>
     </tr>
     <tr>
       <td rowspan="5"><b>Developer</b></td>
@@ -194,41 +251,41 @@ Same groups as the sidebar, one feature per row.
     </tr>
     <tr>
       <td>Dylibs</td>
-      <td>Dependencies, install names, and rpaths</td>
+      <td>Dependency analysis, install name, and rpath editing</td>
     </tr>
     <tr>
       <td>IPA</td>
-      <td>Workbench, plugin injection, thinning, layered and Apple ID signing, install, and extract as-is. No FairPlay dump</td>
+      <td>Workbench, plugin injection, architecture thinning, layered &amp; Apple ID signing, install, and extract as-is (no FairPlay dump)</td>
     </tr>
     <tr>
       <td>Inject</td>
-      <td>Inject a dylib into a local Mac app, or remove a plugin</td>
+      <td>Inject a dylib into a local Mac app, or remove an injected plugin</td>
     </tr>
     <tr>
       <td>Binary</td>
-      <td>Entitlements and signing, dependencies and suspected injection, Objective-C headers, strings and symbols, installed apps, binary diff</td>
+      <td>Entitlements &amp; signing, dependencies &amp; suspected injection, Objective-C headers, strings &amp; symbols, installed apps, binary diff</td>
     </tr>
     <tr>
       <td rowspan="3"><b>Support</b></td>
       <td>Environment</td>
-      <td>See which command-line tools are missing, and how to install them</td>
+      <td>Detect missing command-line tools and guide installation</td>
     </tr>
     <tr>
       <td>About</td>
-      <td>Version and check for updates</td>
+      <td>Version info, appearance preferences, and in-app GitHub Release update check</td>
     </tr>
     <tr>
       <td>Open Source</td>
-      <td>License and third-party projects</td>
+      <td>License and third-party open-source credits</td>
     </tr>
     <tr>
       <td rowspan="4"><b>Appearance</b></td>
       <td>Command Palette</td>
-      <td>Press ⌘K to open a page, run a shortcut, or search commands</td>
+      <td>Press <code>⌘K</code> to jump to any page, run quick actions, or search commands</td>
     </tr>
     <tr>
       <td>Materials</td>
-      <td>Liquid Glass, moving scene backgrounds, light, dark, or match the system</td>
+      <td>Liquid Glass, animated scene backdrops, light, dark, or match system</td>
     </tr>
     <tr>
       <td>App Icon</td>
@@ -236,23 +293,26 @@ Same groups as the sidebar, one feature per row.
     </tr>
     <tr>
       <td>Languages</td>
-      <td>简体中文, 繁體中文, English, Español, 한국어, Русский</td>
+      <td>简体中文 · 繁體中文 · English · Español · 한국어 · Русский</td>
     </tr>
   </tbody>
 </table>
 
-> Preview before every destructive action. System apps and the running copy of MacAssistant are always protected. Open source, no telemetry.
+</details>
+
+---
 
 ## Download
 
-Universal Apple Silicon + Intel: [Releases](https://github.com/iosrxwy/MacAssistant/releases). macOS 13+.
-
-Updates: [X @iOSRXWY](https://x.com/iOSRXWY) · [Telegram](https://t.me/iosrxwy)
-
-### First launch blocked by macOS?
+- **Platform**: macOS 13+ · Universal Binary (Apple Silicon & Intel)
+- **Download**: [GitHub Releases](https://github.com/iosrxwy/MacAssistant/releases/latest)
+- **In-App Updates**: Open **About → Check for Updates** to upgrade directly from a previous version.
 
 > [!IMPORTANT]
-> This release is **ad-hoc signed and not notarized**. Open the app once, then go to **System Settings → Privacy & Security → Open Anyway**. Do not turn Gatekeeper off.
+> **First launch blocked by macOS?**
+> Releases are **ad-hoc or local-certificate signed and not notarized by Apple**. Open the app once, then go to **System Settings → Privacy & Security → Open Anyway**. Do not turn Gatekeeper off globally.
+
+---
 
 ## Build
 
@@ -263,12 +323,123 @@ cd MacAssistant
 open "dist/Mac小助手.app"
 ```
 
+Run the unit test suite:
+
+```bash
+swift test
+```
+
+---
+
+## Community
+
+<table>
+  <tr>
+    <td align="center" width="33%" valign="top">
+      <b>Telegram Channel</b><br>
+      <a href="https://t.me/iosrxwy">@iosrxwy</a><br>
+      <sub>Release announcements &amp; changelog drops</sub>
+    </td>
+    <td align="center" width="33%" valign="top">
+      <b>X (Twitter)</b><br>
+      <a href="https://x.com/iOSRXWY">@iOSRXWY</a><br>
+      <sub>Product previews &amp; development updates</sub>
+    </td>
+    <td align="center" width="33%" valign="top">
+      <b>GitHub Issues &amp; PRs</b><br>
+      <a href="https://github.com/iosrxwy/MacAssistant/issues">Issues</a> · <a href="https://github.com/iosrxwy/MacAssistant/pulls">Pull Requests</a><br>
+      <sub>Bug reports, ideas &amp; code contributions (<a href="CONTRIBUTING.md">guide</a>)</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Contributors
+
+Thank you to everyone who has helped build and improve MacAssistant through code, pull requests, bug reports, and feature ideas:
+
+<table>
+  <tr>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/iosrxwy">
+        <img src="https://github.com/iosrxwy.png?size=140" width="64" height="64" alt="iosrxwy">
+      </a><br>
+      <a href="https://github.com/iosrxwy"><b>iosrxwy</b></a><br>
+      <sub>Author · <a href="https://github.com/iosrxwy/MacAssistant/pull/1">PR #1</a></sub>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/ShingmoYeung">
+        <img src="https://github.com/ShingmoYeung.png?size=140" width="64" height="64" alt="ShingmoYeung">
+      </a><br>
+      <a href="https://github.com/ShingmoYeung"><b>ShingmoYeung</b></a><br>
+      <sub><a href="https://github.com/iosrxwy/MacAssistant/issues/7">#7</a> · <a href="https://github.com/iosrxwy/MacAssistant/issues/9">#9</a></sub>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/tonynesss">
+        <img src="https://github.com/tonynesss.png?size=140" width="64" height="64" alt="tonynesss">
+      </a><br>
+      <a href="https://github.com/tonynesss"><b>tonynesss</b></a><br>
+      <sub><a href="https://github.com/iosrxwy/MacAssistant/issues/8">#8</a></sub>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/Airmbi">
+        <img src="https://github.com/Airmbi.png?size=140" width="64" height="64" alt="Airmbi">
+      </a><br>
+      <a href="https://github.com/Airmbi"><b>Airmbi</b></a><br>
+      <sub><a href="https://github.com/iosrxwy/MacAssistant/issues/6">#6</a></sub>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/tomatochaoegg">
+        <img src="https://github.com/tomatochaoegg.png?size=140" width="64" height="64" alt="tomatochaoegg">
+      </a><br>
+      <a href="https://github.com/tomatochaoegg"><b>tomatochaoegg</b></a><br>
+      <sub><a href="https://github.com/iosrxwy/MacAssistant/issues/5">#5</a></sub>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/leafshow">
+        <img src="https://github.com/leafshow.png?size=140" width="64" height="64" alt="leafshow">
+      </a><br>
+      <a href="https://github.com/leafshow"><b>leafshow</b></a><br>
+      <sub><a href="https://github.com/iosrxwy/MacAssistant/issues/3">#3</a></sub>
+    </td>
+    <td align="center" valign="top" width="120">
+      <a href="https://github.com/cy920820">
+        <img src="https://github.com/cy920820.png?size=140" width="64" height="64" alt="cy920820">
+      </a><br>
+      <a href="https://github.com/cy920820"><b>cy920820</b></a><br>
+      <sub><a href="https://github.com/iosrxwy/MacAssistant/issues/2">#2</a></sub>
+    </td>
+  </tr>
+</table>
+
+<sub>Want to join this wall? Open an <a href="https://github.com/iosrxwy/MacAssistant/issues">Issue</a> or submit a <a href="https://github.com/iosrxwy/MacAssistant/pulls">Pull Request</a> — see <a href="CONTRIBUTING.md">CONTRIBUTING.md</a>.</sub>
+
+---
+
+## Star History
+
+<div align="center">
+  <a href="https://star-history.com/#iosrxwy/MacAssistant&Date">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=iosrxwy/MacAssistant&type=Date&theme=dark">
+      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=iosrxwy/MacAssistant&type=Date">
+      <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=iosrxwy/MacAssistant&type=Date" width="680">
+    </picture>
+  </a>
+  <p><sub>If MacAssistant saves you time, giving the repo a <a href="https://github.com/iosrxwy/MacAssistant/stargazers">Star</a> helps more Mac users discover it.</sub></p>
+</div>
+
+---
+
 ## Thanks
 
-[AltSign](https://github.com/rileytestut/AltSign) / [AltStore](https://github.com/altstoreio/AltStore) · [xtool](https://github.com/xtool-org/xtool) · [libimobiledevice](https://libimobiledevice.org) · [Theos](https://github.com/theos/theos) · [zsign](https://github.com/zhlynn/zsign) · [ATBClone](https://github.com/aitobox/ATBClone)
+No binaries or source from the following projects are bundled; their protocols, UI ideas, or system mechanisms served as valuable references:
+
+[AltSign](https://github.com/rileytestut/AltSign) / [AltStore](https://github.com/altstoreio/AltStore) · [xtool](https://github.com/xtool-org/xtool) · [libimobiledevice](https://libimobiledevice.org) · [Theos](https://github.com/theos/theos) · [zsign](https://github.com/zhlynn/zsign) · [ATBClone](https://github.com/aitobox/ATBClone) · [Status Trio](https://github.com/Enoch1024/Status-Trio) · [Ice](https://github.com/jordanbaird/Ice) · [Hidden Bar](https://github.com/dwarvesf/hidden) · [AlDente](https://github.com/AppHouseKitchen/AlDente-Charge-Limiter) · [batt](https://github.com/charlie0129/batt)
 
 ## License
 
-[GNU GPL-3.0](LICENSE). Distributed modifications must remain free software under the same license, with complete corresponding source.
+[GNU GPL-3.0](LICENSE). Distributed modifications must remain free software under the same license, with complete corresponding source. Linked third-party projects keep their own licenses.
 
 Security reports: [SECURITY.md](SECURITY.md).

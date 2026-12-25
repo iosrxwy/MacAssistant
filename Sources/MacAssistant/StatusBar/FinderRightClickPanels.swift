@@ -14,6 +14,7 @@ private final class FinderFloatingPanelHost {
     private var panel: FinderRightClickGlassPanel?
     private var closeGeneration = 0
     private var isDismissing = false
+    var onDismiss: (() -> Void)?
 
     init(width: CGFloat) {
         self.width = width
@@ -73,6 +74,7 @@ private final class FinderFloatingPanelHost {
     func dismiss() {
         guard !isDismissing, let panel, panel.isVisible else { return }
         isDismissing = true
+        onDismiss?()
         closeGeneration += 1
         let token = closeGeneration
         NSAnimationContext.runAnimationGroup({ context in
@@ -338,9 +340,14 @@ final class FinderFileInfoPanelController {
     private let host = FinderFloatingPanelHost(width: panelWidth)
     private var model: FinderFileInfoModel?
 
-    private init() {}
+    private init() {
+        host.onDismiss = { [weak self] in
+            self?.model?.cancel()
+        }
+    }
 
     func show(for url: URL) {
+        self.model?.cancel()
         let model = FinderFileInfoModel(url: url)
         self.model = model
         model.onCompactChange = { [weak self] compact in
@@ -350,6 +357,7 @@ final class FinderFileInfoPanelController {
         let height = model.prefersCompactHeight ? Self.compactHeight : Self.expandedHeight
         host.present(
             FinderFileInfoCard(model: model, onClose: { [weak self] in
+                self?.model?.cancel()
                 self?.host.dismiss()
             }),
             height: height
@@ -389,6 +397,8 @@ private final class FinderFileInfoModel: ObservableObject {
     var onCompactChange: ((Bool) -> Void)?
 
     private let loadID = UUID()
+    private var metadataTask: Task<Void, Never>?
+    private var digestTask: Task<Void, Never>?
     private var copyFeedbackTask: Task<Void, Never>?
 
     init(url: URL) {
@@ -420,18 +430,32 @@ private final class FinderFileInfoModel: ObservableObject {
         return .unmatched
     }
 
+    func cancel() {
+        metadataTask?.cancel()
+        metadataTask = nil
+        digestTask?.cancel()
+        digestTask = nil
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = nil
+    }
+
     func load() {
+        cancel()
         let loadID = self.loadID
         let url = self.url
         let shouldHash = !isDirectory
 
-        Task.detached(priority: .userInitiated) {
+        metadataTask = Task.detached(priority: .userInitiated) {
             do {
-                let snapshot = try FinderRightClickFileOps.inspectFileMetadata(at: url)
+                let snapshot = try FinderRightClickFileOps.inspectFileMetadata(at: url, includeDirectorySize: false)
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
                     FinderFileInfoPanelController.shared.applyMetadata(snapshot, loadID: loadID)
                 }
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
                 let message = error.localizedDescription
                 await MainActor.run {
                     FinderFileInfoPanelController.shared.applyMetadataFailure(message, loadID: loadID)
@@ -463,6 +487,8 @@ private final class FinderFileInfoModel: ObservableObject {
         metadataError = nil
         isDirectory = snapshot.isDirectory
         if snapshot.isDirectory {
+            digestTask?.cancel()
+            digestTask = nil
             digests = nil
             digestError = nil
             isComputingDigests = false
@@ -496,13 +522,18 @@ private final class FinderFileInfoModel: ObservableObject {
         let url = url
         isComputingDigests = true
         digestError = nil
-        Task.detached(priority: .userInitiated) {
+        digestTask?.cancel()
+        digestTask = Task.detached(priority: .userInitiated) {
             do {
                 let digests = try FinderRightClickFileOps.computeAllDigests(at: url)
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
                     FinderFileInfoPanelController.shared.applyDigests(digests, loadID: loadID)
                 }
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
                 let message = error.localizedDescription
                 await MainActor.run {
                     FinderFileInfoPanelController.shared.applyDigestFailure(message, loadID: loadID)

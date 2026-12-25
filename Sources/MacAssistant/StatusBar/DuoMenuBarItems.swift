@@ -67,18 +67,29 @@ enum DuoPrefs {
     }
 
     @discardableResult
-    static func relaunch(_ processName: String, force: Bool = false) -> Bool {
+    static func relaunch(_ processName: String, force: Bool = false, waitTimeout: TimeInterval = 0) -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
         process.arguments = force ? ["-9", processName] : [processName]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
+        let semaphore = waitTimeout > 0 ? DispatchSemaphore(value: 0) : nil
+        if let semaphore {
+            process.terminationHandler = { _ in
+                semaphore.signal()
+            }
+        }
         do {
             try process.run()
-            return true
         } catch {
             return false
         }
+        if let semaphore {
+            if semaphore.wait(timeout: .now() + waitTimeout) == .timedOut, process.isRunning {
+                process.terminate()
+            }
+        }
+        return true
     }
 
     private static func copy(_ key: String, domain: String, host: Bool) -> CFPropertyList? {
@@ -133,6 +144,8 @@ enum DuoMenuBarItems {
         var batteryModule: Int?
     }
 
+    private nonisolated static let relaunchWaitTimeout: TimeInterval = 0.5
+
     static func hide() {
         generation += 1
         let token = generation
@@ -141,12 +154,16 @@ enum DuoMenuBarItems {
         let needsRestart = !isHidden
         applyHidden()
         guard needsRestart else { return }
-        DuoPrefs.relaunch("ControlCenter", force: true)
         Task { @MainActor in
+            _ = await Task.detached(priority: .userInitiated) {
+                DuoPrefs.relaunch("ControlCenter", force: true, waitTimeout: relaunchWaitTimeout)
+            }.value
             try? await Task.sleep(nanoseconds: 700_000_000)
             guard token == generation, !isHidden else { return }
             applyHidden()
-            DuoPrefs.relaunch("ControlCenter", force: true)
+            _ = await Task.detached(priority: .userInitiated) {
+                DuoPrefs.relaunch("ControlCenter", force: true, waitTimeout: relaunchWaitTimeout)
+            }.value
         }
     }
 
@@ -160,8 +177,10 @@ enum DuoMenuBarItems {
             clear()
             return
         }
-        DuoPrefs.relaunch("ControlCenter", force: true)
         Task { @MainActor in
+            _ = await Task.detached(priority: .userInitiated) {
+                DuoPrefs.relaunch("ControlCenter", force: true, waitTimeout: relaunchWaitTimeout)
+            }.value
             try? await Task.sleep(nanoseconds: 700_000_000)
             guard token == generation, let snapshot = load() else { return }
             if matches(snapshot) {
@@ -169,7 +188,11 @@ enum DuoMenuBarItems {
                 return
             }
             write(snapshot)
-            DuoPrefs.relaunch("ControlCenter", force: true)
+            _ = await Task.detached(priority: .userInitiated) {
+                DuoPrefs.relaunch("ControlCenter", force: true, waitTimeout: relaunchWaitTimeout)
+            }.value
+            guard token == generation else { return }
+            clear()
         }
     }
 
@@ -178,7 +201,7 @@ enum DuoMenuBarItems {
         generation += 1
         guard let snapshot = load() else { return }
         write(snapshot)
-        DuoPrefs.relaunch("ControlCenter", force: true)
+        DuoPrefs.relaunch("ControlCenter", force: true, waitTimeout: relaunchWaitTimeout)
         let deadline = Date().addingTimeInterval(0.6)
         while Date() < deadline {
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
@@ -189,7 +212,8 @@ enum DuoMenuBarItems {
             return
         }
         write(latest)
-        DuoPrefs.relaunch("ControlCenter", force: true)
+        DuoPrefs.relaunch("ControlCenter", force: true, waitTimeout: relaunchWaitTimeout)
+        clear()
     }
 
     private static var isHidden: Bool {

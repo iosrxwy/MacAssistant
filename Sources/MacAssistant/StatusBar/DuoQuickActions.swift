@@ -8,7 +8,7 @@ import IOKit.pwr_mgt
 import MacAssistantKit
 import SystemConfiguration
 
-enum DuoEnergyMode: Int, Equatable {
+enum DuoEnergyMode: Int, Equatable, Sendable {
     case automatic = 0
     case low = 1
     case high = 2
@@ -84,7 +84,13 @@ final class DuoQuickActions: ObservableObject {
     private var lastNetworkRead = Date.distantPast
     private var cleanWindows: [DuoCleanWindow] = []
     private var cleanMonitor: Any?
+    private var cleanObservers: [NSObjectProtocol] = []
     private var wifiDeviceName: String?
+    private var energyTask: Task<Void, Never>?
+    private var wifiTask: Task<Void, Never>?
+    private var menuBarAutoHideTask: Task<Void, Never>?
+    private var energyGeneration = 0
+    private var wifiGeneration = 0
 
     private let dockFlagKey = "MacAssistant.DuoQuick.dockHidden"
     private let dockSnapshotKey = "MacAssistant.DuoQuick.dockSnapshot"
@@ -107,44 +113,47 @@ final class DuoQuickActions: ObservableObject {
         scanDerivedData()
     }
 
-    /// 面板收起时只做低成本的唤醒到期检查，不再每 2 秒读 WiFi / 挂载卷 / 系统偏好。
+    /// 面板收起时只做低成本的唤醒到期检查，不再每 2 秒读 WiFi / 挂载卷 / 系统偏好，也不在后台跑 pmset。
     func refreshPassive(onBattery: Bool, includeToggles: Bool = false) {
         if awake, let awakeDeadline, awakeDeadline <= Date() {
             releaseAwake()
         }
-        if includeToggles {
-            refreshToggles()
-        }
+        guard includeToggles else { return }
+        refreshToggles()
         if Date().timeIntervalSince(lastEnergyRead) > 15 {
             readEnergy(onBattery: onBattery)
         }
     }
 
     func refreshForDisplay(onBattery: Bool) {
-        refreshToggles()
-        menuBarAutoHide = DuoMenuBarAutoHide.read()
+        refreshToggles(includeWiFi: false)
+        refreshMenuBarAutoHide()
         readEnergy(onBattery: onBattery)
-        if Date().timeIntervalSince(lastNetworkRead) > 20 {
-            loadKnownNetworks()
-        } else {
-            applyCurrentWiFi(DuoCurrentWiFi.read(device: wifiDevice()))
-        }
+        let shouldLoadKnown = Date().timeIntervalSince(lastNetworkRead) > 20
+        refreshWiFi(loadKnownNetworks: shouldLoadKnown)
     }
 
     func setDockHidden(_ hidden: Bool) {
-        if let failure = DuoDockAutoHide.write(hidden) {
-            dockHidden = DuoDockAutoHide.read()
-            dockFailure = failure
-            return
-        }
-        dockFailure = nil
-        let actual = DuoDockAutoHide.read()
-        dockHidden = actual
-        UserDefaults.standard.set(actual, forKey: dockFlagKey)
-        if !actual {
-            UserDefaults.standard.removeObject(forKey: dockSnapshotKey)
-            if (DuoPrefs.double("autohide-delay", domain: "com.apple.dock") ?? 0) >= 500 {
-                DuoPrefs.setDouble("autohide-delay", domain: "com.apple.dock", nil)
+        Task { [weak self] in
+            let (failure, actual) = await Task.detached(priority: .userInitiated) {
+                let failure = DuoDockAutoHide.write(hidden)
+                let actual = DuoDockAutoHide.read()
+                return (failure, actual)
+            }.value
+            guard let self else { return }
+            if let failure {
+                self.dockHidden = actual
+                self.dockFailure = failure
+                return
+            }
+            self.dockFailure = nil
+            self.dockHidden = actual
+            UserDefaults.standard.set(actual, forKey: self.dockFlagKey)
+            if !actual {
+                UserDefaults.standard.removeObject(forKey: self.dockSnapshotKey)
+                if (DuoPrefs.double("autohide-delay", domain: "com.apple.dock") ?? 0) >= 500 {
+                    DuoPrefs.setDouble("autohide-delay", domain: "com.apple.dock", nil)
+                }
             }
         }
     }
@@ -281,8 +290,15 @@ final class DuoQuickActions: ObservableObject {
     }
 
     func setMenuBarAutoHide(_ on: Bool) {
-        guard DuoMenuBarAutoHide.write(on) else { return }
-        menuBarAutoHide = DuoMenuBarAutoHide.read()
+        menuBarAutoHideTask?.cancel()
+        menuBarAutoHideTask = Task { [weak self] in
+            let updated = await Task.detached(priority: .userInitiated) { () -> Bool? in
+                guard DuoMenuBarAutoHide.write(on) else { return nil }
+                return DuoMenuBarAutoHide.read()
+            }.value
+            guard !Task.isCancelled, let self, let updated else { return }
+            self.menuBarAutoHide = updated
+        }
     }
 
     func setHiddenFilesShown(_ shown: Bool) {
@@ -292,17 +308,31 @@ final class DuoQuickActions: ObservableObject {
     }
 
     func emptyTrash() {
-        trashFailed = !DuoTrash.empty()
+        Task { [weak self] in
+            let ok = await Task.detached(priority: .userInitiated) {
+                DuoTrash.empty()
+            }.value
+            guard let self else { return }
+            self.trashFailed = !ok
+        }
     }
 
     func setDarkMode(_ on: Bool) {
-        guard DuoSystemAppearance.setDark(on), DuoSystemAppearance.isDark == on else {
-            darkMode = DuoSystemAppearance.isDark
-            darkFailed = true
-            return
+        Task { [weak self] in
+            let (wrote, actual) = await Task.detached(priority: .userInitiated) {
+                let wrote = DuoSystemAppearance.setDark(on)
+                let actual = DuoSystemAppearance.isDark
+                return (wrote, actual)
+            }.value
+            guard let self else { return }
+            guard wrote, actual == on else {
+                self.darkMode = actual
+                self.darkFailed = true
+                return
+            }
+            self.darkFailed = false
+            self.darkMode = on
         }
-        darkFailed = false
-        darkMode = on
     }
 
     func setShowExtensions(_ shown: Bool) {
@@ -323,15 +353,33 @@ final class DuoQuickActions: ObservableObject {
     }
 
     func sleepNow() {
-        sessionFailed = !DuoSession.sleep()
+        Task { [weak self] in
+            let ok = await Task.detached(priority: .userInitiated) {
+                DuoSession.sleep()
+            }.value
+            guard let self else { return }
+            self.sessionFailed = !ok
+        }
     }
 
     func restartNow() {
-        sessionFailed = !DuoSession.restart()
+        Task { [weak self] in
+            let ok = await Task.detached(priority: .userInitiated) {
+                DuoSession.restart()
+            }.value
+            guard let self else { return }
+            self.sessionFailed = !ok
+        }
     }
 
     func logOutNow() {
-        sessionFailed = !DuoSession.perform("log out")
+        Task { [weak self] in
+            let ok = await Task.detached(priority: .userInitiated) {
+                DuoSession.perform("log out")
+            }.value
+            guard let self else { return }
+            self.sessionFailed = !ok
+        }
     }
 
     func toolsInOrder() -> [DuoToolID] {
@@ -355,6 +403,12 @@ final class DuoQuickActions: ObservableObject {
     }
 
     func releaseTransient() {
+        energyTask?.cancel()
+        energyTask = nil
+        wifiTask?.cancel()
+        wifiTask = nil
+        menuBarAutoHideTask?.cancel()
+        menuBarAutoHideTask = nil
         releaseAwake()
         hideCleanCover()
         DuoKeyboardGuard.shared.stop()
@@ -362,8 +416,8 @@ final class DuoQuickActions: ObservableObject {
         PrivilegedEnergySession.shared.stop()
     }
 
-    private func refreshToggles() {
-        dockHidden = DuoDockAutoHide.read()
+    private func refreshToggles(includeWiFi: Bool = true) {
+        dockHidden = DuoDockAutoHide.readFast()
         widgetsHidden = widgetsAreHidden()
         stageManagerEnabled = (DuoPrefs.int("GloballyEnabled", domain: "com.apple.WindowManager") ?? 0) != 0
         desktopHidden = DuoPrefs.bool("CreateDesktop", domain: "com.apple.finder") == false
@@ -372,8 +426,21 @@ final class DuoQuickActions: ObservableObject {
         showPathbar = DuoPrefs.bool("ShowPathbar", domain: "com.apple.finder") == true
         darkMode = DuoPrefs.globalString("AppleInterfaceStyle") == "Dark"
         micMuted = DuoInputMute.read()
-        applyCurrentWiFi(DuoCurrentWiFi.read(device: wifiDevice()))
+        if includeWiFi {
+            refreshWiFi(loadKnownNetworks: false)
+        }
         refreshDisks()
+    }
+
+    private func refreshMenuBarAutoHide() {
+        menuBarAutoHideTask?.cancel()
+        menuBarAutoHideTask = Task { [weak self] in
+            let value = await Task.detached(priority: .utility) {
+                DuoMenuBarAutoHide.read()
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.menuBarAutoHide = value
+        }
     }
 
     private func applyCurrentWiFi(_ reading: DuoCurrentWiFi.Reading) {
@@ -385,44 +452,70 @@ final class DuoQuickActions: ObservableObject {
 
     private func readEnergy(onBattery: Bool) {
         lastEnergyRead = Date()
-        guard let result = try? Shell.run("/usr/bin/pmset", ["-g", "custom"]), result.succeeded else {
-            energyMode = nil
-            supportsHighPower = false
-            return
+        energyGeneration += 1
+        let ticket = energyGeneration
+        energyTask?.cancel()
+        energyTask = Task { [weak self] in
+            let parsed = await Task.detached(priority: .utility) { () -> DuoEnergyReader.Reading? in
+                guard let result = try? Shell.run("/usr/bin/pmset", ["-g", "custom"]), result.succeeded else {
+                    return nil
+                }
+                return DuoEnergyReader.parse(result.stdout, onBattery: onBattery)
+            }.value
+            guard !Task.isCancelled, let self, self.energyGeneration == ticket else { return }
+            if let parsed {
+                self.energyMode = parsed.mode
+                self.supportsHighPower = parsed.supportsHigh
+            } else {
+                self.energyMode = nil
+                self.supportsHighPower = false
+            }
         }
-        let parsed = DuoEnergyReader.parse(result.stdout, onBattery: onBattery)
-        energyMode = parsed.mode
-        supportsHighPower = parsed.supportsHigh
     }
 
-    private func loadKnownNetworks() {
-        lastNetworkRead = Date()
-        let device = wifiDevice()
-        guard let result = try? Shell.run(
-            "/usr/sbin/networksetup",
-            ["-listpreferredwirelessnetworks", device]
-        ), result.succeeded else {
-            knownNetworks = []
-            networksUnreadable = true
-            return
+    private func refreshWiFi(loadKnownNetworks: Bool) {
+        if loadKnownNetworks {
+            lastNetworkRead = Date()
         }
-        let names = result.stdout
-            .components(separatedBy: .newlines)
-            .dropFirst()
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        knownNetworks = names
-        networksUnreadable = false
-        applyCurrentWiFi(DuoCurrentWiFi.read(device: device))
+        wifiGeneration += 1
+        let ticket = wifiGeneration
+        let cachedDevice = wifiDeviceName
+        wifiTask?.cancel()
+        wifiTask = Task { [weak self] in
+            let result = await Task.detached(priority: .utility) { () -> (device: String, reading: DuoCurrentWiFi.Reading, known: [String]?, unreadable: Bool) in
+                let device = cachedDevice ?? DuoQuickActions.discoverWiFiDevice()
+                let reading = DuoCurrentWiFi.read(device: device)
+                guard loadKnownNetworks else {
+                    return (device, reading, nil, false)
+                }
+                guard let cmd = try? Shell.run(
+                    "/usr/sbin/networksetup",
+                    ["-listpreferredwirelessnetworks", device]
+                ), cmd.succeeded else {
+                    return (device, reading, [], true)
+                }
+                let names = cmd.stdout
+                    .components(separatedBy: .newlines)
+                    .dropFirst()
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                return (device, reading, names, false)
+            }.value
+            guard !Task.isCancelled, let self, self.wifiGeneration == ticket else { return }
+            self.wifiDeviceName = result.device
+            if let known = result.known {
+                self.knownNetworks = known
+                self.networksUnreadable = result.unreadable
+            }
+            self.applyCurrentWiFi(result.reading)
+        }
     }
 
-    private func wifiDevice() -> String {
-        if let wifiDeviceName { return wifiDeviceName }
+    private nonisolated static func discoverWiFiDevice() -> String {
         let fallback = "en0"
         guard let result = try? Shell.run("/usr/sbin/networksetup", ["-listallhardwareports"]),
               result.succeeded
         else {
-            wifiDeviceName = fallback
             return fallback
         }
         var sawWiFi = false
@@ -439,12 +532,10 @@ final class DuoQuickActions: ObservableObject {
                 let device = trimmed.replacingOccurrences(of: "Device:", with: "")
                     .trimmingCharacters(in: .whitespaces)
                 if !device.isEmpty {
-                    wifiDeviceName = device
                     return device
                 }
             }
         }
-        wifiDeviceName = fallback
         return fallback
     }
 
@@ -568,14 +659,47 @@ final class DuoQuickActions: ObservableObject {
             window.onPick = { [weak self] color in
                 self?.setCleanColor(color)
             }
-            window.orderFrontRegardless()
             return window
         }
         cleanWindows = windows
-        windows.first?.makeKey()
         NSApp.activate(ignoringOtherApps: true)
+        for (index, window) in windows.enumerated() {
+            if index == 0 {
+                window.makeKeyAndOrderFront(nil)
+            } else {
+                window.orderFrontRegardless()
+            }
+        }
+        let center = NotificationCenter.default
+        cleanObservers = [
+            center.addObserver(
+                forName: NSApplication.didResignActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                let actions = self
+                Task { @MainActor in
+                    actions?.hideCleanCover()
+                }
+            },
+            center.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                let actions = self
+                Task { @MainActor in
+                    actions?.hideCleanCover()
+                }
+            }
+        ]
         cleanMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard self?.screenClean == true || self?.cleanWindows.isEmpty == false else { return event }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
+            if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "q" {
+                self?.hideCleanCover()
+                return event
+            }
             if event.keyCode == 53 {
                 self?.hideCleanCover()
             } else if event.keyCode == 123 {
@@ -589,6 +713,10 @@ final class DuoQuickActions: ObservableObject {
     }
 
     private func hideCleanCover() {
+        for observer in cleanObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        cleanObservers = []
         let monitor = cleanMonitor
         cleanMonitor = nil
         cleanWindows.forEach { $0.orderOut(nil) }
@@ -640,7 +768,7 @@ enum DuoDerivedData {
 }
 
 enum DuoEnergyReader {
-    struct Reading {
+    struct Reading: Sendable {
         var mode: DuoEnergyMode?
         var supportsHigh: Bool
     }
@@ -920,6 +1048,8 @@ private final class DuoCleanSwatch: NSView {
 
     override var intrinsicContentSize: NSSize { NSSize(width: 44, height: 44) }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func draw(_ dirtyRect: NSRect) {
         let ring = cleanColor.hintNSColor
         if selected {
@@ -942,10 +1072,46 @@ private final class DuoCleanSwatch: NSView {
     }
 }
 
+private final class DuoCleanExitButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override var intrinsicContentSize: NSSize {
+        let base = super.intrinsicContentSize
+        return NSSize(width: max(96, base.width + 28), height: max(34, base.height + 12))
+    }
+
+    func apply(_ color: DuoCleanColor) {
+        let tint = color.hintNSColor
+        let titleText = L("common.close")
+        let font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        attributedTitle = NSAttributedString(
+            string: titleText,
+            attributes: [
+                .font: font,
+                .foregroundColor: tint
+            ]
+        )
+        if let symbol = NSImage(systemSymbolName: "xmark", accessibilityDescription: titleText)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .bold)) {
+            symbol.isTemplate = true
+            image = symbol
+            imagePosition = .imageLeading
+            contentTintColor = tint
+        }
+        wantsLayer = true
+        layer?.cornerRadius = 17
+        layer?.masksToBounds = true
+        layer?.backgroundColor = tint.withAlphaComponent(0.14).cgColor
+        layer?.borderColor = tint.withAlphaComponent(0.45).cgColor
+        layer?.borderWidth = 1
+    }
+}
+
 private final class DuoCleanWindow: NSWindow {
     var onEscape: (() -> Void)?
     var onPick: ((DuoCleanColor) -> Void)?
     private let hintLabel: NSTextField
+    private let exitButton: DuoCleanExitButton
     private var swatches: [DuoCleanSwatch] = []
 
     init(screen: NSScreen, hint: String, color: DuoCleanColor) {
@@ -954,12 +1120,20 @@ private final class DuoCleanWindow: NSWindow {
         label.alignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
         hintLabel = label
+        let button = DuoCleanExitButton(title: L("common.close"), target: nil, action: nil)
+        button.isBordered = false
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.setAccessibilityLabel(L("common.close"))
+        button.setAccessibilityIdentifier("duo.clean.exit")
+        exitButton = button
         super.init(
             contentRect: screen.frame,
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
+        button.target = self
+        button.action = #selector(handleExitClick)
         setFrame(screen.frame, display: false)
         isOpaque = true
         level = .screenSaver
@@ -988,14 +1162,19 @@ private final class DuoCleanWindow: NSWindow {
             row.addArrangedSubview(swatch)
             swatches.append(swatch)
         }
+        let footer = NSStackView(views: [label, button])
+        footer.orientation = .horizontal
+        footer.alignment = .centerY
+        footer.spacing = 16
+        footer.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(row)
-        content.addSubview(label)
+        content.addSubview(footer)
         contentView = content
         NSLayoutConstraint.activate([
             row.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-            row.bottomAnchor.constraint(equalTo: label.topAnchor, constant: -18),
-            label.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-            label.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -36)
+            row.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -18),
+            footer.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            footer.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -36)
         ])
         apply(color)
     }
@@ -1005,15 +1184,26 @@ private final class DuoCleanWindow: NSWindow {
         backgroundColor = fill
         contentView?.layer?.backgroundColor = fill.cgColor
         hintLabel.textColor = color.hintNSColor
+        exitButton.apply(color)
         for swatch in swatches {
             swatch.selected = swatch.cleanColor == color
         }
+    }
+
+    @objc private func handleExitClick() {
+        onEscape?()
     }
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
     override func keyDown(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
+        if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "q" {
+            onEscape?()
+            NSApp.terminate(nil)
+            return
+        }
         if event.keyCode == 53 {
             onEscape?()
         }
@@ -1120,7 +1310,7 @@ enum DuoToolPrefs {
     }
 }
 
-struct DuoNearbyHotspot: Identifiable, Equatable {
+struct DuoNearbyHotspot: Identifiable, Equatable, Sendable {
     var id: String { name }
     var name: String
     var bars: Int
@@ -1128,7 +1318,7 @@ struct DuoNearbyHotspot: Identifiable, Equatable {
 }
 
 enum DuoCurrentWiFi {
-    struct Reading: Equatable {
+    struct Reading: Equatable, Sendable {
         var ssid: String?
         var secured: Bool
         var isPersonalHotspot: Bool
@@ -1311,7 +1501,7 @@ enum DuoMenuBarAutoHide {
     }
 }
 
-enum DuoDockFailure: Equatable {
+enum DuoDockFailure: Equatable, Sendable {
     /// 系统事件拒绝了自动化。
     case denied
     /// 自动隐藏没有真正改变。
@@ -1334,6 +1524,12 @@ enum DuoDockAutoHide {
             RTLD_LAZY
         ), let pointer = dlsym(library, name) else { return nil }
         return unsafeBitCast(pointer, to: T.self)
+    }
+
+    static func readFast() -> Bool {
+        if let getter { return getter() }
+        CFPreferencesAppSynchronize("com.apple.dock" as CFString)
+        return DuoPrefs.bool("autohide", domain: "com.apple.dock") ?? false
     }
 
     static func read() -> Bool {

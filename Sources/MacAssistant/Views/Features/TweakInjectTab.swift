@@ -35,6 +35,7 @@ struct TweakInjectTab: View {
     @State private var busy = false
     @State private var ok: Bool?
     @State private var log = ""
+    @State private var selectionTask: Task<Void, Never>?
 
     var body: some View {
         Group {
@@ -332,18 +333,22 @@ struct TweakInjectTab: View {
     }
 
     private func selectInput(_ url: URL) {
+        selectionTask?.cancel()
         ipaURL = url
         if inputMode == .macOSApp { developerSigning = false }
         targetSession = nil
         profilesByBundleID = [:]
         log = ""
         ok = nil
-        Task {
-            targetSession = try? await Task.detached {
+        let mode = inputMode
+        selectionTask = Task {
+            let session = try? await Task.detached {
                 try FileSystemHelper.withSecurityScopedAccess(to: [url]) {
-                    try InjectionTargetDiscovery.open(inputMode == .macOSApp ? .app(url) : .ipa(url))
+                    try InjectionTargetDiscovery.open(mode == .macOSApp ? .app(url) : .ipa(url))
                 }
             }.value
+            guard !Task.isCancelled, ipaURL == url else { return }
+            targetSession = session
         }
     }
 }

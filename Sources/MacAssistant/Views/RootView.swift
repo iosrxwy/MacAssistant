@@ -14,6 +14,7 @@ struct RootView: View {
     @State private var paletteToast: String?
     @State private var isWindowFullScreen = false
     @ObservedObject private var appIcon = AppIconManager.shared
+    @ObservedObject private var battery = BatteryChargeController.shared
     /// 语言一变就换掉整棵子树的 identity,让所有 `L(...)` 重新取词条。
     @AppStorage(LocalizationSettings.defaultsKey) private var language = AppLanguage.system.rawValue
     @AppStorage(SceneBackdropSettings.defaultsKey) private var sceneRaw = SceneBackdropID.system.rawValue
@@ -24,6 +25,9 @@ struct RootView: View {
     @AppStorage(IconAppearance.colorSeedDefaultsKey) private var iconColorSeed = 0
     /// 记住用户主动收起的侧栏分组；默认空字符串（全部展开，避免功能被隐藏找不到）。
     @AppStorage("MacAssistant.collapsedSidebarSections") private var collapsedSectionsRaw = ""
+    @AppStorage("MacAssistant.sidebarCollapsed") private var isSidebarCollapsed = false
+    @AppStorage("MacAssistant.sidebarWidth") private var storedSidebarWidth: Double = 228
+    @State private var dragStartSidebarWidth: CGFloat?
     @SwiftUI.Environment(\.colorScheme) private var colorScheme
     @SwiftUI.Environment(\.openWindow) private var openWindow
     @SwiftUI.Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -71,97 +75,107 @@ struct RootView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
-            VStack(spacing: 0) {
-                HStack(alignment: .center, spacing: 9) {
-                    Image(nsImage: appIcon.currentImage)
-                        .resizable()
-                        .interpolation(.high)
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: 34, height: 34)
-                        .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
-                    VStack(alignment: .leading, spacing: 1.5) {
-                        Text(L("root.appName"))
-                            .font(.system(size: 14, weight: .semibold))
-                            .lineLimit(1)
-                        Text(L("root.tagline"))
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.86)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.leading, 8)
-                .padding(.trailing, 12)
-                // 侧栏容器忽略顶部 safe area 后，按统一窗口坐标避开交通灯（20–31pt），
-                // 避免 macOS 26 的 52pt 顶栏 safe area 再叠一层 padding 把品牌区压低，
-                // 并与右侧页面主标题保持在同一视觉起跑线上。
-                .padding(.top, isWindowFullScreen ? 14 : 46)
-                .padding(.bottom, 10)
-
-                Button {
-                    showPalette = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text(L("palette.sidebarButton"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Text("⌘K")
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .insetSurfaceBackground(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous),
-                        legacyFill: .primary.opacity(0.05)
-                    )
-                }
-                .buttonStyle(.plain)
-                .padding(.horizontal, 10)
-                .padding(.bottom, 10)
-                .help(L("palette.placeholder"))
-
-                // 不用 List：即使关掉 selection，源列表点下去仍会跟手铺一层非圆角系统蓝。
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 10) {
-                            ForEach(SidebarSectionID.allCases) { section in
-                                sidebarSection(section)
-                            }
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .scrollContentBackground(scene.isDecorative ? .hidden : .automatic)
-                    .focused($sidebarFocused)
-                    .onMoveCommand(perform: moveSidebarSelection)
-                    .modifier(SidebarFocusChrome())
-                    .onChange(of: selection) { newSelection in
-                        guard let item = newSelection else { return }
-                        expandSection(containing: item)
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            proxy.scrollTo(item, anchor: .center)
-                        }
-                    }
-                }
+        Group {
+            mainContent
+                .id(language)
+        }
+        // 启动后台静默检查:被节流拦住、失败或无更新时什么都不会发生。
+        .task { await updates.runAutomaticCheckIfDue() }
+        .onChange(of: language) { _ in
+            FinderRightClickController.shared.pushConfigToExtension()
+        }
+        .alert(
+            L("battery.authPrompt.title"),
+            isPresented: $battery.needsStartupAuthPrompt
+        ) {
+            Button(L("battery.authPrompt.authorize")) {
+                battery.dismissStartupAuthPrompt()
+                battery.authorizeHelper()
             }
-            .ignoresSafeArea(.container, edges: .top)
-            .background {
-                if scene.isDecorative {
-                    windowScene.ignoresSafeArea()
-                }
+            Button(L("battery.authPrompt.later"), role: .cancel) {
+                battery.dismissStartupAuthPrompt()
             }
-            .navigationSplitViewColumnWidth(min: 210, ideal: 228, max: 280)
-        } detail: {
-            detail
+            Button(L("battery.authPrompt.disable"), role: .destructive) {
+                battery.dismissStartupAuthPrompt()
+                battery.setLimitEnabled(false)
+            }
+        } message: {
+            Text(L("battery.authPrompt.message", battery.settings.chargeLimitPercent))
+        }
+    }
+
+    private let minSidebarWidth: CGFloat = 210
+    private let idealSidebarWidth: CGFloat = 228
+    private let maxSidebarWidth: CGFloat = 280
+
+    private var sidebarWidth: CGFloat {
+        min(max(CGFloat(storedSidebarWidth), minSidebarWidth), maxSidebarWidth)
+    }
+
+    private var sidebarAnimation: Animation {
+        reduceMotion
+            ? .easeInOut(duration: 0.14)
+            : .spring(response: 0.28, dampingFraction: 0.94)
+    }
+
+    private func toggleSidebar() {
+        withAnimation(sidebarAnimation) {
+            isSidebarCollapsed.toggle()
+        }
+    }
+
+    private var mainContent: some View {
+        ZStack(alignment: .topLeading) {
+            if scene.isDecorative {
+                SceneBackdropCanvas(
+                    recipe: recipe,
+                    animated: sceneAnimated,
+                    reduceTransparency: reduceTransparency,
+                    showsVeil: false
+                )
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            }
+
+            HStack(spacing: 0) {
+                // 侧栏内容始终以固定宽度排版，外层按 .trailing 裁剪，
+                // 展开/收起时整块从窗口左缘顺滑平移进出，杜绝挤压重排、反向错位和尾帧跳变。
+                ZStack(alignment: .trailing) {
+                    sidebarColumn
+                        .frame(width: sidebarWidth, alignment: .leading)
+                }
+                .frame(width: isSidebarCollapsed ? 0 : sidebarWidth, alignment: .trailing)
+                .ignoresSafeArea(.container, edges: .top)
+                .clipped()
+                .allowsHitTesting(!isSidebarCollapsed)
+                .accessibilityHidden(isSidebarCollapsed)
+
+                if !isSidebarCollapsed {
+                    sidebarDivider
+                        .transition(.opacity)
+                }
+
+                detail
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(alignment: .leading) {
+                        if isSidebarCollapsed && !showPalette {
+                            CollapsedNavigationRail(
+                                selectedItem: selection ?? .dashboard,
+                                iconAppearance: iconAppearance,
+                                iconColorSeed: iconColorSeed,
+                                onSelect: { item in
+                                    selection = item
+                                }
+                            )
+                            .transition(
+                                reduceMotion
+                                    ? .opacity
+                                    : .opacity.combined(with: .move(edge: .leading))
+                            )
+                        }
+                    }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background {
             WindowSceneChrome(
@@ -178,6 +192,18 @@ struct RootView: View {
                 }
             }
         }
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    toggleSidebar()
+                } label: {
+                    Image(systemName: "sidebar.left")
+                }
+                .help(isSidebarCollapsed ? L("root.sidebar.show") : L("root.sidebar.hide"))
+                .accessibilityLabel(isSidebarCollapsed ? L("root.sidebar.show") : L("root.sidebar.hide"))
+                .accessibilityIdentifier("toolbar.toggleSidebar")
+            }
+        }
         .toolbarBackground(.hidden, for: .windowToolbar)
         .hideWindowToolbarTitle()
         .onReceive(workspace.$requestedDestination) { destination in
@@ -191,16 +217,14 @@ struct RootView: View {
             #endif
             workspace.acknowledgeNavigation()
         }
-        // 启动后台静默检查:被节流拦住、失败或无更新时什么都不会发生。
-        .task { await updates.runAutomaticCheckIfDue() }
         .alert(
-            "发现新版本",
+            L("update.alert.title"),
             isPresented: $updates.isShowingUpdateAlert,
             presenting: updates.pendingUpdate
         ) { _ in
-            Button("下载更新") { updates.downloadPendingUpdate() }
-            Button("跳过此版本") { updates.skipPendingVersion() }
-            Button("稍后提醒", role: .cancel) { updates.remindLater() }
+            Button(L("update.alert.download")) { updates.downloadPendingUpdate() }
+            Button(L("update.alert.skip")) { updates.skipPendingVersion() }
+            Button(L("update.alert.later"), role: .cancel) { updates.remindLater() }
         } message: { info in
             Text(updates.alertMessage(for: info))
         }
@@ -221,11 +245,11 @@ struct RootView: View {
             guard handoff != nil else { return }
             pullFinderRightClickHandoff()
         }
-        .onChange(of: language) { _ in
-            FinderRightClickController.shared.pushConfigToExtension()
-        }
         .onReceive(NotificationCenter.default.publisher(for: .openCommandPalette)) { _ in
             showPalette.toggle()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .toggleMainSidebar)) { _ in
+            toggleSidebar()
         }
         .overlay {
             if showPalette {
@@ -260,19 +284,154 @@ struct RootView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .id(language)
+    }
+
+    private var sidebarColumn: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .center, spacing: 9) {
+                Image(nsImage: appIcon.currentImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 34, height: 34)
+                    .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(L("root.appName"))
+                        .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1)
+                    Text(L("root.tagline"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.86)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, 8)
+            .padding(.trailing, 12)
+            // 侧栏容器忽略顶部 safe area 后，按统一窗口坐标避开交通灯与工具栏按钮，
+            // 与右侧页面主标题保持在同一视觉起跑线上。
+            .padding(.top, isWindowFullScreen ? 14 : 52)
+            .padding(.bottom, 10)
+
+            Button {
+                showPalette = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(L("palette.sidebarButton"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text("⌘K")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .insetSurfaceBackground(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous),
+                    legacyFill: .primary.opacity(0.05)
+                )
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 10)
+            .help(L("palette.placeholder"))
+
+            // 不用 List：即使关掉 selection，源列表点下去仍会跟手铺一层非圆角系统蓝。
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(SidebarSection.allCases) { section in
+                            sidebarSection(section)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .scrollContentBackground(.hidden)
+                .focused($sidebarFocused)
+                .onMoveCommand(perform: moveSidebarSelection)
+                .modifier(SidebarFocusChrome())
+                .onChange(of: selection) { newSelection in
+                    guard let item = newSelection else { return }
+                    if expandSection(containing: item) {
+                        DispatchQueue.main.async {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                proxy.scrollTo(item, anchor: .center)
+                            }
+                        }
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            proxy.scrollTo(item, anchor: .center)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
+        .ignoresSafeArea(.container, edges: .top)
+        .background { sidebarBackground }
     }
 
     @ViewBuilder
-    private var windowScene: some View {
-        if scene.isDecorative {
-            WindowAlignedBackdrop(
-                recipe: scene.recipe(dark: colorScheme == .dark || scene.prefersDarkAppearance),
-                animated: sceneAnimated,
-                reduceTransparency: reduceTransparency,
-                showsVeil: false
-            )
+    private var sidebarBackground: some View {
+        if reduceTransparency {
+            Color(nsColor: .windowBackgroundColor)
+                .ignoresSafeArea(.container, edges: .top)
+        } else if scene.isDecorative {
+            if sidebarChrome.hidesSidebarMaterial {
+                Color.clear
+            } else {
+                SidebarMaterialBackdrop(material: .sidebar, blendingMode: .withinWindow)
+                    .ignoresSafeArea(.container, edges: .top)
+            }
+        } else if sidebarChrome.usesClearSidebarGlass {
+            SidebarMaterialBackdrop(material: .underWindowBackground, blendingMode: .behindWindow)
+                .ignoresSafeArea(.container, edges: .top)
+        } else {
+            SidebarMaterialBackdrop(material: .sidebar, blendingMode: .behindWindow)
+                .ignoresSafeArea(.container, edges: .top)
         }
+    }
+
+    private var sidebarDivider: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08))
+            .frame(width: 1)
+            .ignoresSafeArea(.container, edges: .top)
+            .overlay {
+                SidebarResizeHandle(
+                    onDragChanged: { translationX in
+                        if dragStartSidebarWidth == nil {
+                            dragStartSidebarWidth = sidebarWidth
+                        }
+                        let base = dragStartSidebarWidth ?? sidebarWidth
+                        let next = min(max(base + translationX, minSidebarWidth), maxSidebarWidth)
+                        var tx = Transaction()
+                        tx.animation = nil
+                        withTransaction(tx) {
+                            storedSidebarWidth = Double(next)
+                        }
+                    },
+                    onDragEnded: {
+                        dragStartSidebarWidth = nil
+                    },
+                    onDoubleClick: {
+                        withAnimation(sidebarAnimation) {
+                            storedSidebarWidth = Double(idealSidebarWidth)
+                        }
+                    }
+                )
+                .frame(width: 7)
+                .ignoresSafeArea(.container, edges: .top)
+            }
+            .zIndex(5)
     }
 
     private func showPaletteToast(_ message: String) {
@@ -331,16 +490,11 @@ struct RootView: View {
 
     private func row(_ item: SidebarItem) -> some View {
         let selected = (selection ?? .dashboard) == item
-        let iconTint: Color = {
-            if let rgb = iconAppearance.rgb {
-                return Color(red: rgb.0, green: rgb.1, blue: rgb.2)
-            }
-            if iconAppearance == .color {
-                let rgb = SidebarIconShuffle.rgb(for: item, seed: iconColorSeed)
-                return Color(red: rgb.0, green: rgb.1, blue: rgb.2)
-            }
-            return Color.primary
-        }()
+        let iconTint = SidebarIconStyle.tint(
+            for: item,
+            appearance: iconAppearance,
+            colorSeed: iconColorSeed
+        )
         return Button {
             selection = item
             sidebarFocused = true
@@ -369,58 +523,15 @@ struct RootView: View {
         .id(item)
     }
 
-    private enum SidebarSectionID: String, CaseIterable, Identifiable {
-        case system
-        case apps
-        case daily
-        case developer
-        case support
-
-        var id: String { rawValue }
-
-        var title: String {
-            switch self {
-            case .system: return L("root.section.system")
-            case .apps: return L("root.section.apps")
-            case .daily: return L("root.section.daily")
-            case .developer: return L("root.section.developer")
-            case .support: return L("root.section.support")
-            }
-        }
-
-        var items: [SidebarItem] {
-            switch self {
-            case .system:
-                return [.dashboard, .cleanup, .diskSpace, .memory, .battery, .launchItems, .network]
-            case .apps:
-                return [.repair, .appUninstall, .appClone, .defaultApps]
-            case .daily:
-                return [.menuBar, .menuBarManager, .finderRightClick, .desktopIcons, .aiQuota, .cheatsheet, .recipes]
-            case .developer:
-                #if DEV_APP_DECRYPT
-                return [.deb, .dylib, .appDecrypt, .ipa, .macApp, .binary]
-                #else
-                return [.deb, .dylib, .ipa, .macApp, .binary]
-                #endif
-            case .support:
-                return [.environment, .about, .opensource]
-            }
-        }
-
-        static func section(containing item: SidebarItem) -> SidebarSectionID? {
-            allCases.first { $0.items.contains(item) }
-        }
-    }
-
     private var collapsedSections: Set<String> {
         Set(collapsedSectionsRaw.split(separator: ",").map(String.init))
     }
 
-    private func isSectionCollapsed(_ section: SidebarSectionID) -> Bool {
+    private func isSectionCollapsed(_ section: SidebarSection) -> Bool {
         collapsedSections.contains(section.rawValue)
     }
 
-    private func toggleSection(_ section: SidebarSectionID) {
+    private func toggleSection(_ section: SidebarSection) {
         var current = collapsedSections
         if current.contains(section.rawValue) {
             current.remove(section.rawValue)
@@ -432,15 +543,17 @@ struct RootView: View {
         }
     }
 
-    private func expandSection(containing item: SidebarItem) {
-        guard let section = SidebarSectionID.section(containing: item),
+    @discardableResult
+    private func expandSection(containing item: SidebarItem) -> Bool {
+        guard let section = SidebarSection.section(containing: item),
               isSectionCollapsed(section)
-        else { return }
+        else { return false }
         toggleSection(section)
+        return true
     }
 
     private var visibleSidebarItems: [SidebarItem] {
-        SidebarSectionID.allCases
+        SidebarSection.allCases
             .filter { !isSectionCollapsed($0) }
             .flatMap(\.items)
     }
@@ -463,7 +576,7 @@ struct RootView: View {
         }
     }
 
-    private func sidebarSection(_ section: SidebarSectionID) -> some View {
+    private func sidebarSection(_ section: SidebarSection) -> some View {
         let collapsed = isSectionCollapsed(section)
         return VStack(alignment: .leading, spacing: 2) {
             Button {
@@ -622,4 +735,71 @@ private struct WindowFullScreenProbe: NSViewRepresentable {
             }
         }
     }
+}
+
+private struct SidebarMaterialBackdrop: NSViewRepresentable {
+    var material: NSVisualEffectView.Material
+    var blendingMode: NSVisualEffectView.BlendingMode
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = material
+        view.blendingMode = blendingMode
+        view.state = .followsWindowActiveState
+        return view
+    }
+
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {
+        if view.material != material {
+            view.material = material
+        }
+        if view.blendingMode != blendingMode {
+            view.blendingMode = blendingMode
+        }
+    }
+}
+
+private struct SidebarResizeHandle: View {
+    var onDragChanged: (CGFloat) -> Void
+    var onDragEnded: () -> Void
+    var onDoubleClick: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                if hovering != isHovering {
+                    isHovering = hovering
+                    if hovering {
+                        NSCursor.resizeLeftRight.push()
+                    } else {
+                        NSCursor.pop()
+                    }
+                }
+            }
+            .onDisappear {
+                if isHovering {
+                    isHovering = false
+                    NSCursor.pop()
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                    .onChanged { value in
+                        onDragChanged(value.translation.width)
+                    }
+                    .onEnded { _ in
+                        onDragEnded()
+                    }
+            )
+            .onTapGesture(count: 2) {
+                onDoubleClick()
+            }
+    }
+}
+
+extension Notification.Name {
+    static let toggleMainSidebar = Notification.Name("MacAssistant.toggleMainSidebar")
 }

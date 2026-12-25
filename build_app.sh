@@ -236,12 +236,21 @@ chmod +x "$FINDER_SYNC_BIN"
 rm -rf "$FINDER_SYNC_TMP"
 sips -z 64 64 "$ICON_SRC" --out "$FINDER_SYNC_CONTENTS/Resources/MenuAppIcon.png" >/dev/null
 
+LOCALIZATIONS_XML=""
+for LANG_CODE in $APP_LOCALIZATIONS; do
+  LOCALIZATIONS_XML="$LOCALIZATIONS_XML
+        <string>$LANG_CODE</string>"
+done
+
 cat > "$FINDER_SYNC_CONTENTS/Info.plist" <<EXTPLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key><string>${DEVELOPMENT_REGION}</string>
+    <key>CFBundleLocalizations</key>
+    <array>${LOCALIZATIONS_XML}
+    </array>
     <key>CFBundleDisplayName</key><string>${APP_NAME}右键增强</string>
     <key>CFBundleExecutable</key><string>${FINDER_SYNC_NAME}</string>
     <key>CFBundleIdentifier</key><string>${FINDER_SYNC_BUNDLE_ID}</string>
@@ -344,7 +353,6 @@ finder_sync_display_name() {
     *) printf '%s' 'Mac小助手右键增强' ;;
   esac
 }
-LOCALIZATIONS_XML=""
 for LANG_CODE in $APP_LOCALIZATIONS; do
   mkdir -p "$CONTENTS/Resources/$LANG_CODE.lproj"
   cat > "$CONTENTS/Resources/$LANG_CODE.lproj/InfoPlist.strings" <<STRINGS
@@ -357,8 +365,6 @@ STRINGS
   cat > "$FINDER_SYNC_CONTENTS/Resources/$LANG_CODE.lproj/InfoPlist.strings" <<EXTSTRINGS
 "CFBundleDisplayName" = "$(finder_sync_display_name "$LANG_CODE")";
 EXTSTRINGS
-  LOCALIZATIONS_XML="$LOCALIZATIONS_XML
-        <string>$LANG_CODE</string>"
 done
 
 # ── 发行模式判定 ───────────────────────────────────────────────────────────
@@ -465,7 +471,7 @@ CNF
   fi
   security set-keychain-settings -lut 21600 "$LOCAL_SIGN_KEYCHAIN" >/dev/null || true
   security unlock-keychain -p "$LOCAL_SIGN_KEYCHAIN_PASSWORD" "$LOCAL_SIGN_KEYCHAIN" >/dev/null || return 1
-  security list-keychains -d user -s "$LOCAL_SIGN_KEYCHAIN" "${LOCAL_SIGN_SAVED_KEYCHAINS[@]}" >/dev/null || return 1
+  security list-keychains -d user -s "$LOCAL_SIGN_KEYCHAIN" ${LOCAL_SIGN_SAVED_KEYCHAINS[@]+"${LOCAL_SIGN_SAVED_KEYCHAINS[@]}"} >/dev/null || return 1
 
   security import "$p12" -k "$LOCAL_SIGN_KEYCHAIN" -P "$pass" \
     -T /usr/bin/codesign -T /usr/bin/security -A >/dev/null || return 1
@@ -548,7 +554,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
         </dict>
     </array>
     <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
-    <key>NSHumanReadableCopyright</key><string>GNU GPL-3.0 · Open Source</string>
+    <key>NSHumanReadableCopyright</key><string>Copyright © 2026 Mac 小助手 contributors · MITNC-1.0</string>
     <key>MacAssistantBuildKind</key><string>${BUILD_KIND}</string>
 </dict>
 </plist>

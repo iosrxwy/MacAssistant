@@ -459,7 +459,7 @@ public struct MenuBarDividerGeometry: Equatable, Sendable {
         defaultsTogglePos: Double
     ) -> Double {
         let toggleRightInset: Double = {
-            if let toggleFrameMaxX, screenMaxX > 0 {
+            if let toggleFrameMaxX, screenMaxX.isFinite, screenMaxX >= toggleFrameMaxX - 4 {
                 return max(0, screenMaxX - toggleFrameMaxX)
             }
             return max(0, defaultsTogglePos)
@@ -498,10 +498,24 @@ public struct MenuBarDividerGeometry: Equatable, Sendable {
             }()
             guard let boundaryX else { return nil }
             let desired = boundaryX - max(36.0, safeWidth + 14.0) - extraOffset
+            let upperBound = boundaryX - 4.0
+            if let alwaysMaxX = geometry.alwaysHiddenDividerMaxX,
+               !geometry.isAlwaysHiddenDividerOutOfOrder
+            {
+                guard alwaysMaxX < boundaryX else { return nil }
+                let lowerBound = max(minSafeX, alwaysMaxX + 4.0)
+                if lowerBound <= upperBound {
+                    return min(upperBound, max(lowerBound, desired))
+                }
+                let midpoint = (alwaysMaxX + boundaryX) / 2.0
+                return midpoint >= minSafeX && midpoint > alwaysMaxX && midpoint < boundaryX ? midpoint : nil
+            }
             let target = max(minSafeX, desired)
-            return target < boundaryX - 4 ? target : nil
+            return target < upperBound ? target : nil
         case .alwaysHidden:
-            guard let alwaysMinX = geometry.alwaysHiddenDividerMinX else { return nil }
+            guard let alwaysMinX = geometry.alwaysHiddenDividerMinX,
+                  geometry.alwaysHiddenDividerWidth <= 500
+            else { return nil }
             let desired = alwaysMinX - max(36.0, safeWidth + 14.0) - extraOffset
             let target = max(minSafeX, desired)
             return target < alwaysMinX - 4 ? target : nil
@@ -526,6 +540,12 @@ public struct MenuBarDividerGeometry: Equatable, Sendable {
             }
             return false
         case .hidden:
+            if let alwaysMaxX = geometry.alwaysHiddenDividerMaxX,
+               !geometry.isAlwaysHiddenDividerOutOfOrder,
+               itemCenterX <= alwaysMaxX
+            {
+                return false
+            }
             if let hiddenMinX = geometry.hiddenDividerMinX,
                geometry.hiddenDividerWidth <= 500,
                !geometry.isHiddenDividerOutOfOrder
@@ -537,7 +557,9 @@ public struct MenuBarDividerGeometry: Equatable, Sendable {
             }
             return false
         case .alwaysHidden:
-            guard let alwaysMinX = geometry.alwaysHiddenDividerMinX else { return false }
+            guard let alwaysMinX = geometry.alwaysHiddenDividerMinX,
+                  geometry.alwaysHiddenDividerWidth <= 500
+            else { return false }
             return itemCenterX < alwaysMinX
         case .systemFixed:
             return false

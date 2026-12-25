@@ -243,7 +243,8 @@ public enum DesktopIconPresets {
 
     #if canImport(AppKit)
     public static func image(for preset: DesktopIconPreset, pixelSize: Int = 1024) -> NSImage {
-        ImageCache.shared.image(for: cacheKey(for: preset, pixelSize: pixelSize)) {
+        let cost = max(1, pixelSize * pixelSize * 4)
+        return ImageCache.shared.image(for: cacheKey(for: preset, pixelSize: pixelSize), cost: cost) {
             render(preset, pixelSize: pixelSize)
         }
     }
@@ -419,6 +420,7 @@ enum DesktopIconPresetLayout {
 private enum DesktopIconPresetRenderer {
     private static let nativeFolderBoundsLock = NSLock()
     private static var cachedNativeFolderNormalizedBounds: CGRect?
+    private static let ciContext = CIContext(options: [.workingColorSpace: NSNull()])
 
     static func render(_ preset: DesktopIconPreset, pixelSize: Int) -> NSImage {
         if let directory = artworkDirectory(for: preset.group),
@@ -576,8 +578,7 @@ private enum DesktopIconPresetRenderer {
             kCIInputColorKey: color,
             kCIInputIntensityKey: 0.90
         ])
-        let context = CIContext(options: [.workingColorSpace: NSNull()])
-        guard let cgImage = context.createCGImage(monochrome, from: monochrome.extent) else {
+        guard let cgImage = ciContext.createCGImage(monochrome, from: monochrome.extent) else {
             return sourceAtopFallback(source, tint: tint, pixelSize: pixelSize)
         }
         let canvas = makeCanvas(pixelSize: pixelSize)
@@ -708,20 +709,22 @@ private extension NSColor {
 
 private final class ImageCache: @unchecked Sendable {
     static let shared = ImageCache()
-    private let lock = NSLock()
-    private var images: [String: NSImage] = [:]
+    private let cache: NSCache<NSString, NSImage>
 
-    func image(for key: String, make: () -> NSImage) -> NSImage {
-        lock.lock()
-        if let existing = images[key] {
-            lock.unlock()
+    private init() {
+        let cache = NSCache<NSString, NSImage>()
+        cache.totalCostLimit = 64 * 1024 * 1024
+        cache.countLimit = 128
+        self.cache = cache
+    }
+
+    func image(for key: String, cost: Int, make: () -> NSImage) -> NSImage {
+        let nsKey = key as NSString
+        if let existing = cache.object(forKey: nsKey) {
             return existing
         }
-        lock.unlock()
         let created = make()
-        lock.lock()
-        images[key] = created
-        lock.unlock()
+        cache.setObject(created, forKey: nsKey, cost: max(1, cost))
         return created
     }
 }

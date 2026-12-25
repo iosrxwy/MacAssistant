@@ -146,7 +146,7 @@ private extension CharacterSet {
 /// - `swift run` / Xcode 直接跑 SwiftPM 可执行文件:没有 Info.plist,走 `fallbackVersion`。
 public enum AppVersionSource {
     /// 必须与仓库根目录 `Resources/AppVersion.txt` 一致,`UpdateServiceTests` 会校验两者不漂移。
-    public static let fallbackVersion = "1.0.9"
+    public static let fallbackVersion = "1.1.0"
 
     /// 纯函数形式,方便测试。传入解析不了的内容一律回退,保证任何启动方式都拿得到可比较的版本号。
     public static func resolve(infoDictionaryVersion: String?) -> String {
@@ -188,7 +188,10 @@ public struct GitHubRelease: Decodable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         tagName = try container.decode(String.self, forKey: .tagName)
-        htmlURL = try container.decode(URL.self, forKey: .htmlURL)
+        let decodedHTMLURL = try container.decode(URL.self, forKey: .htmlURL)
+        htmlURL = ReleaseDownload.isTrustedReleasePage(decodedHTMLURL)
+            ? decodedHTMLURL
+            : ProductLinks.Repository.releasesPage
         name = try container.decodeIfPresent(String.self, forKey: .name)
         body = try container.decodeIfPresent(String.self, forKey: .body)
         publishedAt = try container.decodeIfPresent(String.self, forKey: .publishedAt)
@@ -223,20 +226,116 @@ public struct GitHubReleaseAsset: Decodable, Equatable, Sendable {
 /// 从 release 附件里挑可下载的 zip / dmg,并校验必须来自本仓库的 releases/download。
 public enum ReleaseDownload {
     public static func preferredAssetURL(in assets: [GitHubReleaseAsset]) -> URL? {
+        let trustedAssets = assets.filter { isTrusted($0.browserDownloadURL) }
         let names = ["mac小助手", "macassistant"]
-        if let zip = first(assets, suffix: ".zip", names: names) { return zip }
-        if let dmg = first(assets, suffix: ".dmg", names: names) { return dmg }
-        if let zip = assets.first(where: { $0.name.lowercased().hasSuffix(".zip") }) {
+        if let zip = first(trustedAssets, suffix: ".zip", names: names) { return zip }
+        if let dmg = first(trustedAssets, suffix: ".dmg", names: names) { return dmg }
+        if let zip = trustedAssets.first(where: { $0.name.lowercased().hasSuffix(".zip") }) {
             return zip.browserDownloadURL
         }
-        return assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") })?.browserDownloadURL
+        return trustedAssets.first(where: { $0.name.lowercased().hasSuffix(".dmg") })?.browserDownloadURL
     }
 
     public static func isTrusted(_ url: URL) -> Bool {
-        guard url.scheme?.lowercased() == "https" else { return false }
-        guard url.host?.lowercased() == "github.com" else { return false }
-        let prefix = "/\(ProductLinks.Repository.owner)/\(ProductLinks.Repository.name)/releases/download/"
-        return url.standardized.path.hasPrefix(prefix)
+        isTrustedRepositoryURL(
+            url,
+            requiredSubpath: ["releases", "download"],
+            requireAdditionalComponent: true
+        )
+    }
+
+    public static func isTrustedReleasePage(_ url: URL) -> Bool {
+        isTrustedRepositoryURL(
+            url,
+            requiredSubpath: ["releases"],
+            requireAdditionalComponent: false
+        )
+    }
+
+    private static func isTrustedRepositoryURL(
+        _ url: URL,
+        requiredSubpath: [String],
+        requireAdditionalComponent: Bool
+    ) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "github.com",
+              url.user == nil,
+              url.password == nil,
+              url.port == nil
+        else {
+            return false
+        }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              components.scheme?.lowercased() == "https",
+              components.host?.lowercased() == "github.com",
+              components.user == nil,
+              components.password == nil,
+              components.port == nil
+        else {
+            return false
+        }
+
+        let rawAbsoluteLower = url.absoluteString.lowercased()
+        let rawPath = components.percentEncodedPath
+        let rawPathLower = rawPath.lowercased()
+        guard rawPath.hasPrefix("/"),
+              !rawPath.contains("//"),
+              !rawAbsoluteLower.contains("%2e%2e"),
+              !rawPathLower.contains("%2e%2e"),
+              !rawPathLower.contains("%2f"),
+              !rawPathLower.contains("%5c"),
+              !rawPathLower.contains("%00"),
+              !rawPath.contains("\\")
+        else {
+            return false
+        }
+
+        guard !url.pathComponents.contains(".."),
+              !url.pathComponents.contains(".")
+        else {
+            return false
+        }
+
+        var rawSegments = rawPath.dropFirst().split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        if !requireAdditionalComponent, rawSegments.last == "" {
+            rawSegments.removeLast()
+        }
+
+        var decodedSegments: [String] = []
+        decodedSegments.reserveCapacity(rawSegments.count)
+        for segment in rawSegments {
+            let lower = segment.lowercased()
+            guard !segment.isEmpty,
+                  lower != ".",
+                  lower != "..",
+                  lower != "%2e",
+                  lower != "%2e%2e",
+                  lower != ".%2e",
+                  lower != "%2e.",
+                  let decoded = segment.removingPercentEncoding,
+                  !decoded.isEmpty,
+                  decoded != ".",
+                  decoded != "..",
+                  !decoded.contains("/"),
+                  !decoded.contains("\\"),
+                  !decoded.contains("\0"),
+                  !decoded.lowercased().contains("%2e%2e")
+            else {
+                return false
+            }
+            decodedSegments.append(decoded)
+        }
+
+        let expectedPrefix = [ProductLinks.Repository.owner, ProductLinks.Repository.name] + requiredSubpath
+        guard decodedSegments.count >= expectedPrefix.count,
+              Array(decodedSegments.prefix(expectedPrefix.count)) == expectedPrefix
+        else {
+            return false
+        }
+        if requireAdditionalComponent {
+            guard decodedSegments.count > expectedPrefix.count else { return false }
+        }
+        return true
     }
 
     private static func first(_ assets: [GitHubReleaseAsset], suffix: String, names: [String]) -> URL? {
@@ -521,11 +620,14 @@ public struct UpdateService {
 
         let title = release.name?.trimmingCharacters(in: .whitespacesAndNewlines)
         let notes = release.body?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let safeReleaseURL = ReleaseDownload.isTrustedReleasePage(release.htmlURL)
+            ? release.htmlURL
+            : ProductLinks.Repository.releasesPage
         return .updateAvailable(
             UpdateInfo(
                 version: latest.canonical,
                 tagName: release.tagName,
-                releaseURL: release.htmlURL,
+                releaseURL: safeReleaseURL,
                 title: (title?.isEmpty == false ? title! : "版本 \(latest.canonical)"),
                 releaseNotes: notes,
                 publishedAt: release.publishedDate,

@@ -16,16 +16,18 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/iosrxwy/MacAssistant/actions/workflows/ci.yml"><img src="https://github.com/iosrxwy/MacAssistant/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/macOS-13%2B-111111?logo=apple&logoColor=white" alt="macOS 13+">
-  <img src="https://img.shields.io/badge/Swift-5.9%2B-F05138?logo=swift&logoColor=white" alt="Swift 5.9+">
-  <a href="../LICENSE"><img src="https://img.shields.io/github/license/iosrxwy/MacAssistant" alt="GPL-3.0"></a>
+  <a href="https://github.com/iosrxwy/MacAssistant/stargazers"><img src="https://img.shields.io/github/stars/iosrxwy/MacAssistant?style=flat-square&logo=github&label=Stars&labelColor=18181B&color=0A84FF" alt="GitHub Stars"></a>
+  <a href="https://github.com/iosrxwy/MacAssistant/releases/latest"><img src="https://img.shields.io/github/v/release/iosrxwy/MacAssistant?style=flat-square&logo=apple&label=Release&labelColor=18181B&color=27272A" alt="Release"></a>
+  <a href="https://github.com/iosrxwy/MacAssistant/releases"><img src="https://img.shields.io/github/downloads/iosrxwy/MacAssistant/total?style=flat-square&label=Downloads&labelColor=18181B&color=16A34A" alt="Downloads"></a>
+  <a href="https://github.com/iosrxwy/MacAssistant/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/iosrxwy/MacAssistant/ci.yml?branch=master&style=flat-square&logo=githubactions&logoColor=white&label=CI&labelColor=18181B" alt="CI"></a>
+  <img src="https://img.shields.io/badge/macOS-13%2B_Universal-27272A?style=flat-square&logo=apple&logoColor=white&labelColor=18181B" alt="macOS 13+">
+  <a href="../LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-16A34A?style=flat-square&labelColor=18181B" alt="GPL-3.0"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/iosrxwy/MacAssistant/releases"><img src="https://img.shields.io/badge/Download-Releases-0A84FF?style=flat-square&logo=apple&logoColor=white" alt="Download"></a>
-  <a href="https://x.com/iOSRXWY"><img src="https://img.shields.io/badge/X-@iOSRXWY-111111?style=flat-square&logo=x&logoColor=white" alt="X"></a>
-  <a href="https://t.me/iosrxwy"><img src="https://img.shields.io/badge/Telegram-@iosrxwy-26A5E4?style=flat-square&logo=telegram&logoColor=white" alt="Telegram"></a>
+  <a href="https://github.com/iosrxwy/MacAssistant/releases/latest"><img src="https://img.shields.io/badge/Download-Releases-0A84FF?style=for-the-badge&logo=apple&logoColor=white" alt="Download"></a>
+  <a href="https://t.me/iosrxwy"><img src="https://img.shields.io/badge/Telegram-@iosrxwy-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="Telegram"></a>
+  <a href="https://x.com/iOSRXWY"><img src="https://img.shields.io/badge/X-@iOSRXWY-111111?style=for-the-badge&logo=x&logoColor=white" alt="X"></a>
 </p>
 
 <p align="center">
@@ -114,8 +116,25 @@ cd MacAssistant
 ./build_app.sh release universal
 ```
 
+## 기여자
+
+- **작성자 및 PR**: [iosrxwy](https://github.com/iosrxwy) ([PR #1](https://github.com/iosrxwy/MacAssistant/pull/1))
+- **이슈 및 피드백**: [ShingmoYeung](https://github.com/ShingmoYeung) ([#7](https://github.com/iosrxwy/MacAssistant/issues/7), [#9](https://github.com/iosrxwy/MacAssistant/issues/9)) · [tonynesss](https://github.com/tonynesss) ([#8](https://github.com/iosrxwy/MacAssistant/issues/8)) · [Airmbi](https://github.com/Airmbi) ([#6](https://github.com/iosrxwy/MacAssistant/issues/6)) · [tomatochaoegg](https://github.com/tomatochaoegg) ([#5](https://github.com/iosrxwy/MacAssistant/issues/5)) · [leafshow](https://github.com/leafshow) ([#3](https://github.com/iosrxwy/MacAssistant/issues/3)) · [cy920820](https://github.com/cy920820) ([#2](https://github.com/iosrxwy/MacAssistant/issues/2))
+
+## Star History
+
+<p align="center">
+  <a href="https://star-history.com/#iosrxwy/MacAssistant&Date">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=iosrxwy/MacAssistant&type=Date&theme=dark">
+      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=iosrxwy/MacAssistant&type=Date">
+      <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=iosrxwy/MacAssistant&type=Date" width="640">
+    </picture>
+  </a>
+</p>
+
 Thanks: [AltSign](https://github.com/rileytestut/AltSign) / [AltStore](https://github.com/altstoreio/AltStore) · [xtool](https://github.com/xtool-org/xtool) · [libimobiledevice](https://libimobiledevice.org) · [Theos](https://github.com/theos/theos) · [zsign](https://github.com/zhlynn/zsign) · [ATBClone](https://github.com/aitobox/ATBClone)
 
-[GNU GPL-3.0](../LICENSE). 배포하는 수정본은 같은 라이선스로 완전한 대응 소스와 함께 제공해야 합니다.
+[GNU GPL-3.0](../LICENSE). 배포하는 수정본은 같은 라이선스로 완전한 대응 소스와 함께 제공해야 합니다. 링크된 제3자 프로젝트는 각자 라이선스를 유지합니다.
 
 [SECURITY.md](../SECURITY.md)

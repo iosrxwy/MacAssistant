@@ -331,14 +331,14 @@ public enum FinderRightClickFileOps {
             let path = source.path
             let changed: Bool
             if status.isSymbolicLink {
-                _ = runCommand("/usr/bin/chflags", ["-h", "nouchg", path])
-                changed = runCommand("/bin/chmod", ["-h", "u+rw", path])
+                _ = runCommand("/usr/bin/chflags", ["-h", "--", "nouchg", path])
+                changed = runCommand("/bin/chmod", ["-h", "--", "u+rw", path])
             } else if status.isDirectory {
-                _ = runCommand("/usr/bin/chflags", ["-R", "nouchg", path])
-                changed = runCommand("/bin/chmod", ["-R", "u+rwX", path])
+                _ = runCommand("/usr/bin/chflags", ["-R", "--", "nouchg", path])
+                changed = runCommand("/bin/chmod", ["-R", "--", "u+rwX", path])
             } else {
-                _ = runCommand("/usr/bin/chflags", ["nouchg", path])
-                changed = runCommand("/bin/chmod", ["u+rw", path])
+                _ = runCommand("/usr/bin/chflags", ["--", "nouchg", path])
+                changed = runCommand("/bin/chmod", ["--", "u+rw", path])
             }
             if changed {
                 updated += 1
@@ -449,8 +449,11 @@ public enum FinderRightClickFileOps {
     }
 
     /// 用资源值、`lstat` 和 `listxattr` / `getxattr` 读取详情，不启动 shell。
-    /// 目录的 `fileSizeBytes` 最多向下 8 层、50_000 项，不跟随符号链接；读不到时为 0。
-    public static func inspectFileMetadata(at url: URL) throws -> FinderFileDetailSnapshot {
+    /// `includeDirectorySize` 默认为 `false`（界面仅展示目录项数时跳过最多 50_000 项的递归统计）。
+    public static func inspectFileMetadata(
+        at url: URL,
+        includeDirectorySize: Bool = false
+    ) throws -> FinderFileDetailSnapshot {
         let url = url.standardizedFileURL
         guard let status = readStatus(url) else {
             throw statError(path: url.path)
@@ -472,9 +475,14 @@ public enum FinderRightClickFileOps {
         let allocated: Int64?
         let itemCount: Int?
         if isRealDirectory {
-            let contents = boundedContentSize(at: url)
-            fileSize = contents.bytes
-            allocated = contents.allocated
+            if includeDirectorySize {
+                let contents = boundedContentSize(at: url)
+                fileSize = contents.bytes
+                allocated = contents.allocated
+            } else {
+                fileSize = 0
+                allocated = status.allocated
+            }
             itemCount = directoryItemCount(at: url)
         } else {
             fileSize = status.size
@@ -616,7 +624,7 @@ public enum FinderRightClickFileOps {
         return target
     }
 
-    private static func collisionDestination(for source: URL, in directory: URL, fileManager: FileManager) -> URL {
+    internal static func collisionDestination(for source: URL, in directory: URL, fileManager: FileManager) -> URL {
         let parts = splitDisplayName(source.lastPathComponent, preserveExtension: shouldPreserveExtension(source))
         return FinderRightClickTemplates.nextAvailableURL(
             in: directory,
@@ -634,7 +642,7 @@ public enum FinderRightClickFileOps {
         return isPackage(url, status: status)
     }
 
-    private static func splitDisplayName(_ name: String, preserveExtension: Bool) -> (base: String, ext: String) {
+    internal static func splitDisplayName(_ name: String, preserveExtension: Bool) -> (base: String, ext: String) {
         if name.hasPrefix("."), !name.dropFirst().contains(".") {
             return (name, "")
         }
@@ -787,10 +795,12 @@ public enum FinderRightClickFileOps {
     // MARK: - 摘要
 
     private static func prepareDigestSource(_ url: URL) throws {
-        guard let status = readStatus(url.standardizedFileURL) else {
-            throw statError(path: url.standardizedFileURL.path)
+        let standardized = url.standardizedFileURL
+        var info = stat()
+        guard stat(standardized.path, &info) == 0 else {
+            throw statError(path: standardized.path)
         }
-        if status.isDirectory && !status.isSymbolicLink {
+        guard (info.st_mode & S_IFMT) == S_IFREG else {
             throw FinderFileDigestError.notARegularFile
         }
     }
@@ -804,10 +814,16 @@ public enum FinderRightClickFileOps {
     }
 
     private static func readChunks(at url: URL, _ body: (Data) throws -> Void) throws {
+        if Task.isCancelled {
+            throw CancellationError()
+        }
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         let chunkSize = 1024 * 1024
         while true {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
             let chunk = try handle.read(upToCount: chunkSize) ?? Data()
             if chunk.isEmpty { break }
             try body(chunk)
@@ -1036,7 +1052,7 @@ public enum FinderRightClickFileOps {
         return urls
     }
 
-    private static func validatedDirectory(_ url: URL) -> URL? {
+    internal static func validatedDirectory(_ url: URL) -> URL? {
         let standard = url.standardizedFileURL
         var info = stat()
         guard stat(standard.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else {
@@ -1045,7 +1061,7 @@ public enum FinderRightClickFileOps {
         return standard
     }
 
-    private static func sameDirectory(_ lhs: URL, _ rhs: URL) -> Bool {
+    internal static func sameDirectory(_ lhs: URL, _ rhs: URL) -> Bool {
         var left = stat()
         var right = stat()
         let leftPath = lhs.standardizedFileURL.path
@@ -1067,7 +1083,7 @@ public enum FinderRightClickFileOps {
         return matches(destination.resolvingSymlinksInPath().path, source.resolvingSymlinksInPath().path)
     }
 
-    private static func wouldNest(destination: URL, source: URL) -> Bool {
+    internal static func wouldNest(destination: URL, source: URL) -> Bool {
         guard let status = readStatus(source) else { return false }
         let sourceIsDirectory = status.isDirectory || (status.isSymbolicLink && resolvedIsDirectory(source))
         guard sourceIsDirectory else { return false }
@@ -1086,7 +1102,7 @@ public enum FinderRightClickFileOps {
         return onMain { NSWorkspace.shared.isFilePackage(atPath: url.path) }
     }
 
-    private static func isProtectedRoot(_ url: URL) -> Bool {
+    internal static func isProtectedRoot(_ url: URL) -> Bool {
         let home = URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL.path
         let homeResolved = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path
         let blocked: Set<String> = ["/", "/System", "/Applications", "/Users", home, homeResolved]

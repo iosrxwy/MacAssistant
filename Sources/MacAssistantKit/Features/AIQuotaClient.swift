@@ -1,10 +1,11 @@
 import CommonCrypto
 import Foundation
+import LocalAuthentication
 import Security
 import SQLite3
 
 /// 读取本机已经登录过的 Cursor、Codex、Claude，向它们自己的用量接口查剩余额度。
-/// 令牌只留在这次请求的内存里，不写回磁盘，也不换发新令牌。
+/// 不换发新令牌；经钥匙串授权读取的凭据会按本机密钥加密缓存在本地（0600），避免重启或更新后重复弹窗。
 public enum AIQuotaClient {
     /// 每家自己查，查完就送出。慢的那一家不再挡住已经返回的。
     /// 本机能确认登录的，会先送一条 `.loading`，界面不用干等。
@@ -77,6 +78,9 @@ public enum AIQuotaClient {
             return empty(.cursor, secrets.cursorProblem ?? .notSignedIn)
         }
         guard let cookie = cursorCookie(token) else {
+            if secrets.cursorTokenFromVault {
+                AIQuotaVault.shared.removeToken(for: "cursor")
+            }
             return empty(.cursor, .expired)
         }
         async let summary = request(
@@ -100,7 +104,11 @@ public enum AIQuotaClient {
             body: Data("{}".utf8),
             extraHeaders: ["Connect-Protocol-Version": "1"]
         )
-        return cursorSnapshot(summary: await summary, period: await period)
+        let result = cursorSnapshot(summary: await summary, period: await period)
+        if result.state == .expired, secrets.cursorTokenFromVault {
+            AIQuotaVault.shared.removeToken(for: "cursor")
+        }
+        return result
     }
 
     private static func grokBot(_ secrets: AIQuotaSecrets) async -> AIQuotaSnapshot {
@@ -238,7 +246,38 @@ public enum AIQuotaClient {
         guard let token = secrets.claudeToken else {
             return empty(.claude, secrets.claudeProblem ?? .notSignedIn)
         }
-        let response = await request(
+        let response = await fetchClaudeUsage(token: token)
+        if case .unauthorized = response {
+            AIQuotaVault.shared.removeToken(for: "claude")
+            if secrets.claudeTokenFromVault {
+                switch ClaudeLogin.read(interactive: false) {
+                case .ready(let freshToken, _):
+                    guard freshToken != token else { return empty(.claude, .expired) }
+                    let retry = await fetchClaudeUsage(token: freshToken)
+                    if case .unauthorized = retry {
+                        AIQuotaVault.shared.removeToken(for: "claude")
+                    }
+                    return snapshot(.claude, retry) { data in
+                        guard let parsed = AIQuotaParsing.claude(data) else { return nil }
+                        return (parsed.plan, nil, parsed.windows)
+                    }
+                case .needsPrompt:
+                    return empty(.claude, .needsKeychain)
+                case .expired:
+                    return empty(.claude, .expired)
+                case .missing:
+                    return empty(.claude, .expired)
+                }
+            }
+        }
+        return snapshot(.claude, response) { data in
+            guard let parsed = AIQuotaParsing.claude(data) else { return nil }
+            return (parsed.plan, nil, parsed.windows)
+        }
+    }
+
+    private static func fetchClaudeUsage(token: String) async -> HTTPResult {
+        await request(
             url: URL(string: "https://api.anthropic.com/api/oauth/usage")!,
             method: "GET",
             token: token,
@@ -247,10 +286,6 @@ public enum AIQuotaClient {
             userAgent: "claude-cli",
             extraHeaders: ["anthropic-beta": "oauth-2025-04-20"]
         )
-        return snapshot(.claude, response) { data in
-            guard let parsed = AIQuotaParsing.claude(data) else { return nil }
-            return (parsed.plan, nil, parsed.windows)
-        }
     }
 
     private static func grok() async -> AIQuotaSnapshot {
@@ -274,30 +309,67 @@ public enum AIQuotaClient {
 
     private static func gemini(_ secrets: AIQuotaSecrets, interactiveKeychain: Bool) async -> AIQuotaSnapshot {
         let token: String
+        let fromVault: Bool
         if let cached = secrets.geminiToken {
             token = cached
+            fromVault = secrets.geminiTokenFromVault
         } else if secrets.geminiProblem == .expired,
                   let refreshed = await GeminiLogin.refreshViaCLI(interactive: interactiveKeychain) {
             token = refreshed
+            fromVault = false
         } else {
             return empty(.gemini, secrets.geminiProblem ?? .notSignedIn)
         }
-        guard let info = await GeminiLogin.codeAssistInfo(accessToken: token),
-              let body = try? JSONSerialization.data(withJSONObject: ["project": info.project]) else {
-            return empty(.gemini, .unavailable)
+        let initial = await fetchGeminiUsage(token: token)
+        if case .unauthorized = initial.response {
+            AIQuotaVault.shared.removeToken(for: "gemini")
+            if fromVault {
+                switch GeminiLogin.read(interactive: false) {
+                case .ready(let freshToken, _):
+                    guard freshToken != token else { return empty(.gemini, .expired) }
+                    let retry = await fetchGeminiUsage(token: freshToken)
+                    if case .unauthorized = retry.response {
+                        AIQuotaVault.shared.removeToken(for: "gemini")
+                    }
+                    return snapshot(.gemini, retry.response) { data in
+                        guard let windows = AIQuotaParsing.gemini(data) else { return nil }
+                        return (retry.plan, nil, windows)
+                    }
+                case .needsPrompt:
+                    return empty(.gemini, .needsKeychain)
+                case .expired:
+                    return empty(.gemini, .expired)
+                case .missing:
+                    return empty(.gemini, .expired)
+                }
+            }
         }
-        let response = await request(
-            url: URL(string: "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota")!,
-            method: "POST",
-            token: token,
-            account: nil,
-            origin: nil,
-            userAgent: GeminiCLI.userAgent,
-            body: body
-        )
-        return snapshot(.gemini, response) { data in
+        return snapshot(.gemini, initial.response) { data in
             guard let windows = AIQuotaParsing.gemini(data) else { return nil }
-            return (info.plan, nil, windows)
+            return (initial.plan, nil, windows)
+        }
+    }
+
+    private static func fetchGeminiUsage(token: String) async -> (response: HTTPResult, plan: String?) {
+        switch await GeminiLogin.codeAssistInfo(accessToken: token) {
+        case .ready(let project, let plan):
+            guard let body = try? JSONSerialization.data(withJSONObject: ["project": project]) else {
+                return (.unavailable, nil)
+            }
+            let response = await request(
+                url: URL(string: "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota")!,
+                method: "POST",
+                token: token,
+                account: nil,
+                origin: nil,
+                userAgent: GeminiCLI.userAgent,
+                body: body
+            )
+            return (response, plan)
+        case .unauthorized:
+            return (.unauthorized, nil)
+        case .unavailable:
+            return (.unavailable, nil)
         }
     }
 
@@ -445,7 +517,7 @@ public enum AIQuotaClient {
 
 // MARK: - 本机登录
 
-private struct CodexLogin: Sendable {
+struct CodexLogin: Sendable {
     var token: String
     var accountID: String?
     var usageURL: URL
@@ -453,10 +525,13 @@ private struct CodexLogin: Sendable {
 
 private struct AIQuotaSecrets: Sendable {
     var cursorToken: String?
+    var cursorTokenFromVault = false
     var cursorProblem: AIQuotaState?
     var claudeToken: String?
+    var claudeTokenFromVault = false
     var claudeProblem: AIQuotaState?
     var geminiToken: String?
+    var geminiTokenFromVault = false
     var geminiProblem: AIQuotaState?
     var codex: CodexLogin?
     var codexProblem: AIQuotaState?
@@ -464,8 +539,9 @@ private struct AIQuotaSecrets: Sendable {
     static func collect(interactive: Bool) -> AIQuotaSecrets {
         var secrets = AIQuotaSecrets()
         switch CursorLogin.read(interactive: interactive) {
-        case .ready(let token):
+        case .ready(let token, let source):
             secrets.cursorToken = token
+            secrets.cursorTokenFromVault = source == .vault
         case .expired:
             secrets.cursorProblem = .expired
         case .needsPrompt:
@@ -474,8 +550,9 @@ private struct AIQuotaSecrets: Sendable {
             secrets.cursorProblem = .notSignedIn
         }
         switch ClaudeLogin.read(interactive: interactive) {
-        case .ready(let token):
+        case .ready(let token, let source):
             secrets.claudeToken = token
+            secrets.claudeTokenFromVault = source == .vault
         case .expired:
             secrets.claudeProblem = .expired
         case .needsPrompt:
@@ -484,8 +561,9 @@ private struct AIQuotaSecrets: Sendable {
             secrets.claudeProblem = .notSignedIn
         }
         switch GeminiLogin.read(interactive: interactive) {
-        case .ready(let token):
+        case .ready(let token, let source):
             secrets.geminiToken = token
+            secrets.geminiTokenFromVault = source == .vault
         case .expired:
             secrets.geminiProblem = .expired
         case .needsPrompt:
@@ -505,14 +583,21 @@ private struct AIQuotaSecrets: Sendable {
     }
 }
 
+private enum TokenSource: Sendable {
+    case live
+    case vault
+}
+
 private enum TokenLookup {
-    case ready(String)
+    case ready(String, source: TokenSource)
     case expired
     case missing
     case needsPrompt
 }
 
 private enum CursorLogin {
+    private static let safeStorageAccounts = ["Cursor", "Cursor Key"]
+
     static func read(interactive: Bool) -> TokenLookup {
         let stored = sqliteText(
             database: cursorDatabaseURL(),
@@ -521,33 +606,106 @@ private enum CursorLogin {
         )
         if let stored {
             if stored.hasPrefix("cursor-safe-storage:v1:") {
-                var prompted = false
-                for account in ["Cursor", "Cursor Key"] {
-                    switch keychainData(service: "Cursor Safe Storage", account: account, interactive: interactive) {
-                    case .value(let password):
-                        if let token = decryptCursor(stored, password: password) {
-                            let classified = classify(token)
-                            if case .ready = classified { return classified }
+                var sawExpired = false
+                var decryptedAccounts = Set<String>()
+                // 1. 先尝试用本地加密缓存的 Cursor Safe Storage 静态密钥解密（零钥匙串弹窗，Cursor 更新 state.vscdb 后自动解出新令牌）。
+                for account in safeStorageAccounts {
+                    if let password = AIQuotaVault.shared.cursorSafeStorageKey(for: account),
+                       let token = decryptCursor(stored, password: password) {
+                        decryptedAccounts.insert(account)
+                        let classified = classify(token)
+                        switch classified {
+                        case .ready:
+                            return classified
+                        case .expired:
+                            sawExpired = true
+                        case .missing, .needsPrompt:
+                            break
                         }
-                    case .needsPrompt:
-                        prompted = true
-                    case .missing:
+                    }
+                }
+                // 2. 先检查明文 ~/.cursor/auth.json（零钥匙串弹窗）。
+                if let cli = cliAccessToken() {
+                    let classified = classify(cli)
+                    switch classified {
+                    case .ready:
+                        return classified
+                    case .expired:
+                        sawExpired = true
+                    case .missing, .needsPrompt:
                         break
                     }
                 }
-                if case .ready(let token) = fallbackCursorToken(interactive: interactive) {
-                    return .ready(token)
+                // 3. 再检查本地加密缓存的 cursor 令牌（零钥匙串弹窗）。
+                if let cached = AIQuotaVault.shared.validToken(for: "cursor") {
+                    if case .ready(let token, _) = classify(cached, source: .vault) {
+                        return .ready(token, source: .vault)
+                    }
                 }
-                if let cli = cliAccessToken() { return classify(cli) }
-                return prompted ? .needsPrompt : .missing
+                // 4. 仍缺失时才读钥匙串 "Cursor Safe Storage"，成功后缓存静态密钥。
+                var prompted = false
+                if decryptedAccounts.isEmpty {
+                    for account in safeStorageAccounts {
+                        switch keychainData(service: "Cursor Safe Storage", account: account, interactive: interactive) {
+                        case .value(let password):
+                            if let token = decryptCursor(stored, password: password) {
+                                AIQuotaVault.shared.saveCursorSafeStorageKey(password, for: account)
+                                let classified = classify(token)
+                                switch classified {
+                                case .ready:
+                                    return classified
+                                case .expired:
+                                    sawExpired = true
+                                case .missing, .needsPrompt:
+                                    break
+                                }
+                            }
+                        case .needsPrompt:
+                            prompted = true
+                        case .missing:
+                            break
+                        }
+                    }
+                }
+                // 5. 兜底钥匙串 "cursor-access-token"。
+                switch fallbackCursorToken(interactive: interactive) {
+                case .ready(let token, let source):
+                    return .ready(token, source: source)
+                case .needsPrompt:
+                    if decryptedAccounts.isEmpty {
+                        prompted = true
+                    }
+                case .expired:
+                    sawExpired = true
+                case .missing:
+                    break
+                }
+                if prompted { return .needsPrompt }
+                return sawExpired ? .expired : .missing
             }
             return classify(stored)
         }
-        let fallback = fallbackCursorToken(interactive: interactive)
-        if case .ready(let token) = fallback {
-            return .ready(token)
+        var sawExpired = false
+        if let cli = cliAccessToken() {
+            let classified = classify(cli)
+            switch classified {
+            case .ready:
+                return classified
+            case .expired:
+                sawExpired = true
+            case .missing, .needsPrompt:
+                break
+            }
         }
-        if let cli = cliAccessToken() { return classify(cli) }
+        if let cached = AIQuotaVault.shared.validToken(for: "cursor") {
+            if case .ready(let token, _) = classify(cached, source: .vault) {
+                return .ready(token, source: .vault)
+            }
+        }
+        let fallback = fallbackCursorToken(interactive: interactive)
+        if case .missing = fallback, sawExpired {
+            return .expired
+        }
         return fallback
     }
 
@@ -574,7 +732,11 @@ private enum CursorLogin {
         switch keychainData(service: "cursor-access-token", account: "cursor-user", interactive: interactive) {
         case .value(let data):
             guard let text = cleanToken(data) else { return .missing }
-            return classify(text)
+            let classified = classify(text)
+            if case .ready(let token, _) = classified {
+                AIQuotaVault.shared.saveToken(token, expiry: jwtExpiry(token), for: "cursor")
+            }
+            return classified
         case .needsPrompt:
             return .needsPrompt
         case .missing:
@@ -590,19 +752,43 @@ private enum CursorLogin {
 
 private enum ClaudeLogin {
     static func read(interactive: Bool) -> TokenLookup {
+        var sawExpired = false
+        // 1. 先读明文 ~/.claude/.credentials.json（零钥匙串弹窗）。
         let home = FileManager.default.homeDirectoryForCurrentUser
         let file = home.appendingPathComponent(".claude/.credentials.json")
         if let data = try? Data(contentsOf: file), data.count < 1_000_000, let found = claudeToken(data) {
-            return classify(found.token, expiry: found.expiry)
+            let classified = classify(found.token, expiry: found.expiry)
+            switch classified {
+            case .ready:
+                return classified
+            case .expired:
+                sawExpired = true
+            case .missing, .needsPrompt:
+                break
+            }
         }
+        // 2. 再读本地加密缓存（零钥匙串弹窗）。
+        if let cached = AIQuotaVault.shared.validToken(for: "claude") {
+            if case .ready(let token, _) = classify(cached, source: .vault) {
+                return .ready(token, source: .vault)
+            }
+        }
+        // 3. 缺失或过期时才读钥匙串，成功后写入本地加密缓存。
         switch keychainData(service: "Claude Code-credentials", account: nil, interactive: interactive) {
         case .value(let data):
-            guard let found = claudeToken(data) else { return .missing }
-            return classify(found.token, expiry: found.expiry)
+            if let found = claudeToken(data) {
+                let classified = classify(found.token, expiry: found.expiry)
+                if case .ready(let token, _) = classified {
+                    AIQuotaVault.shared.saveToken(token, expiry: found.expiry ?? jwtExpiry(token), for: "claude")
+                    return classified
+                }
+                if case .expired = classified { sawExpired = true }
+            }
+            return sawExpired ? .expired : .missing
         case .needsPrompt:
             return .needsPrompt
         case .missing:
-            return .missing
+            return sawExpired ? .expired : .missing
         }
     }
 }
@@ -654,28 +840,64 @@ private enum GrokAuth {
 }
 
 private enum GeminiLogin {
-    /// 读取官方 Gemini CLI 缓存的访问令牌：先读钥匙串（v0.73+），再兜底旧版 `~/.gemini/oauth_creds.json`。
+    enum CodeAssistResult {
+        case ready(project: String, plan: String?)
+        case unauthorized
+        case unavailable
+    }
+
+    private enum PostResult {
+        case json([String: Any])
+        case unauthorized
+        case failed
+    }
+
+    /// 读取官方 Gemini CLI 缓存的访问令牌：先读明文 `~/.gemini/oauth_creds.json` 与本地加密缓存，缺失或过期时再读钥匙串（v0.73+）。
     /// 不提取 OAuth client secret，也不直接调用 OAuth 换令牌接口。
     static func read(interactive: Bool) -> TokenLookup {
-        var needsPrompt = false
-        switch keychainData(service: "gemini-cli-oauth", account: "main-account", interactive: interactive) {
-        case .value(let data):
-            if let found = parseCredentials(data) {
-                return classify(found.token, expiry: found.expiry)
-            }
-        case .needsPrompt:
-            needsPrompt = true
-        case .missing:
-            break
-        }
-
+        var sawExpired = false
+        // 1. 先读明文 ~/.gemini/oauth_creds.json（零钥匙串弹窗）。
         let file = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".gemini/oauth_creds.json")
         if let data = try? Data(contentsOf: file), data.count < 1_000_000,
            let found = parseCredentials(data) {
-            return classify(found.token, expiry: found.expiry)
+            let classified = classify(found.token, expiry: found.expiry)
+            switch classified {
+            case .ready:
+                return classified
+            case .expired:
+                sawExpired = true
+            case .missing, .needsPrompt:
+                break
+            }
         }
-        return needsPrompt ? .needsPrompt : .missing
+
+        // 2. 再读本地加密缓存（零钥匙串弹窗）。
+        if let cached = AIQuotaVault.shared.validToken(for: "gemini") {
+            if case .ready(let token, _) = classify(cached, source: .vault) {
+                return .ready(token, source: .vault)
+            }
+        }
+
+        // 3. 缺失或过期时才读钥匙串，成功后写入本地加密缓存。
+        switch keychainData(service: "gemini-cli-oauth", account: "main-account", interactive: interactive) {
+        case .value(let data):
+            if let found = parseCredentials(data) {
+                let classified = classify(found.token, expiry: found.expiry)
+                if case .ready(let token, _) = classified {
+                    AIQuotaVault.shared.saveToken(token, expiry: found.expiry ?? jwtExpiry(token), for: "gemini")
+                    return classified
+                }
+                if case .expired = classified {
+                    sawExpired = true
+                }
+            }
+            return sawExpired ? .expired : .missing
+        case .needsPrompt:
+            return .needsPrompt
+        case .missing:
+            return sawExpired ? .expired : .missing
+        }
     }
 
     /// 令牌过期时，通过调用官方 `gemini models -o json`（只读、不消耗模型 token）让官方 CLI 自行刷新缓存凭证。
@@ -687,13 +909,13 @@ private enum GeminiLogin {
             timeout: 15,
             maxBytes: 262_144
         )
-        if case .ready(let token) = read(interactive: interactive) {
+        if case .ready(let token, _) = read(interactive: interactive) {
             return token
         }
         return nil
     }
 
-    static func codeAssistInfo(accessToken: String) async -> (project: String, plan: String?)? {
+    static func codeAssistInfo(accessToken: String) async -> CodeAssistResult {
         let payload: [String: Any] = [
             "metadata": [
                 "ideType": "IDE_UNSPECIFIED",
@@ -701,19 +923,27 @@ private enum GeminiLogin {
                 "pluginType": "GEMINI"
             ]
         ]
-        guard let body = try? JSONSerialization.data(withJSONObject: payload),
-              let json = await post(
-                url: URL(string: "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")!,
-                body: body,
-                contentType: "application/json",
-                bearer: accessToken
-              ) else { return nil }
-        guard let project = json["cloudaicompanionProject"] as? String else { return nil }
-        let trimmed = project.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= 120, !trimmed.contains(where: \.isWhitespace),
-              !trimmed.contains("\""), !trimmed.contains("\\") else { return nil }
-        let plan = tierName(json["paidTier"]) ?? tierName(json["currentTier"])
-        return (trimmed, plan)
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
+            return .unavailable
+        }
+        switch await post(
+            url: URL(string: "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")!,
+            body: body,
+            contentType: "application/json",
+            bearer: accessToken
+        ) {
+        case .unauthorized:
+            return .unauthorized
+        case .failed:
+            return .unavailable
+        case .json(let json):
+            guard let project = json["cloudaicompanionProject"] as? String else { return .unavailable }
+            let trimmed = project.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.count <= 120, !trimmed.contains(where: \.isWhitespace),
+                  !trimmed.contains("\""), !trimmed.contains("\\") else { return .unavailable }
+            let plan = tierName(json["paidTier"]) ?? tierName(json["currentTier"])
+            return .ready(project: trimmed, plan: plan)
+        }
     }
 
     private static func tierName(_ value: Any?) -> String? {
@@ -735,7 +965,7 @@ private enum GeminiLogin {
         return (token, expiry)
     }
 
-    private static func post(url: URL, body: Data, contentType: String, bearer: String?) async -> [String: Any]? {
+    private static func post(url: URL, body: Data, contentType: String, bearer: String?) async -> PostResult {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.httpBody = body
@@ -748,12 +978,19 @@ private enum GeminiLogin {
         }
         do {
             let (data, response) = try await AIQuotaClient.session.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                  data.count < 1_000_000,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-            return json
+            guard let http = response as? HTTPURLResponse else { return .failed }
+            switch http.statusCode {
+            case 200..<300:
+                guard data.count < 1_000_000,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return .failed }
+                return .json(json)
+            case 401, 403:
+                return .unauthorized
+            default:
+                return .failed
+            }
         } catch {
-            return nil
+            return .failed
         }
     }
 }
@@ -1008,7 +1245,7 @@ private enum MuseCLI {
     }
 }
 
-private enum CodexAuth {
+enum CodexAuth {
     static func read() -> CodexRead {
         let root = codexHome()
         let file = root.appendingPathComponent("auth.json")
@@ -1048,28 +1285,52 @@ private enum CodexAuth {
         return home.appendingPathComponent(".codex", isDirectory: true)
     }
 
-    private static func usageURL(in root: URL) -> URL {
+    static func usageURL(in root: URL) -> URL {
         let fallback = URL(string: "https://chatgpt.com/backend-api/wham/usage")!
         let config = root.appendingPathComponent("config.toml")
         guard let text = try? String(contentsOf: config, encoding: .utf8) else { return fallback }
         for line in text.split(whereSeparator: \.isNewline) {
             let raw = line.trimmingCharacters(in: .whitespaces)
             if raw.isEmpty || raw.hasPrefix("#") { continue }
-            guard raw.hasPrefix("chatgpt_base_url") else { continue }
+            if raw.hasPrefix("[") { break }
             let parts = raw.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-            guard parts.count == 2 else { continue }
+            guard parts.count == 2, parts[0] == "chatgpt_base_url" else { continue }
             var value = parts[1]
             if let hash = value.firstIndex(of: "#") {
                 value = String(value[..<hash]).trimmingCharacters(in: .whitespaces)
             }
             value = value.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-            guard let base = URL(string: value), base.scheme == "https", base.host != nil else { continue }
-            return base
-                .appendingPathComponent("backend-api")
-                .appendingPathComponent("wham")
-                .appendingPathComponent("usage")
+            guard let base = URL(string: value),
+                  base.scheme?.lowercased() == "https",
+                  base.user == nil,
+                  base.password == nil,
+                  let host = base.host,
+                  isAllowedHost(host)
+            else { continue }
+
+            var components = URLComponents()
+            components.scheme = "https"
+            components.host = host
+            components.port = base.port
+            var segments = base.path.split(separator: "/").map(String.init)
+            if !segments.contains("backend-api") {
+                segments.append("backend-api")
+            }
+            segments.append(contentsOf: ["wham", "usage"])
+            components.path = "/" + segments.joined(separator: "/")
+            if let resolved = components.url {
+                return resolved
+            }
         }
         return fallback
+    }
+
+    private static func isAllowedHost(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        if lower == "chatgpt.com" || lower == "chat.openai.com" || lower == "openai.com" {
+            return true
+        }
+        return !lower.hasPrefix(".") && lower.hasSuffix(".openai.com") && lower.count > ".openai.com".count
     }
 }
 
@@ -1081,8 +1342,6 @@ private enum KeychainValue {
     case needsPrompt
 }
 
-private let keychainInteractionLock = NSLock()
-
 private func keychainData(service: String, account: String?, interactive: Bool) -> KeychainValue {
     var query: [String: Any] = [
         kSecClass as String: kSecClassGenericPassword,
@@ -1093,21 +1352,10 @@ private func keychainData(service: String, account: String?, interactive: Bool) 
     if let account {
         query[kSecAttrAccount as String] = account
     }
-    // 串行保护进程全局 Keychain 交互开关，避免并发刷新与手动授权交错导致永久关闭弹窗。
-    keychainInteractionLock.lock()
-    defer { keychainInteractionLock.unlock() }
-
-    // 定时刷新不弹框。旧钥匙串项会忽略 Skip，必须把进程的交互开关也关掉。
-    var previousInteraction = DarwinBoolean(true)
     if !interactive {
-        query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
-        _ = SecKeychainGetUserInteractionAllowed(&previousInteraction)
-        SecKeychainSetUserInteractionAllowed(false)
-    }
-    defer {
-        if !interactive {
-            SecKeychainSetUserInteractionAllowed(previousInteraction.boolValue)
-        }
+        let ctx = LAContext()
+        ctx.interactionNotAllowed = true
+        query[kSecUseAuthenticationContext as String] = ctx
     }
     var result: CFTypeRef?
     let status = SecItemCopyMatching(query as CFDictionary, &result)
@@ -1128,9 +1376,11 @@ private func sqliteText(database: URL, query: String, key: String) -> String? {
     guard FileManager.default.fileExists(atPath: database.path) else { return nil }
     var db: OpaquePointer?
     guard sqlite3_open_v2(database.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+        if let db { sqlite3_close(db) }
         return nil
     }
     defer { sqlite3_close(db) }
+    sqlite3_busy_timeout(db, 1000)
     var statement: OpaquePointer?
     guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK, let statement else {
         return nil
@@ -1164,11 +1414,11 @@ private func cleanToken(_ data: Data) -> String? {
     return trimmed
 }
 
-private func classify(_ token: String, expiry: Date? = nil) -> TokenLookup {
+private func classify(_ token: String, expiry: Date? = nil, source: TokenSource = .live) -> TokenLookup {
     let token = sessionToken(token)
     let known = expiry ?? jwtExpiry(token)
     if let known, known.timeIntervalSinceNow < 60 { return .expired }
-    return .ready(token)
+    return .ready(token, source: source)
 }
 
 /// Cursor 网页用量接口认的是会话 Cookie，不是 Authorization。

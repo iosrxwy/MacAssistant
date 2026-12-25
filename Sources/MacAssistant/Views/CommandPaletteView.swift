@@ -268,16 +268,26 @@ struct CommandPaletteView: View {
             onSelectDestination(item)
         case .restartProcess(let name):
             Task.detached(priority: .userInitiated) {
-                _ = try? RepairService.restart(name)
-                await MainActor.run {
-                    onFeedback(L("palette.feedback.restarted", name))
+                do {
+                    let result = try RepairService.restart(name)
+                    guard result.succeeded else { return }
+                    await MainActor.run {
+                        onFeedback(L("palette.feedback.restarted", name))
+                    }
+                } catch {
+                    // 执行失败或取消时不展示绿色成功提示。
                 }
             }
         case .flushDNS:
             Task.detached(priority: .userInitiated) {
-                _ = try? NetworkService.flushDNS()
-                await MainActor.run {
-                    onFeedback(L("palette.feedback.dnsFlushed"))
+                do {
+                    let result = try NetworkService.flushDNS()
+                    guard result.succeeded else { return }
+                    await MainActor.run {
+                        onFeedback(L("palette.feedback.dnsFlushed"))
+                    }
+                } catch {
+                    // 管理员授权取消或执行失败时不展示绿色成功提示。
                 }
             }
         case .openPrivacySettings:
@@ -430,7 +440,7 @@ struct CommandPaletteView: View {
         case .binary: return "Mach-O · Class Dump"
         case .environment: return "Xcode · Homebrew · Theos"
         case .about: return L("about.tagline")
-        case .opensource: return "Open Source Licenses"
+        case .opensource: return L("opensource.subtitle")
         }
     }
 

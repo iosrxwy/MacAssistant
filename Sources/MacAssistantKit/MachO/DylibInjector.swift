@@ -119,11 +119,12 @@ public enum DylibInjector {
         weak: Bool = false,
         stripCodeSignature: Bool = false
     ) throws -> InjectionReport {
+        let targetURL = url.resolvingSymlinksInPath()
         var report = InjectionReport()
-        var bytes = [UInt8](try Data(contentsOf: url))
+        var bytes = [UInt8](try Data(contentsOf: targetURL))
         try injectAll(&bytes, dylibPath: dylibPath, weak: weak,
                       stripCodeSignature: stripCodeSignature, report: &report)
-        try Data(bytes).write(to: url, options: .atomic)
+        try Data(bytes).write(to: targetURL, options: .atomic)
         return report
     }
 
@@ -134,8 +135,9 @@ public enum DylibInjector {
         intoFileAt url: URL,
         stripCodeSignature: Bool = false
     ) throws -> InjectionReport {
+        let targetURL = url.resolvingSymlinksInPath()
         var report = InjectionReport()
-        var bytes = [UInt8](try Data(contentsOf: url))
+        var bytes = [UInt8](try Data(contentsOf: targetURL))
         for request in requests {
             try apply(
                 request,
@@ -144,7 +146,7 @@ public enum DylibInjector {
                 report: &report
             )
         }
-        try Data(bytes).write(to: url, options: .atomic)
+        try Data(bytes).write(to: targetURL, options: .atomic)
         return report
     }
 
@@ -531,9 +533,10 @@ public enum DylibInjector {
         fileAt url: URL,
         stripCodeSignature: Bool = true
     ) throws {
-        var bytes = [UInt8](try Data(contentsOf: url))
+        let targetURL = url.resolvingSymlinksInPath()
+        var bytes = [UInt8](try Data(contentsOf: targetURL))
         try changeLoadCommand(from: old, to: new, bytes: &bytes, stripCodeSignature: stripCodeSignature)
-        try Data(bytes).write(to: url, options: .atomic)
+        try Data(bytes).write(to: targetURL, options: .atomic)
     }
 
     public static func changeLoadCommand(
@@ -605,9 +608,10 @@ public enum DylibInjector {
         dylibPath: String,
         fileAt url: URL
     ) throws {
-        var bytes = [UInt8](try Data(contentsOf: url))
+        let targetURL = url.resolvingSymlinksInPath()
+        var bytes = [UInt8](try Data(contentsOf: targetURL))
         try removeLoadCommand(dylibPath, bytes: &bytes)
-        try Data(bytes).write(to: url, options: .atomic)
+        try Data(bytes).write(to: targetURL, options: .atomic)
     }
 
     public static func removeLoadCommand(
@@ -670,9 +674,10 @@ public enum DylibInjector {
         fileAt url: URL,
         stripCodeSignature: Bool = true
     ) throws {
-        var bytes = [UInt8](try Data(contentsOf: url))
+        let targetURL = url.resolvingSymlinksInPath()
+        var bytes = [UInt8](try Data(contentsOf: targetURL))
         try addRPath(path, bytes: &bytes, stripCodeSignature: stripCodeSignature)
-        try Data(bytes).write(to: url, options: .atomic)
+        try Data(bytes).write(to: targetURL, options: .atomic)
     }
 
     public static func addRPath(

@@ -93,6 +93,21 @@ public enum ProcessLineage {
         passthroughNames.contains(process.name.lowercased())
     }
 
+    /// 预索引每个 `.app` bundle 的主进程，避免 `owningApplication` 反复线性扫描全部进程。
+    public static func mainProcessesByBundle(
+        _ processes: [ProcessMemoryInfo]
+    ) -> [String: ProcessMemoryInfo] {
+        var result: [String: ProcessMemoryInfo] = [:]
+        for process in processes {
+            guard let bundle = process.applicationBundlePath,
+                  result[bundle] == nil,
+                  MemoryService.isApplicationMainProcess(process)
+            else { continue }
+            result[bundle] = process
+        }
+        return result
+    }
+
     /// 进程归属的 App：沿父进程链向上找到第一个属于 .app 的祖先（如 Orca 启动的 node / grok）。
     /// 进程本身就是 App 或 App 的 Helper 时，返回该 App 的主进程。
     public static func owningApplication(
@@ -100,7 +115,12 @@ public enum ProcessLineage {
         among processes: [ProcessMemoryInfo],
         maxDepth: Int = 12
     ) -> ProcessMemoryInfo? {
-        owningApplication(for: process, byPID: index(processes), allProcesses: processes, maxDepth: maxDepth)
+        owningApplication(
+            for: process,
+            byPID: index(processes),
+            mainByBundle: mainProcessesByBundle(processes),
+            maxDepth: maxDepth
+        )
     }
 
     public static func owningApplication(
@@ -109,14 +129,23 @@ public enum ProcessLineage {
         allProcesses: [ProcessMemoryInfo] = [],
         maxDepth: Int = 12
     ) -> ProcessMemoryInfo? {
+        owningApplication(
+            for: process,
+            byPID: byPID,
+            mainByBundle: mainProcessesByBundle(allProcesses),
+            maxDepth: maxDepth
+        )
+    }
+
+    public static func owningApplication(
+        for process: ProcessMemoryInfo,
+        byPID: [Int32: ProcessMemoryInfo],
+        mainByBundle: [String: ProcessMemoryInfo],
+        maxDepth: Int = 12
+    ) -> ProcessMemoryInfo? {
         if let bundle = process.applicationBundlePath {
             if MemoryService.isApplicationMainProcess(process) { return process }
-            if let main = allProcesses.first(where: {
-                $0.applicationBundlePath == bundle && MemoryService.isApplicationMainProcess($0)
-            }) {
-                return main
-            }
-            return process
+            return mainByBundle[bundle] ?? process
         }
         var currentPID = process.parentPID
         var visited: Set<Int32> = [process.pid]
@@ -132,6 +161,11 @@ public enum ProcessLineage {
             }
             currentPID = parent.parentPID
             depth += 1
+        }
+        if let fallback,
+           let bundle = fallback.applicationBundlePath,
+           let main = mainByBundle[bundle] {
+            return main
         }
         return fallback
     }
@@ -225,13 +259,21 @@ public enum ProcessAttributionResolver {
         return knownCLIs[normalizedCLIName(executableName)] != nil
     }
 
+    public static func requiresArguments(executablePath: String, executableName: String) -> Bool {
+        if interpreterKind(executableName, executablePath: executablePath) != nil { return true }
+        guard ProcessApplicationResolver.applicationBundlePath(forExecutablePath: executablePath) == nil else {
+            return false
+        }
+        return knownCLIs[normalizedCLIName(executableName)] != nil
+    }
+
     public static func resolve(
         executablePath: String,
         executableName: String,
         arguments: [String]?
     ) -> ProcessAttribution? {
         let script = arguments.flatMap { scriptArgument($0) }
-        if let interpreter = interpreterKind(executableName) {
+        if let interpreter = interpreterKind(executableName, executablePath: executablePath) {
             // 自带的 node / python 运行时（如 cursor-agent、WorkBuddy AI）优先按所在目录归属。
             if let owner = pathMarkerOwner(in: executablePath) ?? script.flatMap({ pathMarkerOwner(in: $0) }) {
                 let detail = script.map { ProcessDisplayNameResolver.executableName($0) }
@@ -265,7 +307,11 @@ public enum ProcessAttributionResolver {
 
     private static let appLookupLock = NSLock()
     private static var appLookupCache: [String: String] = [:]
+    private static var appLookupCacheOrder: [String] = []
     private static var appLookupMisses: Set<String> = []
+    private static var appLookupMissOrder: [String] = []
+    private static let maximumAppLookupEntries = 256
+    private static let maximumAppLookupMisses = 512
     private static let appSearchRoots: [String] = [
         "/Applications",
         "/Applications/Utilities",
@@ -317,9 +363,32 @@ public enum ProcessAttributionResolver {
         if searchRoots == nil {
             appLookupLock.lock()
             if let found {
+                if appLookupCache[key] == nil {
+                    if appLookupCache.count >= maximumAppLookupEntries, !appLookupCacheOrder.isEmpty {
+                        let evictCount = max(1, maximumAppLookupEntries / 4)
+                        for oldKey in appLookupCacheOrder.prefix(evictCount) {
+                            appLookupCache.removeValue(forKey: oldKey)
+                        }
+                        appLookupCacheOrder.removeFirst(min(evictCount, appLookupCacheOrder.count))
+                    }
+                    appLookupCacheOrder.append(key)
+                }
                 appLookupCache[key] = found
+                if appLookupMisses.remove(key) != nil {
+                    appLookupMissOrder.removeAll { $0 == key }
+                }
             } else {
-                appLookupMisses.insert(key)
+                if !appLookupMisses.contains(key) {
+                    if appLookupMisses.count >= maximumAppLookupMisses, !appLookupMissOrder.isEmpty {
+                        let evictCount = max(1, maximumAppLookupMisses / 4)
+                        for oldKey in appLookupMissOrder.prefix(evictCount) {
+                            appLookupMisses.remove(oldKey)
+                        }
+                        appLookupMissOrder.removeFirst(min(evictCount, appLookupMissOrder.count))
+                    }
+                    appLookupMisses.insert(key)
+                    appLookupMissOrder.append(key)
+                }
             }
             appLookupLock.unlock()
         }
@@ -398,18 +467,38 @@ public enum ProcessAttributionResolver {
 
     // MARK: - 解释器
 
-    private static func interpreterKind(_ executableName: String) -> Interpreter? {
-        let lower = executableName.lowercased()
-        if lower == "node" || lower == "nodejs" { return .node }
-        if lower.hasPrefix("python") { return .python }
-        if lower.hasPrefix("ruby") { return .ruby }
-        if lower.hasPrefix("perl") { return .perl }
-        if lower.hasPrefix("php") { return .php }
-        if lower == "bun" { return .bun }
-        if lower == "deno" { return .deno }
-        if lower == "java" { return .java }
+    private static func interpreterKind(_ executableName: String, executablePath: String? = nil) -> Interpreter? {
+        if let executablePath,
+           ProcessApplicationResolver.applicationBundlePath(forExecutablePath: executablePath) != nil {
+            return nil
+        }
+        let lower = executableName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if matchesVersionedInterpreter(lower, base: "node") || matchesVersionedInterpreter(lower, base: "nodejs") {
+            return .node
+        }
+        if matchesVersionedInterpreter(lower, base: "python") || matchesVersionedInterpreter(lower, base: "pythonw") {
+            return .python
+        }
+        if matchesVersionedInterpreter(lower, base: "ruby") { return .ruby }
+        if matchesVersionedInterpreter(lower, base: "perl") { return .perl }
+        if matchesVersionedInterpreter(lower, base: "php") { return .php }
+        if matchesVersionedInterpreter(lower, base: "bun") { return .bun }
+        if matchesVersionedInterpreter(lower, base: "deno") { return .deno }
+        if matchesVersionedInterpreter(lower, base: "java") { return .java }
         if lower == "tsx" || lower == "ts-node" { return .tsx }
         return nil
+    }
+
+    /// 精确匹配解释器及带版本号的变体（如 `python3.12`、`ruby3.3`、`php-8.3`），排除 `PhpStorm`/`RubyMine` 等无关应用名。
+    private static func matchesVersionedInterpreter(_ lower: String, base: String) -> Bool {
+        if lower == base { return true }
+        guard lower.hasPrefix(base) else { return false }
+        var rest = lower.dropFirst(base.count)
+        if rest.first == "-" || rest.first == "_" {
+            rest = rest.dropFirst()
+        }
+        guard let first = rest.first, first.isASCII && first.isNumber else { return false }
+        return rest.range(of: #"^\d+(\.\d+)*([dt]|-[a-z0-9_]+)?$"#, options: .regularExpression) != nil
     }
 
     /// argv 第 0 项是可执行文件本身，从第 1 项开始找脚本路径。
@@ -501,16 +590,22 @@ public enum ProcessAttributionResolver {
 
     static func abbreviatePath(_ path: String, home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> String {
         var text = path
+        let inHome: Bool
         if text == home {
             text = "~"
-        } else if text.hasPrefix(home + "/") {
+            inHome = true
+        } else if home != "/", text.hasPrefix(home + "/") {
             text = "~" + text.dropFirst(home.count)
+            inHome = true
+        } else {
+            inHome = false
         }
         let limit = 56
         if text.count > limit {
             let components = text.split(separator: "/")
             if components.count > 3 {
-                text = "~/…/" + components.suffix(2).joined(separator: "/")
+                let prefix = inHome ? "~/…/" : (path.hasPrefix("/") ? "/…/" : "…/")
+                text = prefix + components.suffix(2).joined(separator: "/")
             }
         }
         return text

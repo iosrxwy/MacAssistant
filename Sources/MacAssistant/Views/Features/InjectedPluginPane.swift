@@ -11,7 +11,7 @@ struct InjectedPluginPane: View {
     @State private var scanned = false
     @State private var scanning = false
     @State private var busy = false
-    @State private var deletePayload = true
+    @State private var deletePayload = false
     @State private var resign = true
     @State private var log = ""
     @State private var ok: Bool?
@@ -192,30 +192,35 @@ struct InjectedPluginPane: View {
     }
 
     private func scan() {
+        let targetApp = app
         scanning = true
         ok = nil
         Task {
             do {
                 let result = try await Task.detached {
-                    try FileSystemHelper.withSecurityScopedAccess(to: [app]) {
-                        try InjectedPluginService.scan(app: app)
+                    try FileSystemHelper.withSecurityScopedAccess(to: [targetApp]) {
+                        try InjectedPluginService.scan(app: targetApp)
                     }
                 }.value
+                guard app == targetApp else { return }
                 findings = result
-                otherCopies = result.isEmpty ? Self.injectedCopies(besides: app) : []
+                otherCopies = result.isEmpty ? Self.injectedCopies(besides: targetApp) : []
                 scanned = true
                 ok = true
                 log = result.isEmpty
                     ? L("macappview.injected.empty")
                     : L("macappview.injected.found", result.count)
             } catch {
+                guard app == targetApp else { return }
                 scanned = true
                 ok = false
                 log = FileSystemHelper.isAccessPermissionError(error)
-                    ? FileSystemHelper.userFacingAccessError(error, paths: [app])
+                    ? FileSystemHelper.userFacingAccessError(error, paths: [targetApp])
                     : error.localizedDescription
             }
-            scanning = false
+            if app == targetApp {
+                scanning = false
+            }
         }
     }
 
@@ -235,6 +240,7 @@ struct InjectedPluginPane: View {
 
     private func remove(_ targets: [InjectedPluginFinding]) {
         guard !targets.isEmpty else { return }
+        let targetApp = app
         busy = true
         ok = nil
         log = ""
@@ -242,28 +248,32 @@ struct InjectedPluginPane: View {
         Task {
             do {
                 let report = try await Task.detached {
-                    try FileSystemHelper.withSecurityScopedAccess(to: [app]) {
-                        try InjectedPluginService.remove(targets, in: app, options: options)
+                    try FileSystemHelper.withSecurityScopedAccess(to: [targetApp]) {
+                        try InjectedPluginService.remove(targets, in: targetApp, options: options)
                     }
                 }.value
                 let remaining = try await Task.detached {
-                    try FileSystemHelper.withSecurityScopedAccess(to: [app]) {
-                        try InjectedPluginService.scan(app: app)
+                    try FileSystemHelper.withSecurityScopedAccess(to: [targetApp]) {
+                        try InjectedPluginService.scan(app: targetApp)
                     }
                 }.value
+                guard app == targetApp else { return }
                 findings = remaining
-                otherCopies = remaining.isEmpty ? Self.injectedCopies(besides: app) : []
+                otherCopies = remaining.isEmpty ? Self.injectedCopies(besides: targetApp) : []
                 scanned = true
                 ok = report.warnings.isEmpty
                 log = ([L("macappview.injected.done")] + [report.log].filter { !$0.isEmpty })
                     .joined(separator: "\n")
             } catch {
+                guard app == targetApp else { return }
                 ok = false
                 log = FileSystemHelper.isAccessPermissionError(error)
-                    ? FileSystemHelper.userFacingAccessError(error, paths: [app])
+                    ? FileSystemHelper.userFacingAccessError(error, paths: [targetApp])
                     : error.localizedDescription
             }
-            busy = false
+            if app == targetApp {
+                busy = false
+            }
         }
     }
 

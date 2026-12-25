@@ -66,7 +66,15 @@ struct IpaWorkbenchTab: View {
     @ObservedObject var workspace: WorkspaceStore
     @StateObject private var controller = IpaWorkbenchController()
 
-    @State private var busy = false
+    @State private var activeIngestCount = 0
+    @State private var isExecuting = false
+    @State private var targetIngestGeneration = 0
+    @State private var targetIngestTask: Task<Void, Never>?
+    @State private var debIngestGeneration = 0
+    @State private var debIngestTasks: [UUID: Task<Void, Never>] = [:]
+    @State private var preflightGeneration = 0
+    @State private var preflightTask: Task<Void, Never>?
+    @State private var executionTask: Task<Void, Never>?
     @State private var log = ""
     @State private var ok: Bool?
     @State private var appleID = ""
@@ -78,6 +86,8 @@ struct IpaWorkbenchTab: View {
     @State private var appleIDBusy = false
     @State private var appleIDMessage = ""
     @State private var workbenchCertificateMessage = ""
+
+    private var busy: Bool { activeIngestCount > 0 || isExecuting }
 
     init(workspace: WorkspaceStore) {
         _workspace = ObservedObject(wrappedValue: workspace)
@@ -181,21 +191,30 @@ struct IpaWorkbenchTab: View {
            controller.developerCertificatePassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             controller.developerCertificatePassword = SigningService.defaultDeveloperCertificatePassword
         }
-        for target in targets { ingestTarget(target) }
+        if let lastTarget = targets.last {
+            ingestTarget(lastTarget)
+        }
         for deb in debs { ingestDeb(deb) }
     }
 
     private func ingestTarget(_ url: URL) {
-        busy = true
+        targetIngestTask?.cancel()
+        preflightTask?.cancel()
+        targetIngestGeneration += 1
+        preflightGeneration += 1
+        let generation = targetIngestGeneration
+        activeIngestCount += 1
         ok = nil
         log = L("workbench.ingest.snapshotting", url.lastPathComponent)
-        Task {
+        targetIngestTask = Task {
+            defer { activeIngestCount = max(0, activeIngestCount - 1) }
             do {
                 let snapshot = try await Task.detached {
                     try FileSystemHelper.withSecurityScopedAccess(to: [url]) {
                         try ImmutableSourceSnapshot.make(of: url)
                     }
                 }.value
+                guard !Task.isCancelled, targetIngestGeneration == generation else { return }
                 controller.adoptSnapshot(snapshot)
                 let context = try await Task.detached { () -> (TweakFilterTargetIdentity?, [String], AppBundleMetadataSummary?) in
                     let session = try InjectionTargetDiscovery.open(snapshot.injectionInput)
@@ -204,6 +223,7 @@ struct IpaWorkbenchTab: View {
                     let summary = try? AppBundleMetadataSummary.read(from: session.appURL)
                     return (identity, required, summary)
                 }.value
+                guard !Task.isCancelled, targetIngestGeneration == generation else { return }
                 controller.applyTargetContext(identity: context.0, requiredBundleIDs: context.1)
                 if let summary = context.2 {
                     controller.applySourceMetadata(summary)
@@ -212,37 +232,45 @@ struct IpaWorkbenchTab: View {
                 let encryption = try await Task.detached {
                     try IpaDecryptionService.encryptionSummary(for: snapshot.injectionInput)
                 }.value
+                guard !Task.isCancelled, targetIngestGeneration == generation else { return }
                 controller.applyTargetEncryption(encryption)
                 #endif
                 ok = true
                 log = L("workbench.ingest.snapshotDone")
             } catch {
+                guard !Task.isCancelled, targetIngestGeneration == generation else { return }
                 ok = false
                 log = "❌ \(operationError(error, paths: [url]))"
             }
-            busy = false
         }
     }
 
     private func ingestDeb(_ url: URL) {
-        busy = true
+        let generation = debIngestGeneration
+        let taskID = UUID()
+        activeIngestCount += 1
         ok = nil
         log = L("ipaview.deb.extracting")
-        Task {
+        debIngestTasks[taskID] = Task {
+            defer {
+                debIngestTasks.removeValue(forKey: taskID)
+                activeIngestCount = max(0, activeIngestCount - 1)
+            }
             do {
                 let session = try await Task.detached {
                     try FileSystemHelper.withSecurityScopedAccess(to: [url]) {
                         try TweakInjectService.candidateSession(inDebAt: url)
                     }
                 }.value
+                guard !Task.isCancelled, debIngestGeneration == generation else { return }
                 controller.attachDeb(session: session, sourceName: url.lastPathComponent)
                 ok = true
                 log = L("workbench.deb.attached", url.lastPathComponent)
             } catch {
+                guard !Task.isCancelled, debIngestGeneration == generation else { return }
                 ok = false
                 log = "❌ \(operationError(error, paths: [url]))"
             }
-            busy = false
         }
     }
 
@@ -293,42 +321,46 @@ struct IpaWorkbenchTab: View {
     }
 
     private func decryptTargetInPlace() {
-        guard let snapshot = controller.snapshot,
+        guard !busy,
+              let snapshot = controller.snapshot,
               snapshot.snapshotURL.pathExtension.lowercased() == "ipa"
         else { return }
+        targetIngestTask?.cancel()
+        targetIngestGeneration += 1
+        let generation = targetIngestGeneration
         let source = snapshot.snapshotURL
         let prefs = IpaDecryptionPreferences.load()
-        busy = true
+        isExecuting = true
         ok = nil
         log = DevDecryptStrings.text("ipadecrypt.progress.running", prefs.backend.label)
-        Task.detached(priority: .userInitiated) {
+        executionTask = Task {
+            defer { isExecuting = false }
             do {
-                let result = try await FileSystemHelper.withSecurityScopedAccess(to: [source]) {
-                    try await IpaDecryptionService.decrypt(ipaAt: source, preferences: prefs)
-                }
-                let decryptedURL = result.outputIPA
-                let newSnapshot = try ImmutableSourceSnapshot.make(of: decryptedURL)
-                let session = try InjectionTargetDiscovery.open(newSnapshot.injectionInput)
-                let identity = try? TweakFilterService.targetIdentity(forAppAt: session.appURL)
-                let required = (try? SigningService.profileBundleIDs(in: session.appURL)) ?? []
-                let summary = try? AppBundleMetadataSummary.read(from: session.appURL)
-                let encryption = try IpaDecryptionService.encryptionSummary(for: newSnapshot.injectionInput)
-                await MainActor.run {
-                    controller.adoptSnapshot(newSnapshot)
-                    controller.applyTargetContext(identity: identity, requiredBundleIDs: required)
-                    if let summary { controller.applySourceMetadata(summary) }
-                    controller.applyTargetEncryption(encryption)
-                    log = result.log.joined(separator: "\n")
-                    ok = true
-                    busy = false
-                    revealInFinder(decryptedURL)
-                }
+                let (result, newSnapshot, identity, required, summary, encryption) = try await Task.detached(priority: .userInitiated) {
+                    let result = try await FileSystemHelper.withSecurityScopedAccess(to: [source]) {
+                        try await IpaDecryptionService.decrypt(ipaAt: source, preferences: prefs)
+                    }
+                    let decryptedURL = result.outputIPA
+                    let newSnapshot = try ImmutableSourceSnapshot.make(of: decryptedURL)
+                    let session = try InjectionTargetDiscovery.open(newSnapshot.injectionInput)
+                    let identity = try? TweakFilterService.targetIdentity(forAppAt: session.appURL)
+                    let required = (try? SigningService.profileBundleIDs(in: session.appURL)) ?? []
+                    let summary = try? AppBundleMetadataSummary.read(from: session.appURL)
+                    let encryption = try IpaDecryptionService.encryptionSummary(for: newSnapshot.injectionInput)
+                    return (result, newSnapshot, identity, required, summary, encryption)
+                }.value
+                guard !Task.isCancelled, targetIngestGeneration == generation else { return }
+                controller.adoptSnapshot(newSnapshot)
+                controller.applyTargetContext(identity: identity, requiredBundleIDs: required)
+                if let summary { controller.applySourceMetadata(summary) }
+                controller.applyTargetEncryption(encryption)
+                log = result.log.joined(separator: "\n")
+                ok = true
+                revealInFinder(result.outputIPA)
             } catch {
-                await MainActor.run {
-                    ok = false
-                    log = "❌ \(error.localizedDescription)"
-                    busy = false
-                }
+                guard !Task.isCancelled, targetIngestGeneration == generation else { return }
+                ok = false
+                log = "❌ \(error.localizedDescription)"
             }
         }
     }
@@ -694,7 +726,7 @@ struct IpaWorkbenchTab: View {
                 ) { urls in
                     adoptWorkbenchCertificateMaterials(urls)
                 }
-                TextField(L("signingtab.p12Password"), text: $controller.developerCertificatePassword)
+                SecureField(L("signingtab.p12Password"), text: $controller.developerCertificatePassword)
                     .textFieldStyle(.soft)
                     .frame(maxWidth: 220)
             }
@@ -927,6 +959,13 @@ struct IpaWorkbenchTab: View {
                 Text(cannotExecuteReason).font(.caption).foregroundStyle(.secondary)
             }
             Button(role: .destructive) {
+                targetIngestTask?.cancel()
+                targetIngestGeneration += 1
+                debIngestTasks.values.forEach { $0.cancel() }
+                debIngestTasks.removeAll()
+                debIngestGeneration += 1
+                preflightTask?.cancel()
+                preflightGeneration += 1
                 controller.reset()
                 workbenchCertificateMessage = ""
                 log = ""
@@ -935,6 +974,7 @@ struct IpaWorkbenchTab: View {
                 Label(L("workbench.reset"), systemImage: "arrow.counterclockwise")
             }
             .buttonStyle(.borderless)
+            .disabled(isExecuting)
         }
     }
 
@@ -949,39 +989,57 @@ struct IpaWorkbenchTab: View {
 
     /// 只预检、不执行:组装计划 → 预检 → 分级展示 findings → 进入 .preflighted 阶段。
     private func runPreflight() {
-        busy = true
+        guard !busy else { return }
+        preflightTask?.cancel()
+        preflightGeneration += 1
+        let generation = preflightGeneration
+        let expectedSnapshotURL = controller.snapshot?.snapshotURL
+        isExecuting = true
         ok = nil
         log = L("workbench.preflight.running")
-        Task {
+        preflightTask = Task {
+            defer { isExecuting = false }
+            let capturedURLs = controller.accessURLs
             do {
                 let plan = try controller.buildPlan()
-                let urls = controller.accessURLs
                 let report = try await Task.detached {
-                    try FileSystemHelper.withSecurityScopedAccess(to: urls) {
+                    try FileSystemHelper.withSecurityScopedAccess(to: capturedURLs) {
                         try IpaInjectionWorkflow.preflight(plan)
                     }
                 }.value
+                guard !Task.isCancelled,
+                      preflightGeneration == generation,
+                      controller.snapshot?.snapshotURL == expectedSnapshotURL
+                else { return }
                 controller.applyPreflight(report)
                 ok = !report.hasBlockers
                 log = report.hasBlockers ? L("workbench.preflight.blocked") : L("workbench.preflight.ok")
             } catch {
+                guard !Task.isCancelled, preflightGeneration == generation else { return }
                 ok = false
-                log = "❌ \(operationError(error, paths: controller.accessURLs))"
+                log = "❌ \(operationError(error, paths: capturedURLs))"
             }
-            busy = false
         }
     }
 
     private func run() {
-        busy = true
+        guard !busy else { return }
+        isExecuting = true
         ok = nil
         log = L("ipaview.creatingWorkspace")
-        Task {
+        executionTask = Task {
+            defer { isExecuting = false }
+            let urls = controller.accessURLs
+            let gate = ProgressLogGate()
+            defer { gate.stop() }
             do {
                 let plan = try controller.buildPlan()
+                let frozenDecision = controller.signingDecision
+                let frozenSnapshot = controller.snapshot
+                let frozenPlugins = controller.enabledPlugins
+                let frozenRequiredBundleIDs = controller.requiredProfileBundleIDs
+                let outputURL = controller.proposedOutputURL
                 controller.markPhase(.planned)
-                let urls = controller.accessURLs
-                let gate = ProgressLogGate()
                 let progress: @Sendable (String) -> Void = { line in
                     Task { @MainActor in
                         guard !gate.isStopped else { return }
@@ -992,14 +1050,21 @@ struct IpaWorkbenchTab: View {
                         }
                     }
                 }
-                let outputURL = controller.proposedOutputURL
                 let result = try await Task.detached {
                     try FileSystemHelper.withSecurityScopedAccess(to: urls) {
                         try IpaInjectionWorkflow.execute(plan, outputURL: outputURL, progress: progress)
                     }
                 }.value
                 gate.stop()
-                controller.recordExecution(result, toolVersion: toolVersion)
+                controller.recordExecution(
+                    result,
+                    toolVersion: toolVersion,
+                    plan: plan,
+                    signingDecision: frozenDecision,
+                    snapshot: frozenSnapshot,
+                    plugins: frozenPlugins,
+                    requiredBundleIDs: frozenRequiredBundleIDs
+                )
                 ok = result.audit.passed
                 var lines = result.log
                 if !result.audit.unconfirmedDependencies.isEmpty {
@@ -1008,15 +1073,15 @@ struct IpaWorkbenchTab: View {
                 log = lines.joined(separator: "\n")
                 revealInFinder(result.outputURL)
             } catch {
+                gate.stop()
                 ok = false
-                let detail = operationError(error, paths: controller.accessURLs)
+                let detail = operationError(error, paths: urls)
                 if log.isEmpty {
                     log = "❌ \(detail)"
                 } else {
                     log += "\n❌ \(detail)"
                 }
             }
-            busy = false
         }
     }
 

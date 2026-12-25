@@ -38,6 +38,7 @@ public struct InjectedPluginRemovalReport: Sendable {
 
 public enum InjectedPluginError: LocalizedError {
     case notApp
+    case protectedApp(String)
     case systemLibrary(String)
     case bundledLibrary(String)
 
@@ -45,6 +46,8 @@ public enum InjectedPluginError: LocalizedError {
         switch self {
         case .notApp:
             return L("injectscan.error.notApp")
+        case let .protectedApp(path):
+            return L("rightclick.exec.protectedPath", path)
         case let .systemLibrary(path):
             return L("injectscan.error.systemLibrary", path)
         case let .bundledLibrary(path):
@@ -140,34 +143,65 @@ public enum InjectedPluginService {
         }
 
         requestQuit(app: app)
+        let backupDir = try FileSystemHelper.makeTemporaryDirectory(prefix: "inject-backup")
+        defer { try? FileManager.default.removeItem(at: backupDir) }
+
         var report = InjectedPluginRemovalReport()
-        var signedHosts = Set<String>()
+        var backups: [String: (original: URL, backup: URL)] = [:]
+        var modifiedHosts: [(url: URL, label: String)] = []
+        var modifiedHostKeys = Set<String>()
+        var removedFindingIDs = Set<String>()
 
-        for finding in findings {
-            if !hasLoadCommand(finding.loadPath, in: finding.hostURL) {
-                report.warnings.append(L("injectscan.log.alreadyGone", finding.loadPath))
-                continue
-            }
-            try ensureWritable(finding.hostURL)
-            try DylibInjector.removeLoadCommand(dylibPath: finding.loadPath, fileAt: finding.hostURL)
-            report.removedLoadPaths.append(finding.loadPath)
-            report.messages.append(
-                L("injectscan.log.removedCommand", finding.loadPath, finding.hostRelativePath)
-            )
-
-            if options.deletePayload {
-                deletePayload(finding.payloadURL, app: app, report: &report)
-            }
-
-            if options.resign {
-                let hostPath = finding.hostURL.standardizedFileURL.path
-                if signedHosts.insert(hostPath).inserted {
-                    sign(finding.hostURL, label: finding.hostRelativePath, report: &report)
+        // 先备份并完成所有宿主 Mach-O 的 LC_LOAD 移除；若中途失败则回滚全部已改写宿主。
+        do {
+            for finding in findings {
+                let canonicalHost = finding.hostURL.resolvingSymlinksInPath().standardizedFileURL
+                if !hasLoadCommand(finding.loadPath, in: canonicalHost) {
+                    report.warnings.append(L("injectscan.log.alreadyGone", finding.loadPath))
+                    continue
                 }
+                try ensureWritable(canonicalHost)
+                let hostKey = canonicalHost.path
+                if backups[hostKey] == nil {
+                    let backupURL = backupDir.appendingPathComponent(UUID().uuidString)
+                    try FileManager.default.copyItem(at: canonicalHost, to: backupURL)
+                    backups[hostKey] = (original: canonicalHost, backup: backupURL)
+                }
+                try DylibInjector.removeLoadCommand(dylibPath: finding.loadPath, fileAt: canonicalHost)
+                removedFindingIDs.insert(finding.id)
+                report.removedLoadPaths.append(finding.loadPath)
+                report.messages.append(
+                    L("injectscan.log.removedCommand", finding.loadPath, finding.hostRelativePath)
+                )
+                if modifiedHostKeys.insert(hostKey).inserted {
+                    modifiedHosts.append((canonicalHost, finding.hostRelativePath))
+                }
+            }
+        } catch {
+            for (_, entry) in backups {
+                if let originalData = try? Data(contentsOf: entry.backup) {
+                    try? originalData.write(to: entry.original, options: .atomic)
+                }
+            }
+            throw error
+        }
+
+        if options.deletePayload {
+            var attemptedPayloads = Set<String>()
+            for finding in findings where removedFindingIDs.contains(finding.id) {
+                if let payload = finding.payloadURL {
+                    let payloadKey = payload.resolvingSymlinksInPath().standardizedFileURL.path
+                    guard attemptedPayloads.insert(payloadKey).inserted else { continue }
+                }
+                deletePayload(finding.payloadURL, app: app, report: &report)
             }
         }
 
-        if options.resign {
+        // 所有加载命令编辑完毕后再对每个唯一修改过的宿主重签一次，最后重签整个 .app。
+        if options.resign, !modifiedHosts.isEmpty {
+            for host in modifiedHosts {
+                sign(host.url, label: host.label, report: &report)
+            }
             sign(app, label: app.lastPathComponent, report: &report)
         }
         return report
@@ -202,8 +236,17 @@ public enum InjectedPluginService {
             return true
         }
         if path.hasPrefix("@executable_path/") {
-            let rest = String(path.dropFirst("@executable_path/".count)).lowercased()
-            if rest.contains(".framework/") || rest.hasSuffix(".dylib") || rest.hasSuffix(".framework") {
+            let rest = String(path.dropFirst("@executable_path/".count))
+            let normalized = URL(fileURLWithPath: "/Contents/MacOS")
+                .appendingPathComponent(rest)
+                .standardizedFileURL.path
+                .lowercased()
+            let inStandardAppDir = standardBundleRelativeDirs.contains { normalized.hasPrefix($0) }
+            if inStandardAppDir {
+                return false
+            }
+            let restLower = rest.lowercased()
+            if restLower.contains(".framework/") || restLower.hasSuffix(".dylib") || restLower.hasSuffix(".framework") {
                 return true
             }
         }
@@ -222,7 +265,7 @@ public enum InjectedPluginService {
         let candidate: URL
         if path.hasPrefix("@executable_path/") {
             let rest = String(path.dropFirst("@executable_path/".count))
-            candidate = host.deletingLastPathComponent().appendingPathComponent(rest)
+            candidate = mainExecutableDirectory(of: app).appendingPathComponent(rest)
         } else if path.hasPrefix("@loader_path/") {
             let rest = String(path.dropFirst("@loader_path/".count))
             candidate = host.deletingLastPathComponent().appendingPathComponent(rest)
@@ -243,6 +286,26 @@ public enum InjectedPluginService {
         return FileManager.default.fileExists(atPath: resolved.path) ? resolved : nil
     }
 
+    private static func mainExecutableDirectory(of app: URL) -> URL {
+        let fm = FileManager.default
+        let isMacOSBundle = fm.fileExists(atPath: app.appendingPathComponent("Contents/Info.plist").path)
+            || FileSystemHelper.isDirectory(app.appendingPathComponent("Contents/MacOS"))
+        let plist = (try? IpaService.infoPlist(appBundle: app)) ?? [:]
+        let exec = (plist["CFBundleExecutable"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if isMacOSBundle {
+            let macOSDir = app.appendingPathComponent("Contents/MacOS", isDirectory: true)
+            if let exec, !exec.isEmpty {
+                return macOSDir.appendingPathComponent(exec).deletingLastPathComponent()
+            }
+            return macOSDir
+        }
+        if let exec, !exec.isEmpty {
+            return app.appendingPathComponent(exec).deletingLastPathComponent()
+        }
+        return app
+    }
+
     static func payloadRoot(for resolved: URL?, app: URL) -> URL? {
         guard let resolved, isInsideApp(resolved, app: app) else { return nil }
         var current = resolved
@@ -259,6 +322,14 @@ public enum InjectedPluginService {
 
     // MARK: 扫描
 
+    private static let standardBundleRelativeDirs = [
+        "/contents/frameworks/",
+        "/contents/plugins/",
+        "/contents/library/",
+        "/contents/helpers/",
+        "/contents/sharedframeworks/"
+    ]
+
     private static let thirdPartyMarkers = [
         "wechatplugin", "x1a0he", "soviet", "wechattweak",
         "mobilesubstrate", "cydiasubstrate", "/libsubstrate",
@@ -269,23 +340,44 @@ public enum InjectedPluginService {
         guard app.pathExtension.lowercased() == "app", FileSystemHelper.isDirectory(app) else {
             throw InjectedPluginError.notApp
         }
+        let canonical = app.resolvingSymlinksInPath().standardizedFileURL.path
+        if canonical == "/System" || canonical.hasPrefix("/System/") {
+            throw InjectedPluginError.protectedApp(canonical)
+        }
+        let currentBundle = Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL.path
+        if canonical == currentBundle
+            || (Bundle.main.bundleURL.pathExtension.lowercased() == "app"
+                && canonical.hasPrefix(currentBundle + "/")) {
+            throw InjectedPluginError.protectedApp(canonical)
+        }
     }
 
     private static func hostMachOFiles(in app: URL) -> [URL] {
         guard let enumerator = FileManager.default.enumerator(
             at: app,
-            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]
         ) else { return [] }
 
         var files: [URL] = []
+        var seenCanonical = Set<String>()
         for case let url as URL in enumerator {
-            if FileSystemHelper.isDirectory(url), shouldSkipDirectory(url.lastPathComponent) {
-                enumerator.skipDescendants()
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
+            if values?.isSymbolicLink == true {
                 continue
             }
-            guard MachOIdentifier.isMachO(fileAt: url) else { continue }
-            files.append(url)
+            if values?.isDirectory == true {
+                if shouldSkipDirectory(url.lastPathComponent) {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            guard values?.isRegularFile == true else { continue }
+            let canonical = url.resolvingSymlinksInPath().standardizedFileURL
+            guard isInsideApp(canonical, app: app),
+                  seenCanonical.insert(canonical.path).inserted,
+                  MachOIdentifier.isMachO(fileAt: canonical) else { continue }
+            files.append(canonical)
         }
         return files.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
     }
@@ -354,7 +446,7 @@ public enum InjectedPluginService {
         report: inout InjectedPluginRemovalReport
     ) {
         do {
-            let result = try BinaryService.adhocSign(fileAt: url)
+            let result = try BinaryService.adhocSign(fileAt: url, preserveEntitlements: true)
             if result.succeeded {
                 report.messages.append(L("injectscan.log.signed", label))
             } else {
@@ -398,8 +490,8 @@ public enum InjectedPluginService {
     }
 
     private static func relativePath(_ file: URL, under root: URL) -> String {
-        let rootPath = root.standardizedFileURL.path
-        let path = file.standardizedFileURL.path
+        let rootPath = root.resolvingSymlinksInPath().standardizedFileURL.path
+        let path = file.resolvingSymlinksInPath().standardizedFileURL.path
         if path == rootPath { return file.lastPathComponent }
         if path.hasPrefix(rootPath + "/") {
             return String(path.dropFirst(rootPath.count + 1))

@@ -452,11 +452,13 @@ public enum IpaInjectionWorkflow {
             let temporary = stagingURL(for: output, in: work)
             defer { try? FileManager.default.removeItem(at: temporary) }
             emit(InjectionProgressLog.zipStart())
+            try IpaService.validatePayloadStructure(in: archiveRoot)
             let topItems = try FileManager.default.contentsOfDirectory(atPath: archiveRoot.path)
+            try IpaService.validateZipTopLevelItems(topItems)
             let zip = try ExternalTool.zip.run(
                 // 注入产物以尽快交付/安装为主。`-1` 相比默认 deflate 明显缩短大型
                 // 二进制的重压缩时间,代价是输出包会略大。
-                ["-qry", "-1", "-X", temporary.path] + topItems,
+                ["-qry", "-1", "-X", temporary.path, "-nw", "--"] + topItems,
                 currentDirectory: archiveRoot
             )
             guard zip.succeeded else { throw IpaError.commandFailed(zip.combinedOutput) }
@@ -777,7 +779,7 @@ public enum IpaInjectionWorkflow {
                 }
                 let provision = IpaZsignSigner.primaryProvision(
                     profilesByBundleID: recipe.profilesByBundleID,
-                    preferring: plan.metadata.bundleID
+                    preferring: effectiveBundleID
                 )
                 if provision == nil {
                     findings.append(.init(
@@ -790,7 +792,8 @@ public enum IpaInjectionWorkflow {
                         let profile = try SigningService.readProfile(at: provision)
                         try SigningService.validateZsignProfile(
                             profile,
-                            identityName: recipe.identityName
+                            identityName: recipe.identityName,
+                            bundleID: effectiveBundleID
                         )
                     } catch {
                         findings.append(.init(
@@ -894,9 +897,7 @@ public enum IpaInjectionWorkflow {
         guard let bundle = owningExecutableBundle(for: target, app: app) else {
             throw IpaInjectionWorkflowError.pathEscapesApp(target.path)
         }
-        let macOSContents = bundle.appendingPathComponent("Contents", isDirectory: true)
-        let frameworks = (FileSystemHelper.isDirectory(macOSContents) ? macOSContents : bundle)
-            .appendingPathComponent("Frameworks", isDirectory: true)
+        let frameworks = frameworksDirectory(in: bundle)
         let embedded = frameworks.appendingPathComponent(item.dylibURL.lastPathComponent)
         let targetRelative = relativePath(target, under: app) ?? target.lastPathComponent
         let embeddedRelative = relativePath(embedded, under: app) ?? embedded.lastPathComponent
@@ -943,9 +944,7 @@ public enum IpaInjectionWorkflow {
         guard !identity.isEmpty else { return nil }
         let commands = try DylibInjector.inspectLoadCommands(fileAt: target)
             .flatMap(\.commands)
-        let frameworks = FileSystemHelper.isDirectory(bundle.appendingPathComponent("Contents"))
-            ? bundle.appendingPathComponent("Contents/Frameworks", isDirectory: true)
-            : bundle.appendingPathComponent("Frameworks", isDirectory: true)
+        let frameworks = frameworksDirectory(in: bundle)
         let candidates = FileSystemHelper.allFiles(in: frameworks) {
             MachOIdentifier.isMachO(fileAt: $0)
                 && dylibIdentity($0.lastPathComponent) == identity

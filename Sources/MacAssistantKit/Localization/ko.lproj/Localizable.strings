@@ -647,7 +647,6 @@
 "ipaflow.log.dylibReplaced" = "기존 dylib를 %@으로 교체함";
 "ipaflow.log.resourceAdded" = "리소스 %@ 추가함";
 "ipaflow.log.resourceReplaced" = "리소스 %@ 교체함";
-"ipaflow.log.resourceReplaced" = "리소스 %@ 교체함";
 "ipaflow.log.displayNameUpdated" = "표시 이름을 업데이트함";
 "ipaflow.log.shortVersionUpdated" = "짧은 버전 문자열을 업데이트함";
 "ipaflow.log.buildVersionUpdated" = "빌드 버전을 업데이트함";
@@ -700,7 +699,6 @@
 "ipaflow.finding.resourceMissing" = "리소스를 찾을 수 없음: %@";
 "ipaflow.finding.resourceConflict" = "리소스 대상이 이미 있음: %@";
 "ipaflow.finding.resourceRemovedComponent" = "리소스 대상이 제거 예정 구성 요소 안에 있음: %@";
-"ipaflow.finding.resourceReplace" = "리소스가 기존 대상을 교체합니다: %@";
 "ipaflow.finding.resourceReplace" = "리소스가 기존 대상을 교체합니다: %@";
 "ipaflow.finding.iconAssetCatalog" = "이 앱은 최신 아이콘 asset catalog를 사용합니다. 이 버전은 불완전한 plist를 고쳐 쓰고 성공인 척하지 않습니다.";
 "ipaflow.finding.iconUnsupported" = "PNG와 ICNS 아이콘만 받습니다: %@";
@@ -1804,3 +1802,8 @@
 "rightclick.tpl.dps" = "WPS 프레젠테이션";
 "rightclick.tpl.et" = "WPS 스프레드시트";
 "rightclick.tpl.wps" = "WPS 문서";
+
+/* 상주 배터리 및 에너지 서비스 */
+"battery.daemon.installPrompt" = "MacAssistant가 백그라운드 배터리 및 에너지 서비스를 한 번 설치하면 재시작 및 일반 업데이트 후 비밀번호를 다시 묻지 않습니다.";
+"battery.daemon.uninstalled" = "백그라운드 배터리 서비스를 제거하고 일반 충전으로 복원했습니다.";
+"battery.daemon.uninstallFailed" = "백그라운드 배터리 서비스 제거에 실패했습니다. 다시 시도해 주세요.";

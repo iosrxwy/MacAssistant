@@ -355,10 +355,10 @@ public enum CommandLibrary {
         ("隔离与 Gatekeeper", "Gatekeeper 只读评估与单 App 放行", #"spctl --assess --type execute --verbose=4 /Applications/App.app"#,
          "先检查签名与隔离属性，再到“系统设置 > 隐私与安全性”使用“仍要打开”；不提供全局关闭 Gatekeeper 命令。", .safe, "macOS 15 / 26：首次拦截后一小时内可出现“仍要打开”"),
         ("隔离与 Gatekeeper", "恢复 Gatekeeper 默认 / 查看状态", #"""
-        sudo spctl --master-enable
+        sudo spctl --global-enable
         spctl --status
         """#,
-         "折腾完务必恢复安全设置。", .safe, nil),
+         "折腾完务必恢复安全设置（旧系统对应 --master-enable）。", .caution, nil),
         ("隔离与 Gatekeeper", "让某个已被拦的 App「仍要打开」", #"sudo xattr -rd com.apple.quarantine /Applications/App.app && open /Applications/App.app"#,
          "只放行单个 App,比全局关 Gatekeeper 更安全。", .caution, "Sequoia+ 建议直接用系统设置的「仍要打开」按钮"),
 
@@ -400,12 +400,13 @@ public enum CommandLibrary {
          "输出 x86_64 / arm64 等。", .safe, nil),
         ("安装与卸载", "彻底卸载普通 App(含残留)", #"""
         BID="com.vendor.app"
+        [[ -n "$BID" ]] || { echo "BID 不能为空"; exit 1; }
         rm -rf /Applications/App.app
         for d in "Application Support" Caches Preferences Logs Containers "Saved Application State" HTTPStorages WebKit; do
           rm -rf "$HOME/Library/$d/$BID"* 2>/dev/null
         done
         """#,
-         "App 数据散落多个目录,先用前面的命令查到 bundle id。", .caution, nil),
+         "App 数据散落多个目录,先用前面的命令查到 bundle id（必须确保 BID 非空以免误删整个目录）。", .caution, nil),
         ("安装与卸载", "重建 LaunchServices(打开方式重复/图标错乱)", #"/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -kill -r -domain local -domain system -domain user && killall Finder"#,
          "右键「打开方式」重复或图标乱掉时重建数据库。", .caution, nil),
         ("安装与卸载", "关闭「打开从网上下载的 App」提示", #"defaults write com.apple.LaunchServices LSQuarantine -bool false"#,
@@ -435,8 +436,11 @@ public enum CommandLibrary {
         sudo diskutil repairVolume /Volumes/数据盘
         """#,
          "系统盘需在恢复模式用磁盘工具急救或 fsck。", .caution, nil),
-        ("SIP·权限·磁盘", "修复用户主目录权限 / ACL", #"diskutil resetUserPermissions / $(id -u)"#,
-         "登录后权限异常、无法写入自己文件夹时用。", .caution, nil),
+        ("SIP·权限·磁盘", "修复用户主目录权限 / ACL", #"""
+        # macOS 10.15+ 已移除 diskutil resetUserPermissions；完整修复请进入恢复模式终端运行 resetpassword
+        chmod -N ~
+        """#,
+         "macOS 新版已移除 diskutil resetUserPermissions；日常可用 chmod -N 移除主目录异常 ACL，完整权限修复需在恢复模式运行 resetpassword。", .caution, "macOS 10.15+ 已移除 diskutil resetUserPermissions"),
         ("SIP·权限·磁盘", "修改文件属主 / 权限位", #"""
         sudo chown -R $(whoami) /path/dir
         chmod -R u+rw /path/dir
@@ -477,7 +481,7 @@ public enum CommandLibrary {
          "清理不可用的旧模拟器 runtime。", .safe, nil),
         ("系统清理", "开发者冷缓存测试(purge)", #"sudo purge"#,
          "仅清理可重建的文件系统缓存，通常不会释放应用匿名内存；用于冷缓存/基准测试，可能让随后读取变慢且不保证提速。", .caution, nil),
-        ("系统清理", "清空废纸篓(命令行)", #"rm -rf ~/.Trash/*"#, "不可恢复,谨慎执行。", .caution, nil),
+        ("系统清理", "清空废纸篓(命令行)", #"rm -rf ~/.Trash/*"#, "不可恢复,谨慎执行。", .danger, nil),
         ("系统清理", "Homebrew 清理旧版本与缓存", #"""
         brew cleanup -s
         brew autoremove
@@ -526,11 +530,12 @@ public enum CommandLibrary {
         ("网络", "命令行抓包", #"sudo tcpdump -i en0 -n host 1.1.1.1 and port 443"#,
          "需 sudo,可能含敏感数据。", .caution, nil),
         ("网络", "设置 / 关闭 HTTP(S) 代理", #"""
-        networksetup -setwebproxy      "Wi-Fi" 127.0.0.1 7890
-        networksetup -setsecurewebproxy "Wi-Fi" 127.0.0.1 7890
-        networksetup -setwebproxystate  "Wi-Fi" off
+        networksetup -setwebproxy            "Wi-Fi" 127.0.0.1 7890
+        networksetup -setsecurewebproxy      "Wi-Fi" 127.0.0.1 7890
+        networksetup -setwebproxystate       "Wi-Fi" off
+        networksetup -setsecurewebproxystate "Wi-Fi" off
         """#,
-         "命令行给系统挂/摘代理(如本地 7890)。", .caution, nil),
+         "命令行给系统挂/摘 HTTP 与 HTTPS 代理(如本地 7890)。", .caution, nil),
         ("网络", "查看 / 修改 DNS 服务器", #"""
         networksetup -getdnsservers "Wi-Fi"
         networksetup -setdnsservers "Wi-Fi" 1.1.1.1 8.8.8.8
@@ -548,7 +553,7 @@ public enum CommandLibrary {
         nc -vz apple.com 443
         netstat -rn
         """#,
-         "重新获取 IP、测 TCP 端口可达、查看路由。", .safe, nil),
+         "重新获取 IP、测 TCP 端口可达、查看路由。", .caution, nil),
 
         // MARK: 界面技巧
         ("界面技巧", "显示 / 隐藏隐藏文件", #"defaults write com.apple.finder AppleShowAllFiles -bool true; killall Finder"#,
@@ -757,10 +762,10 @@ public enum CommandLibrary {
          "重新打开 macOS 自动检查、下载和安装。需管理员权限。", .caution, nil),
         ("Time Machine·启动项", "图片批处理(sips)", #"""
         sips -s format png in.jpg --out out.png
-        sips -Z 1024 *.jpg
+        mkdir -p resized && sips -Z 1024 *.jpg --out resized/
         sips -g pixelWidth -g pixelHeight in.jpg
         """#,
-         "转格式、等比缩放、读尺寸。", .safe, nil),
+         "转格式、等比缩放输出到 resized/（不带 --out 会原地覆盖原图）、读尺寸。", .caution, nil),
         ("Time Machine·启动项", "生成 .icns 应用图标", #"""
         mkdir icon.iconset
         sips -z 512 512 src.png --out icon.iconset/icon_512x512.png
@@ -809,10 +814,10 @@ public enum CommandLibrary {
 
         // MARK: 安全开关
         ("安全开关", "应用防火墙开关", #"""
-        defaults write /Library/Preferences/com.apple.alf globalstate -int 1
-        sudo pkill -HUP socketfilterfw
+        sudo /usr/libexec/ApplicationFirewall/socketfilterfw --setglobalstate on
+        sudo /usr/libexec/ApplicationFirewall/socketfilterfw --setglobalstate off
         """#,
-         "1 开 0 关。", .caution, nil),
+         "通过官方 socketfilterfw 开启或关闭应用防火墙。", .caution, nil),
         ("安全开关", "开启防火墙隐身模式(不响应 ping)", #"sudo /usr/libexec/ApplicationFirewall/socketfilterfw --setstealthmode on"#,
          "对外不响应探测。", .caution, nil),
         ("安全开关", "查看 FileVault 磁盘加密状态", #"fdesetup status"#, "查看磁盘是否加密。", .safe, nil),

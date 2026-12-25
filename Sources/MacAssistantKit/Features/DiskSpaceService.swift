@@ -257,20 +257,57 @@ public struct DiskSpaceReport: Sendable, Equatable {
 
     public func removing(path: String) -> DiskSpaceReport {
         let target = DiskSpaceService.normalizedPath(path)
-        let updatedRoot = root.removing(path: target)?.node ?? root
+        let removal = root.removing(path: target)
+        let updatedRoot = removal?.node ?? root
         let filteredLargest = largestFiles.filter {
             $0.id != target && !$0.id.hasPrefix(target + "/")
+        }
+        let updatedCategories: [DiskSpaceCategory: Int64]
+        if let removal, removal.removedBytes > 0 || removal.removedFiles > 0 {
+            updatedCategories = Self.recomputeCategoryTotals(from: updatedRoot)
+        } else {
+            updatedCategories = categoryTotals
         }
         return DiskSpaceReport(
             root: updatedRoot,
             largestFiles: filteredLargest,
-            categoryTotals: categoryTotals,
+            categoryTotals: updatedCategories,
             deniedPaths: deniedPaths,
             totalScannedFiles: updatedRoot.fileCount,
             durationSeconds: durationSeconds,
             volumeTotalBytes: volumeTotalBytes,
             volumeAvailableBytes: volumeAvailableBytes
         )
+    }
+
+    private static func recomputeCategoryTotals(from root: DiskSpaceNode) -> [DiskSpaceCategory: Int64] {
+        var totals: [DiskSpaceCategory: Int64] = [:]
+        func walk(_ node: DiskSpaceNode) {
+            if !node.isDirectory {
+                if node.bytes > 0 {
+                    let category = DiskSpaceCategory.classify(url: node.url)
+                    totals[category, default: 0] += node.bytes
+                }
+                return
+            }
+            for child in node.children {
+                walk(child)
+            }
+            if node.omittedChildBytes > 0 {
+                let pathLower = node.url.path.lowercased() + "/"
+                let fallbackCategory: DiskSpaceCategory = (
+                    pathLower.contains("/deriveddata/")
+                        || pathLower.contains("/node_modules/")
+                        || pathLower.contains("/.build/")
+                        || pathLower.contains("/coresimulator/")
+                        || pathLower.contains("/containers/com.docker")
+                        || pathLower.contains("/applications/")
+                ) ? .appsAndDev : .other
+                totals[fallbackCategory, default: 0] += node.omittedChildBytes
+            }
+        }
+        walk(root)
+        return totals
     }
 }
 
@@ -298,12 +335,20 @@ public enum DiskSpaceService {
         .isDirectoryKey,
         .isRegularFileKey,
         .isSymbolicLinkKey,
+        .isVolumeKey,
+        .isMountTriggerKey,
+        .linkCountKey,
         .totalFileAllocatedSizeKey,
         .fileAllocatedSizeKey,
         .fileSizeKey,
         .contentModificationDateKey,
         .volumeIdentifierKey
     ]
+
+    private struct FileIdentity: Hashable {
+        let device: UInt64
+        let inode: UInt64
+    }
 
     /// 统一去掉 macOS 对 /var、/tmp、/etc 时有时无的 /private 前缀，保证树节点 ID 与外部路径一致。
     public static func normalizedPath(_ rawPath: String) -> String {
@@ -342,6 +387,7 @@ public enum DiskSpaceService {
 
         var state = ScanState(
             rootVolumeID: rootVolumeID,
+            isScanningRoot: standardizedRoot.path == "/",
             maxChildrenPerFolder: max(10, maxChildrenPerFolder),
             maxLargestFiles: max(10, maxLargestFiles),
             onProgress: onProgress
@@ -368,37 +414,102 @@ public enum DiskSpaceService {
     }
 
     /// 检查路径是否允许通过磁盘透视直接移入废纸篓。
+    /// 会解析祖先符号链接并按 macOS 大小写不敏感口径比对受保护系统路径与敏感用户数据目录。
     public static func isProtectedFromTrash(
         url: URL,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> Bool {
-        let path = url.standardizedFileURL.path
-        let home = homeDirectory.standardizedFileURL.path
+        let standardized = url.standardizedFileURL
+        let homeStandard = homeDirectory.standardizedFileURL
+        let homeCanonical = homeStandard.resolvingSymlinksInPath().standardizedFileURL
 
-        let exactProtected: Set<String> = [
-            "/", "/System", "/usr", "/bin", "/sbin", "/etc", "/var", "/private",
-            "/Library", "/Applications", "/Users", "/Volumes",
-            home,
-            home + "/Library",
-            home + "/Desktop",
-            home + "/Documents",
-            home + "/Downloads",
-            home + "/Pictures",
-            home + "/Movies",
-            home + "/Music",
-            home + "/Applications"
+        let candidatePaths: Set<String> = Set([
+            standardized.path,
+            resolveAncestors(standardized).path,
+            standardized.resolvingSymlinksInPath().standardizedFileURL.path
+        ].map { normalizeForProtection($0) })
+
+        let homeVariants: Set<String> = Set([
+            homeStandard.path,
+            homeCanonical.path
+        ].map { normalizeForProtection($0) })
+
+        var exactProtected: Set<String> = [
+            "/", "/system", "/usr", "/bin", "/sbin", "/etc", "/private/etc",
+            "/var", "/private/var", "/private", "/dev",
+            "/library", "/applications", "/users", "/volumes"
         ]
-        if exactProtected.contains(path) {
-            return true
+        for h in homeVariants {
+            exactProtected.insert(h)
+            exactProtected.insert(h + "/library")
+            exactProtected.insert(h + "/desktop")
+            exactProtected.insert(h + "/documents")
+            exactProtected.insert(h + "/downloads")
+            exactProtected.insert(h + "/pictures")
+            exactProtected.insert(h + "/movies")
+            exactProtected.insert(h + "/music")
+            exactProtected.insert(h + "/applications")
         }
 
-        let protectedPrefixes = [
-            "/System/", "/usr/", "/bin/", "/sbin/", "/private/var/db/", "/dev/"
+        var protectedSubtrees: [String] = [
+            "/system", "/usr", "/bin", "/sbin",
+            "/etc", "/private/etc",
+            "/var/db", "/private/var/db",
+            "/dev"
         ]
-        for prefix in protectedPrefixes where path.hasPrefix(prefix) {
-            return true
+        for h in homeVariants {
+            protectedSubtrees.append(contentsOf: [
+                h + "/.trash",
+                h + "/.ssh",
+                h + "/.gnupg",
+                h + "/library/keychains",
+                h + "/library/mobile documents",
+                h + "/library/cloudstorage",
+                h + "/library/mail",
+                h + "/library/messages"
+            ])
+        }
+
+        for candidate in candidatePaths {
+            if exactProtected.contains(candidate) {
+                return true
+            }
+            for subtree in protectedSubtrees {
+                if candidate == subtree || candidate.hasPrefix(subtree + "/") {
+                    return true
+                }
+            }
         }
         return false
+    }
+
+    private static func normalizeForProtection(_ rawPath: String) -> String {
+        var path = rawPath.lowercased()
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return path
+    }
+
+    /// 解析路径的已存在祖先符号链接（即使叶节点本身不存在或为符号链接，也能还原父目录真实位置）。
+    private static func resolveAncestors(_ url: URL) -> URL {
+        let standardized = url.standardizedFileURL
+        var tail: [String] = []
+        var cursor = standardized
+        let fm = FileManager.default
+        if cursor.path != "/" {
+            tail.append(cursor.lastPathComponent)
+            cursor = cursor.deletingLastPathComponent()
+        }
+        while cursor.path != "/" && !fm.fileExists(atPath: cursor.path) {
+            tail.append(cursor.lastPathComponent)
+            cursor = cursor.deletingLastPathComponent()
+        }
+        var resolved = cursor.resolvingSymlinksInPath().standardizedFileURL
+        for component in tail.reversed() {
+            resolved.appendPathComponent(component)
+        }
+        return resolved.standardizedFileURL
     }
 
     /// 安全移入废纸篓（永远可从废纸篓恢复，不执行永久删除）。
@@ -431,6 +542,7 @@ public enum DiskSpaceService {
 
     private struct ScanState {
         let rootVolumeID: NSObject?
+        let isScanningRoot: Bool
         let maxChildrenPerFolder: Int
         let maxLargestFiles: Int
         let onProgress: (@Sendable (DiskSpaceScanProgress) -> Void)?
@@ -441,6 +553,7 @@ public enum DiskSpaceService {
         var smallestLargestBytes: Int64 = 0
         var categoryTotals: [DiskSpaceCategory: Int64] = [:]
         var deniedPaths: [String] = []
+        var seenHardlinks: Set<FileIdentity> = []
         var lastProgressReport: CFAbsoluteTime = 0
 
         mutating func recordFile(url: URL, bytes: Int64, modifiedAt: Date?) {
@@ -545,6 +658,16 @@ public enum DiskSpaceService {
             if values.isSymbolicLink == true {
                 continue
             }
+            // 跳过独立卷挂载点与 automount 触发器，避免跨卷或 APFS firmlink 2× 重复统计。
+            if values.isVolume == true || values.isMountTrigger == true {
+                continue
+            }
+            if state.isScanningRoot {
+                let entryPath = entry.standardizedFileURL.path
+                if entryPath == "/System/Volumes/Data" || entryPath == "/dev" {
+                    continue
+                }
+            }
 
             if let rootVol = state.rootVolumeID,
                let entryVol = values.volumeIdentifier as? NSObject,
@@ -559,6 +682,11 @@ public enum DiskSpaceService {
                 totalFiles += child.fileCount
                 childNodes.append(child)
             } else if values.isRegularFile == true {
+                // 硬链接（linkCount > 1）按 (st_dev, st_ino) 去重，避免同一份物理块被重复计算。
+                let linkCount = values.linkCount ?? 2
+                if linkCount > 1, let identity = fileIdentity(at: entry), !state.seenHardlinks.insert(identity).inserted {
+                    continue
+                }
                 let size = Int64(
                     values.totalFileAllocatedSize
                         ?? values.fileAllocatedSize
@@ -609,5 +737,11 @@ public enum DiskSpaceService {
             omittedChildCount: omittedCount,
             omittedChildBytes: omittedBytes
         )
+    }
+
+    private static func fileIdentity(at url: URL) -> FileIdentity? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return nil }
+        return FileIdentity(device: UInt64(info.st_dev), inode: UInt64(info.st_ino))
     }
 }

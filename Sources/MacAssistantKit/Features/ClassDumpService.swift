@@ -19,10 +19,17 @@ public enum ObjCTypeDecoder {
         return result
     }
 
+    private static let maxRecursionDepth = 64
+
     /// 解码单个类型 token,返回类型字符串与下一个位置。
     public static func decode(_ c: [Character], _ start: Int) -> (String, Int) {
+        decode(c, start, depth: 0)
+    }
+
+    private static func decode(_ c: [Character], _ start: Int, depth: Int) -> (String, Int) {
         var i = start
         guard i < c.count else { return ("void", i) }
+        guard depth < maxRecursionDepth else { return ("void", c.count) }
 
         // 限定符前缀
         var constPrefix = ""
@@ -61,18 +68,18 @@ public enum ObjCTypeDecoder {
             if i + 1 < c.count, c[i + 1] == "?" { return ("id /* block */", i + 2) }
             return ("id", i + 1)
         case "^":
-            let (inner, next) = decode(c, i + 1)
+            let (inner, next) = decode(c, i + 1, depth: depth + 1)
             return (inner + " *", next)
         case "{", "(":
             let open = c[i], close: Character = (open == "{") ? "}" : ")"
-            var depth = 0
+            var braceDepth = 0
             var j = i
             var name = ""
             var readingName = true
             while j < c.count {
-                if c[j] == open { depth += 1; if depth == 1 { j += 1; continue } }
-                if c[j] == close { depth -= 1; if depth == 0 { j += 1; break } }
-                if depth == 1 {
+                if c[j] == open { braceDepth += 1; if braceDepth == 1 { j += 1; continue } }
+                if c[j] == close { braceDepth -= 1; if braceDepth == 0 { j += 1; break } }
+                if braceDepth == 1 {
                     if c[j] == "=" { readingName = false }
                     else if readingName { name.append(c[j]) }
                 }
@@ -85,7 +92,7 @@ public enum ObjCTypeDecoder {
             var j = i + 1
             var count = ""
             while j < c.count, c[j].isNumber { count.append(c[j]); j += 1 }
-            let (inner, next) = decode(c, j)
+            let (inner, next) = decode(c, j, depth: depth + 1)
             j = next
             if j < c.count, c[j] == "]" { j += 1 }
             return ("\(inner)[\(count)]", j)
@@ -181,7 +188,7 @@ public enum ObjCRuntime {
         _ b: [UInt8], at listOffset: Int, le: Bool, isClassMethod: Bool,
         stringAtField: (Int) -> String?
     ) -> [ObjCMethod] {
-        guard listOffset + 8 <= b.count else { return [] }
+        guard listOffset >= 0, listOffset <= b.count - 8 else { return [] }
         let entsize = Int(MachOInspector.readU32(b, listOffset, le) & 0x0000_FFFF)
         let count = Int(MachOInspector.readU32(b, listOffset + 4, le))
         let isRelative = isRelativeMethodList(b, at: listOffset, le: le)
@@ -190,13 +197,15 @@ public enum ObjCRuntime {
         var methods: [ObjCMethod] = []
         var p = listOffset + 8
         for _ in 0..<count {
-            guard p + 24 <= b.count else { break }
+            guard p >= 0, p <= b.count - 24 else { break }
             let sel = stringAtField(p) ?? ""
             let types = stringAtField(p + 8) ?? ""
             if !sel.isEmpty {
                 methods.append(ObjCMethod(selector: sel, typeEncoding: types, isClassMethod: isClassMethod))
             }
-            p += entsize
+            let (nextP, overflow) = p.addingReportingOverflow(entsize)
+            guard !overflow else { break }
+            p = nextP
         }
         return methods
     }
@@ -209,7 +218,7 @@ public enum ObjCRuntime {
         cStringAt: (Int) -> String?,
         pointerStringAt: (Int) -> String?
     ) -> (methods: [ObjCMethod], skipped: Int) {
-        guard listOffset + 8 <= b.count else { return ([], 1) }
+        guard listOffset >= 0, listOffset <= b.count - 8 else { return ([], 1) }
         let flags = MachOInspector.readU32(b, listOffset, le)
         let entsize = Int(flags & 0x0000_FFFF)
         let count = Int(MachOInspector.readU32(b, listOffset + 4, le))
@@ -220,7 +229,7 @@ public enum ObjCRuntime {
         var skipped = 0
         var p = listOffset + 8
         for _ in 0..<count {
-            guard p + 12 <= b.count else { skipped += 1; break }
+            guard p >= 0, p <= b.count - 12 else { skipped += 1; break }
             let nameRel = Int32(bitPattern: MachOInspector.readU32(b, p, le))
             let typesRel = Int32(bitPattern: MachOInspector.readU32(b, p + 4, le))
             let sel: String
@@ -240,7 +249,9 @@ public enum ObjCRuntime {
             } else {
                 methods.append(ObjCMethod(selector: sel, typeEncoding: types, isClassMethod: isClassMethod))
             }
-            p += entsize
+            let (nextP, overflow) = p.addingReportingOverflow(entsize)
+            guard !overflow else { break }
+            p = nextP
         }
         return (methods, skipped)
     }
@@ -307,31 +318,47 @@ struct NativeObjCParser {
     }
 
     func fileOffset(forVMAddr vmaddr: UInt64) -> Int? {
-        guard vmaddr != 0 else { return nil }
+        guard vmaddr != 0, sliceOffset >= 0 else { return nil }
         for seg in segments where seg.filesize > 0 {
-            if vmaddr >= seg.vmaddr, vmaddr < seg.vmaddr + seg.filesize {
-                return sliceOffset + Int(seg.fileoff + (vmaddr - seg.vmaddr))
-            }
+            guard vmaddr >= seg.vmaddr else { continue }
+            let delta = vmaddr - seg.vmaddr
+            guard delta < seg.filesize else { continue }
+            let (relOff, relOverflow) = seg.fileoff.addingReportingOverflow(delta)
+            guard !relOverflow, let relInt = Int(exactly: relOff) else { continue }
+            let (absOff, absOverflow) = sliceOffset.addingReportingOverflow(relInt)
+            guard !absOverflow, absOff >= 0, absOff < b.count else { continue }
+            return absOff
         }
         return nil
     }
 
     func vmAddress(ofFileOffset absolute: Int) -> UInt64? {
-        guard absolute >= sliceOffset else { return nil }
-        let rel = UInt64(absolute - sliceOffset)
+        guard absolute >= sliceOffset, let rel = UInt64(exactly: absolute - sliceOffset) else { return nil }
         for seg in segments where seg.filesize > 0 {
-            if rel >= seg.fileoff, rel < seg.fileoff &+ seg.filesize {
-                return seg.vmaddr &+ (rel &- seg.fileoff)
-            }
+            guard rel >= seg.fileoff else { continue }
+            let delta = rel - seg.fileoff
+            guard delta < seg.filesize else { continue }
+            let (vm, overflow) = seg.vmaddr.addingReportingOverflow(delta)
+            guard !overflow else { continue }
+            return vm
         }
         return nil
     }
 
     func fileOffset(relativeTo field: Int, delta: Int32) -> Int? {
         guard let vm = vmAddress(ofFileOffset: field) else { return nil }
-        let target = Int64(bitPattern: vm) + Int64(delta)
+        let target: UInt64
+        if delta >= 0 {
+            let (sum, overflow) = vm.addingReportingOverflow(UInt64(delta))
+            guard !overflow else { return nil }
+            target = sum
+        } else {
+            let magnitude = Int64(delta).magnitude
+            guard vm >= magnitude else { return nil }
+            target = vm - magnitude
+        }
         guard target > 0 else { return nil }
-        return fileOffset(forVMAddr: UInt64(bitPattern: target))
+        return fileOffset(forVMAddr: target)
     }
 
     func resolvePointer(atFileOffset off: Int) -> ResolvedPointer {
@@ -341,7 +368,7 @@ struct NativeObjCParser {
             case let .bind(name): return .bind(name)
             }
         }
-        guard off + 8 <= b.count else { return .unreadable }
+        guard off >= 0, off <= b.count - 8 else { return .unreadable }
         let raw = MachOInspector.readU64(b, off, le)
         if raw == 0 { return .address(0) }
         if fixups?.usesChains == true {
@@ -395,9 +422,10 @@ struct NativeObjCParser {
                 skipReasons: [L("classdump.skip.noClassList")]
             )
         }
-        let base = sliceOffset + Int(listSect.offset)
-        let n = Int(listSect.size / 8)
-        guard n > 0, n < 200_000 else {
+        let (base, baseOverflow) = sliceOffset.addingReportingOverflow(Int(listSect.offset))
+        guard !baseOverflow, base >= 0, base <= b.count,
+              let n = Int(exactly: listSect.size / 8),
+              n > 0, n < 200_000 else {
             return NativeObjCParseResult(
                 classes: [],
                 skippedCount: 0,
@@ -420,8 +448,10 @@ struct NativeObjCParser {
             ))
         }
         for i in 0..<n {
-            let p = base + i * 8
-            guard p + 8 <= b.count else { break }
+            let (step, stepOverflow) = i.multipliedReportingOverflow(by: 8)
+            guard !stepOverflow else { break }
+            let (p, pOverflow) = base.addingReportingOverflow(step)
+            guard !pOverflow, p >= 0, p <= b.count - 8 else { break }
             guard let classVM = pointerVM(atFileOffset: p) else {
                 skippedCount += 1
                 skipReasons.append(L("classdump.skip.unresolvableClassPointer"))
@@ -444,14 +474,14 @@ struct NativeObjCParser {
     }
 
     private func classRO(ofClassVM classVM: UInt64) -> Int? {
-        guard let classOff = fileOffset(forVMAddr: classVM), classOff + 40 <= b.count else { return nil }
+        guard let classOff = fileOffset(forVMAddr: classVM), classOff >= 0, classOff <= b.count - 40 else { return nil }
         guard let dataVM = pointerVM(atFileOffset: classOff + 32) else { return nil }
         return fileOffset(forVMAddr: dataVM & ~UInt64(0x7))
     }
 
     private func parseClass(atVMAddr classVM: UInt64) -> (value: ObjCClass, skippedCount: Int, skipReasons: [String])? {
-        guard let classOff = fileOffset(forVMAddr: classVM), classOff + 40 <= b.count else { return nil }
-        guard let roOff = classRO(ofClassVM: classVM), roOff + 72 <= b.count else { return nil }
+        guard let classOff = fileOffset(forVMAddr: classVM), classOff >= 0, classOff <= b.count - 40 else { return nil }
+        guard let roOff = classRO(ofClassVM: classVM), roOff >= 0, roOff <= b.count - 72 else { return nil }
         guard let nameVM = pointerVM(atFileOffset: roOff + 24),
               let name = cString(atVMAddr: nameVM), !name.isEmpty else { return nil }
 
@@ -459,7 +489,7 @@ struct NativeObjCParser {
         if let symbol = bindSymbol(atFileOffset: classOff + 8) {
             superName = Self.objcClassName(fromBind: symbol)
         } else if let superVM = pointerVM(atFileOffset: classOff + 8),
-                  let sOff = classRO(ofClassVM: superVM), sOff + 32 <= b.count,
+                  let sOff = classRO(ofClassVM: superVM), sOff >= 0, sOff <= b.count - 32,
                   let superNameVM = pointerVM(atFileOffset: sOff + 24) {
             superName = cString(atVMAddr: superNameVM)
         }
@@ -472,7 +502,7 @@ struct NativeObjCParser {
         // 元类的方法即类方法
         var classMethods = (methods: [ObjCMethod](), skippedCount: 0, reason: String?.none)
         if let isaVM = pointerVM(atFileOffset: classOff),
-           let metaRO = classRO(ofClassVM: isaVM), metaRO + 40 <= b.count {
+           let metaRO = classRO(ofClassVM: isaVM), metaRO >= 0, metaRO <= b.count - 40 {
             classMethods = methods(atFileOffset: metaRO + 32, isClass: true)
         }
 
@@ -488,7 +518,7 @@ struct NativeObjCParser {
 
     private func methods(atFileOffset pointerField: Int, isClass: Bool) -> (methods: [ObjCMethod], skippedCount: Int, reason: String?) {
         guard let listVM = pointerVM(atFileOffset: pointerField) else { return ([], 0, nil) }
-        guard let off = fileOffset(forVMAddr: listVM), off + 8 <= b.count else {
+        guard let off = fileOffset(forVMAddr: listVM), off >= 0, off <= b.count - 8 else {
             return ([], 1, L("classdump.skip.unresolvableMethodListPointer"))
         }
         let count = Int(MachOInspector.readU32(b, off + 4, le))
@@ -516,55 +546,61 @@ struct NativeObjCParser {
 
     private func parseIvars(atFileOffset pointerField: Int) -> [(type: String, name: String)] {
         guard let listVM = pointerVM(atFileOffset: pointerField),
-              let off = fileOffset(forVMAddr: listVM), off + 8 <= b.count else { return [] }
+              let off = fileOffset(forVMAddr: listVM), off >= 0, off <= b.count - 8 else { return [] }
         let entsize = Int(MachOInspector.readU32(b, off, le) & 0x0000_FFFF)
         let count = Int(MachOInspector.readU32(b, off + 4, le))
         guard entsize >= 32, count > 0, count < 100_000 else { return [] }
         var result: [(String, String)] = []
         var p = off + 8
         for _ in 0..<count {
-            guard p + 32 <= b.count else { break }
+            guard p >= 0, p <= b.count - 32 else { break }
             let name = pointerVM(atFileOffset: p + 8).flatMap { cString(atVMAddr: $0) } ?? ""
             let enc = pointerVM(atFileOffset: p + 16).flatMap { cString(atVMAddr: $0) } ?? "@"
             let type = ObjCTypeDecoder.types(from: enc).first ?? "id"
             if !name.isEmpty { result.append((type, name)) }
-            p += entsize
+            let (nextP, overflow) = p.addingReportingOverflow(entsize)
+            guard !overflow else { break }
+            p = nextP
         }
         return result
     }
 
     private func parseProperties(atFileOffset pointerField: Int) -> [ObjCProperty] {
         guard let listVM = pointerVM(atFileOffset: pointerField),
-              let off = fileOffset(forVMAddr: listVM), off + 8 <= b.count else { return [] }
+              let off = fileOffset(forVMAddr: listVM), off >= 0, off <= b.count - 8 else { return [] }
         let entsize = Int(MachOInspector.readU32(b, off, le) & 0x0000_FFFF)
         let count = Int(MachOInspector.readU32(b, off + 4, le))
         guard entsize >= 16, count > 0, count < 100_000 else { return [] }
         var result: [ObjCProperty] = []
         var p = off + 8
         for _ in 0..<count {
-            guard p + 16 <= b.count else { break }
+            guard p >= 0, p <= b.count - 16 else { break }
             let name = pointerVM(atFileOffset: p).flatMap { cString(atVMAddr: $0) } ?? ""
             let attributes = pointerVM(atFileOffset: p + 8).flatMap { cString(atVMAddr: $0) } ?? ""
             if !name.isEmpty {
                 result.append(ObjCProperty(name: name, attributes: attributes))
             }
-            p += entsize
+            let (nextP, overflow) = p.addingReportingOverflow(entsize)
+            guard !overflow else { break }
+            p = nextP
         }
         return result
     }
 
     private func parseProtocols(atFileOffset pointerField: Int) -> [String] {
         guard let listVM = pointerVM(atFileOffset: pointerField),
-              let off = fileOffset(forVMAddr: listVM), off + 8 <= b.count else { return [] }
-        let count = Int(MachOInspector.readU64(b, off, le))
-        guard count > 0, count < 100_000 else { return [] }
+              let off = fileOffset(forVMAddr: listVM), off >= 0, off <= b.count - 8 else { return [] }
+        guard let count = Int(exactly: MachOInspector.readU64(b, off, le)),
+              count > 0, count < 100_000 else { return [] }
         var result: [String] = []
         for index in 0..<count {
-            let entry = off + 8 + index * 8
-            guard entry + 8 <= b.count else { break }
+            let (delta, mulOverflow) = index.multipliedReportingOverflow(by: 8)
+            guard !mulOverflow else { break }
+            let (entry, addOverflow) = (off + 8).addingReportingOverflow(delta)
+            guard !addOverflow, entry >= 0, entry <= b.count - 8 else { break }
             guard let protocolVM = pointerVM(atFileOffset: entry),
                   let protocolOff = fileOffset(forVMAddr: protocolVM),
-                  protocolOff + 16 <= b.count,
+                  protocolOff >= 0, protocolOff <= b.count - 16,
                   let nameVM = pointerVM(atFileOffset: protocolOff + 8),
                   let name = cString(atVMAddr: nameVM), !name.isEmpty else { continue }
             result.append(name)
@@ -831,19 +867,50 @@ public enum ClassDumpService {
         return (url, nil)
     }
 
+    private static func isMacOSAppBundle(_ app: URL) -> Bool {
+        FileManager.default.fileExists(atPath: app.appendingPathComponent("Contents/Info.plist").path)
+            || FileSystemHelper.isDirectory(app.appendingPathComponent("Contents/MacOS"))
+    }
+
     static func mainExecutable(ofApp app: URL) throws -> URL {
         let plist = (try? IpaService.infoPlist(appBundle: app)) ?? [:]
         let exec = (plist["CFBundleExecutable"] as? String) ?? app.deletingPathExtension().lastPathComponent
-        let url = app.appendingPathComponent(exec)
-        guard MachOIdentifier.isMachO(fileAt: url) else { throw ClassDumpError.notMachO }
-        return url
+        let macOSCandidate = app.appendingPathComponent("Contents/MacOS", isDirectory: true)
+            .appendingPathComponent(exec)
+        let flatCandidate = app.appendingPathComponent(exec)
+        let candidates = isMacOSAppBundle(app)
+            ? [macOSCandidate, flatCandidate]
+            : [flatCandidate, macOSCandidate]
+        for candidate in candidates {
+            let resolved = candidate.resolvingSymlinksInPath()
+            if MachOIdentifier.isMachO(fileAt: resolved) {
+                return candidate
+            }
+        }
+        throw ClassDumpError.notMachO
     }
 
     static func preferredProcessBinary(ofApp app: URL) throws -> URL {
         let main = try mainExecutable(ofApp: app)
-        let frameworks = app.appendingPathComponent("Frameworks", isDirectory: true)
-        let frameworkMachOs = FileSystemHelper.allFiles(in: frameworks) {
-            MachOIdentifier.isMachO(fileAt: $0)
+        let frameworkDirs = isMacOSAppBundle(app)
+            ? [
+                app.appendingPathComponent("Contents/Frameworks", isDirectory: true),
+                app.appendingPathComponent("Frameworks", isDirectory: true)
+            ]
+            : [
+                app.appendingPathComponent("Frameworks", isDirectory: true),
+                app.appendingPathComponent("Contents/Frameworks", isDirectory: true)
+            ]
+        var seen = Set<String>([main.resolvingSymlinksInPath().standardizedFileURL.path])
+        var frameworkMachOs: [URL] = []
+        for frameworks in frameworkDirs where FileSystemHelper.isDirectory(frameworks) {
+            for file in FileSystemHelper.allFiles(in: frameworks, where: { MachOIdentifier.isMachO(fileAt: $0) }) {
+                let isSymlink = (try? file.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+                if isSymlink { continue }
+                let canonical = file.resolvingSymlinksInPath().standardizedFileURL.path
+                guard seen.insert(canonical).inserted else { continue }
+                frameworkMachOs.append(file)
+            }
         }
         return ([main] + frameworkMachOs).max { left, right in
             let leftSize = logicalFileSize(at: left)

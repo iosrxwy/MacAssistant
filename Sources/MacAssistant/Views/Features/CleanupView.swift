@@ -2431,6 +2431,7 @@ private final class CleanupViewModel: ObservableObject {
         let selectedIDs = session.selectedIDs
         let policy = self.activePolicy
         let minimumLogAgeDays = preferences.minimumAgeDays
+        let ignoredTargetIDs = preferences.ignoredTargetIDs
 
         operation = Task { [weak self] in
             let summary = await Self.executeOffMain(
@@ -2439,6 +2440,7 @@ private final class CleanupViewModel: ObservableObject {
                 policy: policy,
                 allowPermanentTrash: allowPermanentTrash,
                 minimumLogAgeDays: minimumLogAgeDays,
+                ignoredTargetIDs: ignoredTargetIDs,
                 onProgress: Self.progressUpdater(verb: "处理")
             )
             guard let self else { return }
@@ -2626,6 +2628,7 @@ private final class CleanupViewModel: ObservableObject {
         policy: CleanupPathPolicy,
         allowPermanentTrash: Bool,
         minimumLogAgeDays: Int,
+        ignoredTargetIDs: Set<String>,
         onProgress: @escaping @Sendable (CleanupProgress) -> Void
     ) async -> CleanupExecutionSummary {
         let worker = Task.detached(priority: .userInitiated) {
@@ -2635,6 +2638,7 @@ private final class CleanupViewModel: ObservableObject {
                 policy: policy,
                 allowPermanentTrash: allowPermanentTrash,
                 minimumLogAgeDays: minimumLogAgeDays,
+                ignoredTargetIDs: ignoredTargetIDs,
                 cancellation: { Task.isCancelled },
                 progress: onProgress
             )

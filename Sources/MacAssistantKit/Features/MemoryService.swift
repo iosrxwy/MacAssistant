@@ -448,8 +448,59 @@ public enum MemoryService {
 
     public static let protectedProcessNames: Set<String> = [
         "kernel_task", "launchd", "WindowServer", "loginwindow",
-        "opendirectoryd", "securityd", "taskgated", "runningboardd"
+        "opendirectoryd", "securityd", "taskgated", "runningboardd",
+        "cfprefsd", "lsd", "distnoted", "secd",
+        "Dock", "Finder", "WindowManager", "SystemUIServer",
+        "ControlCenter", "pboard", "UserEventAgent"
     ]
+
+    private struct FrozenProcessRecord: Hashable {
+        let pid: Int32
+        let startTime: Date?
+        let executablePath: String
+    }
+
+    private static let frozenLedgerLock = NSLock()
+    private static var frozenLedger: [Int32: FrozenProcessRecord] = [:]
+
+    /// 供测试检查当前已记录的冻结进程 PID。
+    static var frozenProcessIDs: Set<Int32> {
+        frozenLedgerLock.lock()
+        defer { frozenLedgerLock.unlock() }
+        return Set(frozenLedger.keys)
+    }
+
+    /// 恢复本服务冻结过的所有仍在运行且身份一致的进程，供退出钩子或调用方清理。
+    public static func resumeAllFrozen() {
+        frozenLedgerLock.lock()
+        let records = Array(frozenLedger.values)
+        frozenLedger.removeAll()
+        frozenLedgerLock.unlock()
+
+        for record in records {
+            guard let liveInfo = processBSDInfo(pid: record.pid) else { continue }
+            guard isStoppedBSDStatus(liveInfo.pbi_status) else { continue }
+            let liveStart = startDate(liveInfo)
+            if let expectedStart = record.startTime {
+                guard let liveStart, abs(liveStart.timeIntervalSince(expectedStart)) <= 0.001 else {
+                    continue
+                }
+            }
+            if !record.executablePath.isEmpty {
+                let livePath = processExecutablePath(pid: record.pid)
+                let liveShort = shortName(liveInfo)
+                guard matchesExecutable(
+                    expectedPath: record.executablePath,
+                    expectedName: ProcessDisplayNameResolver.executableName(record.executablePath),
+                    livePath: livePath,
+                    liveShortName: liveShort
+                ) else {
+                    continue
+                }
+            }
+            _ = Darwin.kill(record.pid, SIGCONT)
+        }
+    }
 
     public static func snapshot() throws -> MemorySnapshot {
         guard let parsed = hostVMStatistics() else {
@@ -475,13 +526,15 @@ public enum MemoryService {
     /// `host_statistics64` 直读，键名与 `vm_stat` 一致，给 `usedBytes` 复用。
     /// 仪表盘启动绝不能再走 `Shell.run`：`waitUntilExit` 会在主线程重入 runloop。
     public static func hostVMStatistics() -> (pageSize: UInt64, pages: [String: UInt64])? {
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
         var info = vm_statistics64()
         var count = mach_msg_type_number_t(
             MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride
         )
         let kr = withUnsafeMutablePointer(to: &info) { pointer in
             pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, rebound, &count)
+                host_statistics64(host, HOST_VM_INFO64, rebound, &count)
             }
         }
         guard kr == KERN_SUCCESS else { return nil }
@@ -547,7 +600,10 @@ public enum MemoryService {
             guard shouldListProcess(memoryBytes: memory, isStopped: stopped) else { continue }
             let executableName = ProcessDisplayNameResolver.executableName(executable)
             let wantsTitle = ProcessArguments.shouldReadCommandTitle(executablePath: executable, shortName: short)
-            let wantsAttribution = ProcessAttributionResolver.requiresArguments(executableName: executableName)
+            let wantsAttribution = ProcessAttributionResolver.requiresArguments(
+                executablePath: executable,
+                executableName: executableName
+            )
             let arguments = (wantsTitle || wantsAttribution) ? ProcessArguments.read(pid: pid) : nil
             let attribution = ProcessAttributionResolver.resolve(
                 executablePath: executable,
@@ -578,9 +634,176 @@ public enum MemoryService {
 
     /// 采样约 3 秒调用栈。需要管理员的 spindump 不在这里。
     public static func sample(pid: Int32, processName: String, seconds: Int = 3) throws -> ProcessSampleResult {
+        try runSample(pid: pid, processName: processName, seconds: seconds, holder: nil)
+    }
+
+    /// 异步采样并在 Swift Task 取消时主动终止 `/usr/bin/sample` 子进程。
+    public static func sampleAsync(
+        pid: Int32,
+        processName: String,
+        seconds: Int = 3
+    ) async throws -> ProcessSampleResult {
+        try Task.checkCancellation()
+        let holder = SampleProcessHolder()
+        return try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) {
+                try runSample(pid: pid, processName: processName, seconds: seconds, holder: holder)
+            }.value
+        } onCancel: {
+            holder.cancel()
+        }
+    }
+
+    private final class SampleProcessHolder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var cancelled = false
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func register(_ process: Process) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if cancelled { return false }
+            self.process = process
+            return true
+        }
+
+        func clear() {
+            lock.lock()
+            process = nil
+            lock.unlock()
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let running = process
+            lock.unlock()
+            guard let running, running.isRunning else { return }
+            running.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let pid = (self.process === running && running.isRunning) ? running.processIdentifier : 0
+                self.lock.unlock()
+                if pid > 1 {
+                    _ = Darwin.kill(pid, SIGKILL)
+                }
+            }
+        }
+    }
+
+    private final class DataBox: @unchecked Sendable {
+        var data = Data()
+    }
+
+    private static func runSample(
+        pid: Int32,
+        processName: String,
+        seconds: Int,
+        holder: SampleProcessHolder?
+    ) throws -> ProcessSampleResult {
         try validatePID(pid, processName: processName)
         guard (1...10).contains(seconds) else { throw MemoryServiceError.invalidPID }
-        let result = try Shell.run("/usr/bin/sample", [String(pid), String(seconds)])
+        guard let info = processBSDInfo(pid: pid) else {
+            if errno == EPERM { throw MemoryServiceError.permissionDenied }
+            throw MemoryServiceError.processNotFound
+        }
+        guard !isStoppedBSDStatus(info.pbi_status) else {
+            throw MemoryServiceError.commandFailed("\(processName) (SSTOP)")
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
+        process.arguments = [String(pid), String(seconds)]
+        process.environment = Shell.sanitizedEnvironment()
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exited.signal()
+        }
+
+        if let holder, !holder.register(process) {
+            try? stdoutPipe.fileHandleForReading.close()
+            try? stdoutPipe.fileHandleForWriting.close()
+            try? stderrPipe.fileHandleForReading.close()
+            try? stderrPipe.fileHandleForWriting.close()
+            throw CancellationError()
+        }
+
+        do {
+            try process.run()
+        } catch {
+            holder?.clear()
+            try? stdoutPipe.fileHandleForReading.close()
+            try? stdoutPipe.fileHandleForWriting.close()
+            try? stderrPipe.fileHandleForReading.close()
+            try? stderrPipe.fileHandleForWriting.close()
+            throw MemoryServiceError.commandFailed(error.localizedDescription)
+        }
+        if holder?.isCancelled == true {
+            holder?.cancel()
+        }
+
+        let stdoutBox = DataBox()
+        let stderrBox = DataBox()
+        let group = DispatchGroup()
+        let ioQueue = DispatchQueue(label: "memory.sample.io", attributes: .concurrent)
+
+        group.enter()
+        ioQueue.async {
+            defer {
+                try? stdoutPipe.fileHandleForReading.close()
+                group.leave()
+            }
+            stdoutBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        }
+        group.enter()
+        ioQueue.async {
+            defer {
+                try? stderrPipe.fileHandleForReading.close()
+                group.leave()
+            }
+            stderrBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        }
+
+        let timeout = TimeInterval(seconds) + 12.0
+        let waitResult = exited.wait(timeout: .now() + timeout)
+        if waitResult == .timedOut {
+            if process.isRunning {
+                process.terminate()
+                if exited.wait(timeout: .now() + 0.5) == .timedOut, process.isRunning {
+                    let childPID = process.processIdentifier
+                    if childPID > 1 {
+                        _ = Darwin.kill(childPID, SIGKILL)
+                    }
+                }
+            }
+            process.waitUntilExit()
+            holder?.clear()
+            group.wait()
+            if holder?.isCancelled == true { throw CancellationError() }
+            throw MemoryServiceError.commandFailed("sample timed out")
+        }
+
+        process.waitUntilExit()
+        holder?.clear()
+        group.wait()
+        if holder?.isCancelled == true { throw CancellationError() }
+
+        let stdout = String(decoding: stdoutBox.data, as: UTF8.self)
+        let stderr = String(decoding: stderrBox.data, as: UTF8.self)
+        let result = CommandResult(exitCode: process.terminationStatus, stdout: stdout, stderr: stderr)
         guard result.succeeded else { throw MemoryServiceError.commandFailed(result.combinedOutput) }
         let text = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw MemoryServiceError.commandFailed(result.stderr) }
@@ -709,6 +932,7 @@ public enum MemoryService {
         guard pid > 0 else { return nil }
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        errno = 0
         let written = withUnsafeMutablePointer(to: &info) { pointer in
             proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, pointer, size)
         }
@@ -720,18 +944,25 @@ public enum MemoryService {
         processBSDInfo(pid: pid)?.pbi_status
     }
 
-    private static func listProcessIDs() throws -> [Int32] {
+    static func listProcessIDs() throws -> [Int32] {
+        // proc_listallpids 返回的是 PID 数量（不是字节数），第二参数才传入字节容量。
         let needed = proc_listallpids(nil, 0)
         if needed < 0 { throw MemoryServiceError.commandFailed("proc_listallpids") }
         guard needed > 0 else { return [] }
         let stride = MemoryLayout<pid_t>.stride
-        let count = Int(needed) / stride + 64
-        var buffer = [pid_t](repeating: 0, count: count)
-        let written = proc_listallpids(&buffer, Int32(buffer.count * stride))
-        if written < 0 { throw MemoryServiceError.commandFailed("proc_listallpids") }
-        guard written > 0 else { return [] }
-        let filled = min(buffer.count, Int(written) / stride)
-        return buffer.prefix(filled).filter { $0 > 1 }
+        var count = Int(needed) + 64
+        for attempt in 0..<2 {
+            var buffer = [pid_t](repeating: 0, count: count)
+            let written = proc_listallpids(&buffer, Int32(clamping: buffer.count * stride))
+            if written < 0 { throw MemoryServiceError.commandFailed("proc_listallpids") }
+            guard written > 0 else { return [] }
+            let filled = min(buffer.count, Int(written))
+            if filled < buffer.count || attempt == 1 {
+                return buffer.prefix(filled).filter { $0 > 1 }
+            }
+            count = max(buffer.count * 2, buffer.count + 256)
+        }
+        return []
     }
 
     private static func shortName(_ info: proc_bsdinfo) -> String {
@@ -829,10 +1060,15 @@ public enum MemoryService {
     ) -> [ProcessMemoryInfo] {
         guard let bundle = process.applicationBundlePath else { return [process] }
         let byPID = Dictionary(processes.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        let mainByBundle = ProcessLineage.mainProcessesByBundle(processes)
         let group = processes.filter { item in
             if item.applicationBundlePath == bundle { return true }
             guard item.applicationBundlePath == nil else { return false }
-            let owningApp = ProcessLineage.owningApplication(for: item, byPID: byPID, allProcesses: processes)
+            let owningApp = ProcessLineage.owningApplication(
+                for: item,
+                byPID: byPID,
+                mainByBundle: mainByBundle
+            )
             return owningApp?.applicationBundlePath == bundle
         }
         return group.isEmpty ? [process] : group
@@ -911,9 +1147,83 @@ public enum MemoryService {
         return [signal.rawValue]
     }
 
+    static func matchesProcessIdentity(
+        target: ProcessMemoryInfo,
+        liveStartTime: Date?,
+        liveExecutablePath: String?,
+        liveShortName: String
+    ) -> Bool {
+        if let expectedStart = target.startTime {
+            guard let liveStartTime,
+                  abs(liveStartTime.timeIntervalSince(expectedStart)) <= 0.001
+            else {
+                return false
+            }
+        }
+        return matchesExecutable(
+            expectedPath: target.executablePath,
+            expectedName: target.name,
+            livePath: liveExecutablePath,
+            liveShortName: liveShortName
+        )
+    }
+
+    private static func matchesExecutable(
+        expectedPath: String,
+        expectedName: String,
+        livePath: String?,
+        liveShortName: String
+    ) -> Bool {
+        guard !expectedPath.isEmpty else { return true }
+        if let livePath, !livePath.isEmpty {
+            if expectedPath.hasPrefix("/") {
+                if livePath == expectedPath { return true }
+                let resolvedLive = URL(fileURLWithPath: livePath).resolvingSymlinksInPath().path
+                let resolvedExpected = URL(fileURLWithPath: expectedPath).resolvingSymlinksInPath().path
+                return resolvedLive == resolvedExpected
+            }
+            let liveName = ProcessDisplayNameResolver.executableName(livePath)
+            return liveName == expectedName || liveShortName == expectedPath
+        }
+        if !liveShortName.isEmpty {
+            return expectedName == liveShortName || expectedName.hasPrefix(liveShortName)
+        }
+        return true
+    }
+
     public static func send(_ signal: ProcessSignal, to process: ProcessMemoryInfo) throws {
         try validatePID(process.pid, processName: process.name)
-        let stopped = signal == .terminate && processIsStopped(pid: process.pid)
+        guard let liveInfo = processBSDInfo(pid: process.pid) else {
+            let lookupErrno = errno
+            if signal != .suspend {
+                frozenLedgerLock.lock()
+                frozenLedger.removeValue(forKey: process.pid)
+                frozenLedgerLock.unlock()
+            }
+            if lookupErrno == EPERM { throw MemoryServiceError.permissionDenied }
+            throw MemoryServiceError.processNotFound
+        }
+        let liveShort = shortName(liveInfo)
+        if protectedProcessNames.contains(liveShort) {
+            throw MemoryServiceError.protectedProcess(liveShort)
+        }
+        let livePath = processExecutablePath(pid: process.pid)
+        let liveStart = startDate(liveInfo)
+        guard matchesProcessIdentity(
+            target: process,
+            liveStartTime: liveStart,
+            liveExecutablePath: livePath,
+            liveShortName: liveShort
+        ) else {
+            if signal != .suspend {
+                frozenLedgerLock.lock()
+                frozenLedger.removeValue(forKey: process.pid)
+                frozenLedgerLock.unlock()
+            }
+            throw MemoryServiceError.processNotFound
+        }
+
+        let stopped = signal == .terminate && isStoppedBSDStatus(liveInfo.pbi_status)
         for code in signalCodes(signal, isStopped: stopped) {
             guard Darwin.kill(process.pid, code) == 0 else {
                 switch errno {
@@ -923,6 +1233,19 @@ public enum MemoryService {
                 }
             }
         }
+
+        frozenLedgerLock.lock()
+        if signal == .suspend {
+            let recordedPath = (livePath?.isEmpty == false) ? livePath! : process.executablePath
+            frozenLedger[process.pid] = FrozenProcessRecord(
+                pid: process.pid,
+                startTime: liveStart ?? process.startTime,
+                executablePath: recordedPath
+            )
+        } else {
+            frozenLedger.removeValue(forKey: process.pid)
+        }
+        frozenLedgerLock.unlock()
     }
 
     public static func send(_ signal: ProcessSignal, to processes: [ProcessMemoryInfo]) -> ProcessSignalBatch {

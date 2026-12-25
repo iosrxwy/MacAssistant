@@ -241,6 +241,12 @@ enum DevelopmentCertificateStore {
         certURL: URL,
         certificate: AppleDeveloperServices.RemoteCertificate
     ) {
+        try? FileManager.default.createDirectory(
+            at: root,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
         let dir = directory(teamID: teamID)
         try? FileManager.default.createDirectory(
             at: dir,
@@ -250,12 +256,12 @@ enum DevelopmentCertificateStore {
         try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         let storedKey = dir.appendingPathComponent("key.pem")
         let storedCert = dir.appendingPathComponent("dev.cer")
-        try? FileManager.default.removeItem(at: storedKey)
-        try? FileManager.default.removeItem(at: storedCert)
-        try? FileManager.default.copyItem(at: keyURL, to: storedKey)
-        try? FileManager.default.copyItem(at: certURL, to: storedCert)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storedKey.path)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storedCert.path)
+        if let keyData = try? Data(contentsOf: keyURL) {
+            try? SigningService.writeRestrictedFile(keyData, to: storedKey)
+        }
+        if let certData = try? Data(contentsOf: certURL) {
+            try? SigningService.writeRestrictedFile(certData, to: storedCert)
+        }
         let stored = StoredDevelopmentCertificate(
             teamID: teamID,
             certificateID: certificate.id,
@@ -268,8 +274,7 @@ enum DevelopmentCertificateStore {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(stored) else { return }
         let meta = dir.appendingPathComponent("meta.json")
-        try? data.write(to: meta, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: meta.path)
+        try? SigningService.writeRestrictedFile(data, to: meta)
     }
 }
 

@@ -218,6 +218,14 @@ public struct BatterySMCProbe: Sendable, Equatable {
         chieInhibited || ch0iInhibited
     }
 
+    public var isBCLMLimited: Bool {
+        hasBCLM && (bclmValue ?? 100) < 100
+    }
+
+    public var hasActiveHardwareLimit: Bool {
+        isChargeInhibited || isAdapterInhibited || isBCLMLimited
+    }
+
     public var canControlCharging: Bool {
         backend != .unsupported
     }

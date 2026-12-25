@@ -310,12 +310,25 @@ public struct CleanupValidatedPath: Equatable, Sendable {
     }
 }
 
+public struct CleanupChildSnapshot: Equatable, Hashable, Sendable {
+    public let canonicalURL: URL
+    public let identity: CleanupFileIdentity
+
+    public init(canonicalURL: URL, identity: CleanupFileIdentity) {
+        self.canonicalURL = canonicalURL
+        self.identity = identity
+    }
+}
+
 public struct CleanupScanItem: Identifiable, Equatable, Sendable {
     public let definition: CleanupTargetDefinition
     public let status: CleanupScanStatus
     public let validatedPaths: [CleanupValidatedPath]
     /// 扫描阶段顺手统计的顶层子项占用（规范路径 -> 字节），供展开详情和执行清理直接复用，免去二次全树遍历。
     public let childSizes: [String: Int64]
+    /// 针对 `.emptyTrashPermanently` 在扫描阶段记录的直接子项快照（规范路径 + dev/inode）。
+    /// 非 nil 时，执行永久清空只会删除匹配快照的条目，保护确认窗口期间新移入废纸篓的文件。
+    public let scannedChildSnapshots: [CleanupChildSnapshot]?
 
     public var id: String { definition.id }
 
@@ -323,12 +336,14 @@ public struct CleanupScanItem: Identifiable, Equatable, Sendable {
         definition: CleanupTargetDefinition,
         status: CleanupScanStatus,
         validatedPaths: [CleanupValidatedPath],
-        childSizes: [String: Int64] = [:]
+        childSizes: [String: Int64] = [:],
+        scannedChildSnapshots: [CleanupChildSnapshot]? = nil
     ) {
         self.definition = definition
         self.status = status
         self.validatedPaths = validatedPaths
         self.childSizes = childSizes
+        self.scannedChildSnapshots = scannedChildSnapshots
     }
 }
 

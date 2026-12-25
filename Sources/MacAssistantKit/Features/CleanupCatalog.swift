@@ -718,7 +718,6 @@ enum CleanupCatalog {
                 name: L("cleanup.xcode-swiftpm.name"),
                 detail: L("cleanup.xcode-swiftpm.detail"),
                 paths: [
-                    h("Library/org.swift.swiftpm"),
                     h("Library/Caches/org.swift.swiftpm"),
                     h("Library/Developer/Xcode/SourcePackages/artifacts")
                 ],
@@ -885,6 +884,7 @@ enum CleanupCatalog {
                 name: L("cleanup.maven.name"),
                 detail: "~/.m2/repository",
                 paths: [h(".m2/repository")],
+                risk: .caution,
                 category: .packageManager,
                 systemImage: "building.columns",
                 safety: packages
@@ -942,6 +942,7 @@ enum CleanupCatalog {
                 name: L("cleanup.flutter.name"),
                 detail: "~/.pub-cache",
                 paths: [h(".pub-cache")],
+                risk: .caution,
                 category: .packageManager,
                 systemImage: "bird",
                 safety: packages

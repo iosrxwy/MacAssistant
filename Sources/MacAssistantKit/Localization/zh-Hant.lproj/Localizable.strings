@@ -332,23 +332,6 @@
 "cleanup.trash.name" = "廢紙簍";
 "cleanup.trash.detail" = "清空後無法從廢紙簍恢復，需獨立二次確認";
 "cleanup.ios-backups.name" = "iOS 裝置備份";
-"cleanup.ios-backups.detail" = "~/Library/Application Support/MobileSync/Backup；訪達「系統資料」裡常見的大頭";
-"cleanup.ios-backup-item.name" = "裝置備份 · %@";
-"cleanup.device-firmware.name" = "裝置韌體更新包";
-"cleanup.device-firmware.detail" = "~/Library/iTunes 下的 Software Updates，可再下載";
-"cleanup.device-firmware-item.name" = "韌體 · %@";
-"cleanup.saved-application-state.name" = "已儲存的應用狀態";
-"cleanup.saved-application-state.detail" = "~/Library/Saved Application State；視窗位置，預設不選";
-"cleanup.mail-downloads.name" = "郵件附件下載";
-"cleanup.mail-downloads.detail" = "Mail 開啟過的附件副本，原件仍在郵件裡";
-"cleanup.ios-device-logs.name" = "iOS 裝置日誌";
-"cleanup.ios-device-logs.detail" = "~/Library/Developer/Xcode/iOS Device Logs";
-"cleanup.quicklook.name" = "快速檢視縮圖";
-"cleanup.quicklook.detail" = "Quick Look 縮圖快取，用時會重建";
-"cleanup.android-avd.name" = "Android 模擬器";
-"cleanup.android-avd.detail" = "~/.android/avd；模擬器磁碟，刪除會丟掉其中的應用";
-"cleanup.android-avd-item.name" = "模擬器 · %@";
-"cleanup.ios-backups.name" = "iOS 裝置備份";
 "cleanup.ios-backups.detail" = "~/Library/Application Support/MobileSync/Backup；訪達會算進系統資料";
 "cleanup.ios-backup-item.name" = "裝置備份 · %@";
 "cleanup.device-firmware.name" = "裝置韌體更新";
@@ -664,7 +647,6 @@
 "ipaflow.log.dylibReplaced" = "已移除舊 dylib 並替換為 %@";
 "ipaflow.log.resourceAdded" = "已加入資源 %@";
 "ipaflow.log.resourceReplaced" = "已替換資源 %@";
-"ipaflow.log.resourceReplaced" = "已替換資源 %@";
 "ipaflow.log.displayNameUpdated" = "已更新顯示名稱";
 "ipaflow.log.shortVersionUpdated" = "已更新版本號";
 "ipaflow.log.buildVersionUpdated" = "已更新 Build 號";
@@ -717,7 +699,6 @@
 "ipaflow.finding.resourceMissing" = "找不到資源：%@";
 "ipaflow.finding.resourceConflict" = "資源目標已存在：%@";
 "ipaflow.finding.resourceRemovedComponent" = "資源目標位於將被移除的元件內：%@";
-"ipaflow.finding.resourceReplace" = "資源將替換已有目標：%@";
 "ipaflow.finding.resourceReplace" = "資源將替換已有目標：%@";
 "ipaflow.finding.iconAssetCatalog" = "此 App 使用現代圖示 asset catalog；當前版本不會用不完整 plist 改寫偽報成功";
 "ipaflow.finding.iconUnsupported" = "只接受 PNG/ICNS 圖示資源：%@";
@@ -1821,3 +1802,8 @@
 "rightclick.tpl.dps" = "WPS 簡報";
 "rightclick.tpl.et" = "WPS 表格";
 "rightclick.tpl.wps" = "WPS 文字";
+
+/* 背景電池與能耗服務 */
+"battery.daemon.installPrompt" = "Mac 小助手需要安裝背景電池與能耗服務（僅首次授權一次，後續重啟與一般更新免輸密碼）。";
+"battery.daemon.uninstalled" = "已卸載背景電池服務並恢復正常充電。";
+"battery.daemon.uninstallFailed" = "卸載背景電池服務失敗，請重試。";

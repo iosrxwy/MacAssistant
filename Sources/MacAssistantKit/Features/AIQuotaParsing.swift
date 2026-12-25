@@ -204,6 +204,7 @@ public enum AIQuotaParsing {
               let payload = command["data"] as? [String: Any],
               let groups = payload["groups"] as? [[String: Any]] else { return nil }
         var windows: [AIQuotaWindow] = []
+        var seenIDs = Set<String>()
         for (groupIndex, group) in groups.prefix(4).enumerated() {
             let groupTitle = antigravityGroupName(group["name"])
             guard let rawBuckets = group["buckets"] as? [[String: Any]] else { continue }
@@ -226,7 +227,8 @@ public enum AIQuotaParsing {
                 } else {
                     continue
                 }
-                let id = shortToken(bucket["id"]) ?? "agy-\(groupIndex)-\(bucketIndex)"
+                let baseID = shortToken(bucket["id"]).map { "agy-\(groupIndex)-\($0)" } ?? "agy-\(groupIndex)-\(bucketIndex)"
+                let id = seenIDs.insert(baseID).inserted ? baseID : "\(baseID)-\(bucketIndex)"
                 windows.append(AIQuotaWindow(
                     id: id,
                     title: title,
@@ -340,17 +342,10 @@ public enum AIQuotaParsing {
 
     // MARK: - Numbers and dates
 
-    /// Claude / Codex 的百分比字段是 0...100，0.5 表示百分之 0.5。
+    /// Claude / Codex / Grok 的百分比字段是 0...100，0.5 表示百分之 0.5，1 表示 1%。
     private static func officialPercent(_ value: Any?) -> Double? {
         guard let number = number(value) else { return nil }
         return min(1, max(0, number / 100))
-    }
-
-    /// Cursor 有的接口用 0...1，有的用 0...100。
-    private static func cursorRatio(_ value: Any?) -> Double? {
-        guard let number = number(value) else { return nil }
-        if number > 1 { return min(1, number / 100) }
-        return min(1, max(0, number))
     }
 
     private static func number(_ value: Any?) -> Double? {
@@ -399,7 +394,7 @@ public enum AIQuotaParsing {
 
     private static func grokPercent(_ value: Any, depth: Int) -> (used: Double, reset: Date?)? {
         guard depth < 4, let dict = value as? [String: Any] else { return nil }
-        if let used = cursorRatio(dict["usagePercent"] ?? dict["usedPercent"] ?? dict["percentUsed"]) {
+        if let used = officialPercent(dict["usagePercent"] ?? dict["usedPercent"] ?? dict["percentUsed"]) {
             let reset = date(dict["nextResetTimestampUtc"] ?? dict["resetAt"] ?? dict["resetsAt"] ?? dict["reset_at"])
             return (used, reset)
         }

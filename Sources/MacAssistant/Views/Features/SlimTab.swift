@@ -99,9 +99,9 @@ struct SlimTab: View {
 
     private func slim() {
         guard let ipa = ipaURL else { return }
-        let options = SlimOptions(
-            thinToArch: thinArm64Only ? "arm64" : nil,
-            removeArchs: removeSimArchs ? ["x86_64", "i386"] : [],
+        let options = SlimOptions.make(
+            thinArm64Only: thinArm64Only,
+            removeSimArchs: removeSimArchs,
             stripSymbols: stripSymbols,
             gentleStripFrameworksOnly: gentleStrip,
             removeAppDSYM: removeAppDSYM,
@@ -111,7 +111,11 @@ struct SlimTab: View {
         busy = true; ok = nil; log = ""; summary = ""
         Task {
             do {
-                let r = try await Task.detached { try SlimService.slim(ipaAt: ipa, options: options) }.value
+                let r = try await Task.detached {
+                    try FileSystemHelper.withSecurityScopedAccess(to: [ipa, ipa.deletingLastPathComponent()]) {
+                        try SlimService.slim(ipaAt: ipa, options: options)
+                    }
+                }.value
                 summary = L("slimtab.summary.zipped",
                             FileSystemHelper.humanReadableSize(r.before.zipped),
                             FileSystemHelper.humanReadableSize(r.after.zipped),
@@ -125,7 +129,10 @@ struct SlimTab: View {
                 ok = true
                 revealInFinder(r.output)
             } catch {
-                ok = false; log = "❌ " + error.localizedDescription
+                ok = false
+                log = "❌ " + (FileSystemHelper.isAccessPermissionError(error)
+                    ? FileSystemHelper.userFacingAccessError(error, paths: [ipa])
+                    : error.localizedDescription)
             }
             busy = false
         }

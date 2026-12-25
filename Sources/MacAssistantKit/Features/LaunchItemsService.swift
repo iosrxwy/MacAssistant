@@ -20,7 +20,7 @@ public enum LaunchItemScope: String, CaseIterable, Identifiable, Sendable {
     }
 
     public var requiresAdminToToggle: Bool {
-        self != .userAgent
+        self == .systemDaemon
     }
 
     public var canMoveToTrash: Bool {
@@ -219,6 +219,7 @@ public enum LaunchItemError: LocalizedError, Equatable {
     case protectedLocation
     case symbolicLink
     case missingFile
+    case cancelled
     case commandFailed(String)
 
     public var errorDescription: String? {
@@ -226,6 +227,7 @@ public enum LaunchItemError: LocalizedError, Equatable {
         case .protectedLocation: return L("launchitems.error.protected")
         case .symbolicLink: return L("launchitems.error.symlink")
         case .missingFile: return L("launchitems.error.missing")
+        case .cancelled: return L("cleanup.message.cancelled-before-start")
         case let .commandFailed(msg): return msg
         }
     }
@@ -258,16 +260,44 @@ public enum LaunchItemsService {
         ]
     }
 
+    public enum PathProbeResult: Equatable, Sendable {
+        case exists
+        case missing
+        case inaccessible
+    }
+
+    /// 使用 `stat()` + `errno` 区分「文件确实不存在（ENOENT/ENOTDIR）」与「权限不足（EACCES/EPERM）」，
+    /// 避免因无权访问目录而把正常软件误判为无效残留。
+    public static func probePath(_ path: String) -> PathProbeResult {
+        var st = stat()
+        if stat(path, &st) == 0 {
+            return .exists
+        }
+        switch errno {
+        case ENOENT, ENOTDIR:
+            return .missing
+        case EACCES, EPERM:
+            return .inaccessible
+        default:
+            return .inaccessible
+        }
+    }
+
+    public static func defaultPathAccessibleOrPresent(_ path: String) -> Bool {
+        probePath(path) != .missing
+    }
+
     /// 扫描全部第三方启动项，结合 `launchctl` 的禁用表与运行态 PID，并标记缺失可执行文件的无效项。
     public static func scan(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         directories: [(scope: LaunchItemScope, directory: URL)]? = nil,
-        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+        fileExists: (String) -> Bool = LaunchItemsService.defaultPathAccessibleOrPresent
     ) -> [LaunchItemEntry] {
         let uid = getuid()
         let userDisabled = parseDisabledMap(domain: "gui/\(uid)")
         let systemDisabled = parseDisabledMap(domain: "system")
-        let runningPIDs = parseRunningPIDs()
+        let userRunningPIDs = parseRunningPIDs()
+        let systemRunningPIDs = parseSystemRunningPIDs()
         let installedApps = buildInstalledAppIndex(homeDirectory: homeDirectory)
 
         let targets = directories ?? defaultDirectories(homeDirectory: homeDirectory)
@@ -285,7 +315,7 @@ public enum LaunchItemsService {
                     at: url,
                     scope: scope,
                     disabledOverrides: scope == .systemDaemon ? systemDisabled : userDisabled,
-                    runningPIDs: runningPIDs,
+                    runningPIDs: scope == .systemDaemon ? systemRunningPIDs : userRunningPIDs,
                     fileExists: fileExists,
                     installedApps: installedApps
                 ) else {
@@ -309,7 +339,7 @@ public enum LaunchItemsService {
         scope: LaunchItemScope,
         disabledOverrides: [String: Bool] = [:],
         runningPIDs: [String: Int32] = [:],
-        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
+        fileExists: (String) -> Bool = LaunchItemsService.defaultPathAccessibleOrPresent,
         installedApps: [InstalledAppRecord]? = nil
     ) -> LaunchItemEntry? {
         guard let data = try? Data(contentsOf: url),
@@ -341,10 +371,12 @@ public enum LaunchItemsService {
         let hasMach = (dict["MachServices"] as? [String: Any])?.isEmpty == false
         let hasSockets = (dict["Sockets"] as? [String: Any])?.isEmpty == false
         let logPath = firstNonEmptyLogPath(dict)
+        let runningPID = runningPIDs[label]
 
         let orphan = isOrphanProgram(
             programPath: programPath,
             arguments: args,
+            runningPID: runningPID,
             fileExists: fileExists
         )
 
@@ -365,7 +397,7 @@ public enum LaunchItemsService {
             runAtLoad: runAtLoad,
             keepAlive: keepAlive,
             isEnabled: !effectiveDisabled,
-            runningPID: runningPIDs[label],
+            runningPID: runningPID,
             isOrphan: orphan,
             owningAppURL: resolvedApp?.url,
             plistComment: comment,
@@ -380,21 +412,40 @@ public enum LaunchItemsService {
     }
 
     /// 判断启动项指向的主程序或宿主 `.app` 是否已从磁盘消失。
+    /// 正在运行的进程（`runningPID != nil`）或权限受限目录绝不判为残留；
+    /// 对 `/usr/bin/open` 仅检查 `--args` 之前的 `-a` 绝对路径目标。
     public static func isOrphanProgram(
         programPath: String?,
         arguments: [String],
-        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+        runningPID: Int32? = nil,
+        fileExists: (String) -> Bool = LaunchItemsService.defaultPathAccessibleOrPresent
     ) -> Bool {
+        if runningPID != nil {
+            return false
+        }
         guard let programPath, programPath.hasPrefix("/") else { return false }
         if !fileExists(programPath) {
             return true
         }
-        // 如果是 `/usr/bin/open -a /Applications/Foo.app` 这种封装启动，也检查引用的 .app 路径。
         if programPath == "/usr/bin/open" {
-            for arg in arguments.dropFirst() where arg.hasPrefix("/") && arg.contains(".app") {
-                if !fileExists(arg) {
-                    return true
+            let openArgs = arguments.first == "/usr/bin/open"
+                ? Array(arguments.dropFirst())
+                : arguments
+            var idx = 0
+            while idx < openArgs.count {
+                let arg = openArgs[idx]
+                if arg == "--args" || arg == "--" {
+                    break
                 }
+                if arg == "-a", idx + 1 < openArgs.count {
+                    let target = openArgs[idx + 1]
+                    if target.hasPrefix("/"), !fileExists(target) {
+                        return true
+                    }
+                    idx += 2
+                    continue
+                }
+                idx += 1
             }
         }
         return false
@@ -506,14 +557,15 @@ public enum LaunchItemsService {
         )
     }
 
-    /// 启用或禁用启动项。用户代理直接走 `launchctl` 无需密码；全局代理/系统守护通过系统授权框执行。
+    /// 启用或禁用启动项。用户代理与全局代理均运行在当前用户 `gui/<uid>` 域无需提权；
+    /// 系统守护进程通过单次管理员授权框组合执行，避免重复弹出密码框。
     public static func setEnabled(_ item: LaunchItemEntry, enabled: Bool) throws {
         let uid = getuid()
         let path = item.plistURL.standardizedFileURL.path
         let domain = item.scope == .systemDaemon ? "system" : "gui/\(uid)"
         let serviceTarget = "\(domain)/\(item.label)"
 
-        if item.scope == .userAgent {
+        if item.scope != .systemDaemon {
             if enabled {
                 let enableRes = try Shell.run("/bin/launchctl", ["enable", serviceTarget])
                 if !enableRes.succeeded {
@@ -525,32 +577,40 @@ public enum LaunchItemsService {
                 if !disableRes.succeeded {
                     throw LaunchItemError.commandFailed(disableRes.combinedOutput)
                 }
-                _ = try? Shell.run("/bin/launchctl", ["bootout", domain, path])
+                let bootoutByPath = try? Shell.run("/bin/launchctl", ["bootout", domain, path])
+                if bootoutByPath?.succeeded != true {
+                    _ = try? Shell.run("/bin/launchctl", ["bootout", serviceTarget])
+                }
             }
             return
         }
 
-        // 全局代理或系统守护走严格白名单的 AdminRunner
+        // 系统守护进程：通过 AdminRunner 白名单校验所有子命令，并合并为单次授权脚本执行。
+        let shellCommand: String
         if enabled {
             let enableCmd = try AdminRunner.PrivilegedCommand(executable: "/bin/launchctl", arguments: ["enable", serviceTarget])
-            let result = try AdminRunner.runSequence([enableCmd])
-            if AdminRunner.isCancelled(result) { return }
-            if !result.succeeded {
-                throw LaunchItemError.commandFailed(result.combinedOutput)
-            }
             if let bootstrapCmd = try? AdminRunner.PrivilegedCommand(executable: "/bin/launchctl", arguments: ["bootstrap", domain, path]) {
-                _ = try? AdminRunner.runSequence([bootstrapCmd])
+                shellCommand = "\(enableCmd.shellCommand) && (\(bootstrapCmd.shellCommand) || true)"
+            } else {
+                shellCommand = enableCmd.shellCommand
             }
         } else {
             let disableCmd = try AdminRunner.PrivilegedCommand(executable: "/bin/launchctl", arguments: ["disable", serviceTarget])
-            let result = try AdminRunner.runSequence([disableCmd])
-            if AdminRunner.isCancelled(result) { return }
-            if !result.succeeded {
-                throw LaunchItemError.commandFailed(result.combinedOutput)
+            let bootoutTargetCmd = try AdminRunner.PrivilegedCommand(executable: "/bin/launchctl", arguments: ["bootout", serviceTarget])
+            if let bootoutPlistCmd = try? AdminRunner.PrivilegedCommand(executable: "/bin/launchctl", arguments: ["bootout", domain, path]) {
+                shellCommand = "\(disableCmd.shellCommand) && (\(bootoutPlistCmd.shellCommand) || \(bootoutTargetCmd.shellCommand) || true)"
+            } else {
+                shellCommand = "\(disableCmd.shellCommand) && (\(bootoutTargetCmd.shellCommand) || true)"
             }
-            if let bootoutCmd = try? AdminRunner.PrivilegedCommand(executable: "/bin/launchctl", arguments: ["bootout", domain, path]) {
-                _ = try? AdminRunner.runSequence([bootoutCmd])
-            }
+        }
+
+        let script = AdminRunner.makeScript(for: shellCommand)
+        let result = try Shell.run("/usr/bin/osascript", ["-e", script])
+        if AdminRunner.isCancelled(result) {
+            throw LaunchItemError.cancelled
+        }
+        if !result.succeeded {
+            throw LaunchItemError.commandFailed(result.combinedOutput)
         }
     }
 
@@ -623,6 +683,31 @@ public enum LaunchItemsService {
             let cols = line.split(maxSplits: 2, omittingEmptySubsequences: true) { $0 == "\t" || $0 == " " }
             guard cols.count == 3, let pid = Int32(cols[0]), pid > 0 else { continue }
             map[String(cols[2])] = pid
+        }
+        return map
+    }
+
+    /// 解析 `launchctl print system` 中 `services = { ... }` 区块的活跃 PID 与 Label 映射。
+    public static func parseLaunchctlPrintServicesOutput(_ output: String) -> [String: Int32] {
+        var map: [String: Int32] = [:]
+        var inServices = false
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if !inServices {
+                if trimmed == "services = {" {
+                    inServices = true
+                }
+                continue
+            }
+            if trimmed == "}" {
+                break
+            }
+            let cols = trimmed.split(maxSplits: 2, omittingEmptySubsequences: true) { $0 == "\t" || $0 == " " }
+            guard cols.count == 3, let pid = Int32(cols[0]), pid > 0 else { continue }
+            let label = cols[2].trimmingCharacters(in: .whitespaces)
+            if !label.isEmpty {
+                map[label] = pid
+            }
         }
         return map
     }
@@ -1077,6 +1162,15 @@ public enum LaunchItemsService {
             return [:]
         }
         return parseLaunchctlListOutput(result.stdout)
+    }
+
+    private static func parseSystemRunningPIDs() -> [String: Int32] {
+        guard let result = try? Shell.run("/bin/launchctl", ["print", "system"]),
+              result.succeeded || !result.stdout.isEmpty
+        else {
+            return [:]
+        }
+        return parseLaunchctlPrintServicesOutput(result.stdout)
     }
 }
 

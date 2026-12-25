@@ -125,7 +125,8 @@ public enum ProcessListOrganizer {
     /// 没有 App 归属的再按归属软件收组；都没有才各自成行。
     public static func groupKey(for process: ProcessMemoryInfo, among processes: [ProcessMemoryInfo]) -> String {
         let byPID = Dictionary(processes.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
-        return groupKey(for: process, byPID: byPID, allProcesses: processes)
+        let mainByBundle = ProcessLineage.mainProcessesByBundle(processes)
+        return groupKey(for: process, byPID: byPID, mainByBundle: mainByBundle)
     }
 
     public static func groupKey(
@@ -135,7 +136,23 @@ public enum ProcessListOrganizer {
     ) -> String {
         groupKey(
             for: process,
-            owningApp: ProcessLineage.owningApplication(for: process, byPID: byPID, allProcesses: allProcesses)
+            byPID: byPID,
+            mainByBundle: ProcessLineage.mainProcessesByBundle(allProcesses)
+        )
+    }
+
+    public static func groupKey(
+        for process: ProcessMemoryInfo,
+        byPID: [Int32: ProcessMemoryInfo],
+        mainByBundle: [String: ProcessMemoryInfo]
+    ) -> String {
+        groupKey(
+            for: process,
+            owningApp: ProcessLineage.owningApplication(
+                for: process,
+                byPID: byPID,
+                mainByBundle: mainByBundle
+            )
         )
     }
 
@@ -150,6 +167,7 @@ public enum ProcessListOrganizer {
     /// 同一来源 App（含其启动的命令行子进程）收成一组；无 App 归属的按归属软件收组；其余各自成行。
     public static func groups(from processes: [ProcessMemoryInfo], sort: ProcessListSort) -> [ProcessAppGroup] {
         let byPID = Dictionary(processes.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        let mainByBundle = ProcessLineage.mainProcessesByBundle(processes)
         // 无父进程链可追溯、但归属软件名恰好等于某个 App 名（例如被 launchd 接管的 WorkBuddy MCP node），
         // 合并进同名 App 组，避免列表里出现两个同名分组。
         var appTitles: [String: String] = [:]
@@ -178,7 +196,7 @@ public enum ProcessListOrganizer {
             let owningApp = ProcessLineage.owningApplication(
                 for: process,
                 byPID: byPID,
-                allProcesses: processes
+                mainByBundle: mainByBundle
             )
             var key = groupKey(for: process, owningApp: owningApp)
             if key.hasPrefix("owner:"), let owner = process.attribution?.owner,

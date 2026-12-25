@@ -374,7 +374,9 @@ public enum TweakInjectService {
 
         let frameworks = options.frameworks + (options.elleKitFramework.map { [$0] } ?? [])
         let frameworkDirectory: String
-        if case .app = input {
+        if case let .app(appURL) = input,
+           FileManager.default.fileExists(atPath: appURL.appendingPathComponent("Contents/Info.plist").path)
+            || FileSystemHelper.isDirectory(appURL.appendingPathComponent("Contents/MacOS")) {
             frameworkDirectory = "Contents/Frameworks"
         } else {
             frameworkDirectory = "Frameworks"

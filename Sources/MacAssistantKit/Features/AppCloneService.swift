@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum AppCloneService {
@@ -7,8 +8,8 @@ public enum AppCloneService {
     private static let envDylibName = "libMacAssistantCloneEnv.dylib"
     private static let envInstallName = "@executable_path/../Frameworks/libMacAssistantCloneEnv.dylib"
     private static let clonePlistName = "MacAssistantClone.plist"
-    /// Bump when CloneSupport sources change so the on-disk helper cache is rebuilt.
-    private static let helperGeneration = "2"
+    /// Bump when CloneSupport sources or architecture slices change so the on-disk helper cache is rebuilt.
+    private static let helperGeneration = "3"
 
     public static var hasBundledCloneHelpers: Bool {
         bundledHelper(launcherName) != nil && bundledHelper(envDylibName) != nil
@@ -108,10 +109,10 @@ public enum AppCloneService {
             throw AppCloneError.outputExists(destination.path)
         }
         let dataDirectory = request.dataDirectory
-            ?? paths.data.appendingPathComponent(request.cloneName, isDirectory: true)
+            ?? uniqueDataDirectory(for: request.cloneName, paths: paths)
         let recipe = resolvedRecipe(probe.recipe, request: request, strategy: strategy)
         let environment = resolvedEnvironment(recipe: recipe, dataDirectory: dataDirectory, proxy: request.proxy)
-        let arguments = recipe.launchArguments.map { substitute($0, dataDirectory: dataDirectory) }
+        let arguments = resolvedArguments(recipe: recipe, dataDirectory: dataDirectory, proxy: request.proxy)
         try prepareData(recipe: recipe, environment: environment, dataDirectory: dataDirectory, bundleIDs: [probe.info.bundleID, request.bundleID])
 
         let staging = destination.deletingLastPathComponent()
@@ -156,7 +157,7 @@ public enum AppCloneService {
             stripLocalizedNames: request.bundlePrep.stripLocalizedNames
         )
         _ = try? Shell.run("/usr/bin/xattr", ["-cr", staging.path])
-        try resign(staging, source: request.source, stripSandbox: recipe.stripSandbox)
+        try resign(staging, source: request.source, strategy: strategy, stripSandbox: recipe.stripSandbox)
         try FileManager.default.moveItem(at: staging, to: destination)
         register(destination)
         if request.bundlePrep.tintFinderIcon {
@@ -222,8 +223,7 @@ public enum AppCloneService {
             record.injection = created.injection
             record.updatedAt = Date()
             record.kind = created.kind
-            try replace(record, paths: paths)
-            try removeDuplicate(named: created.name, keeping: record.id, paths: paths)
+            try replace(record, removing: created.id, paths: paths)
             return record
         } catch {
             if let aside,
@@ -240,12 +240,12 @@ public enum AppCloneService {
             throw AppCloneError.cloneMissing
         }
         if record.cloneExists {
-            try validateSafeCloneDeletion(record.cloneURL)
-            try FileManager.default.removeItem(at: record.cloneURL)
+            try validateSafeCloneDeletion(record.cloneURL, record: record, paths: paths)
+            try FileManager.default.trashItem(at: record.cloneURL, resultingItemURL: nil)
         }
         if deleteData, FileManager.default.fileExists(atPath: record.dataPath) {
-            try validateSafeDataDeletion(record.dataURL)
-            try FileManager.default.removeItem(at: record.dataURL)
+            try validateSafeDataDeletion(record.dataURL, record: record, paths: paths)
+            try FileManager.default.trashItem(at: record.dataURL, resultingItemURL: nil)
         }
         lock.lock()
         defer { lock.unlock() }
@@ -258,28 +258,126 @@ public enum AppCloneService {
         return lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
     }
 
-    private static func validateSafeCloneDeletion(_ url: URL) throws {
-        let path = url.standardizedFileURL.path
-        guard !isSymbolicLink(url),
-              url.pathExtension.lowercased() == "app",
-              !path.hasPrefix("/System/"),
-              path != "/Applications",
-              path != "/" else {
-            throw AppCloneError.codesignFailed("Refusing to remove unsafe clone path: \(path)")
+    private static func canonicalPath(_ url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    private static func pathsEqualCaseInsensitive(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.caseInsensitiveCompare(rhs) == .orderedSame
+    }
+
+    private static func isDescendant(_ child: String, ofDirectory parent: String) -> Bool {
+        let normalizedParent = parent.hasSuffix("/") ? parent : parent + "/"
+        return child.count > normalizedParent.count
+            && child.lowercased().hasPrefix(normalizedParent.lowercased())
+    }
+
+    private static func validateSafeCloneDeletion(
+        _ url: URL,
+        record: AppCloneRecord,
+        paths: AppClonePaths
+    ) throws {
+        let rawPath = url.standardizedFileURL.path
+        guard !isSymbolicLink(url) else {
+            throw AppCloneError.codesignFailed("Refusing to remove unsafe clone path: \(rawPath)")
+        }
+        let resolved = canonicalPath(url)
+        let resolvedURL = URL(fileURLWithPath: resolved)
+        guard resolvedURL.pathExtension.lowercased() == "app",
+              !pathsEqualCaseInsensitive(resolved, "/"),
+              !pathsEqualCaseInsensitive(resolved, "/Applications"),
+              !pathsEqualCaseInsensitive(resolved, "/System"),
+              !isDescendant(resolved, ofDirectory: "/System"),
+              !pathsEqualCaseInsensitive(resolved, "/Library/Apple"),
+              !isDescendant(resolved, ofDirectory: "/Library/Apple") else {
+            throw AppCloneError.codesignFailed("Refusing to remove unsafe clone path: \(resolved)")
+        }
+
+        let resolvedSource = canonicalPath(record.sourceURL)
+        guard !pathsEqualCaseInsensitive(resolved, resolvedSource) else {
+            throw AppCloneError.codesignFailed("Refusing to remove source application: \(resolved)")
+        }
+
+        let resolvedSelf = canonicalPath(Bundle.main.bundleURL)
+        guard !pathsEqualCaseInsensitive(resolved, resolvedSelf),
+              !isDescendant(resolved, ofDirectory: resolvedSelf),
+              !isDescendant(resolvedSelf, ofDirectory: resolved) else {
+            throw AppCloneError.codesignFailed("Refusing to remove running application: \(resolved)")
+        }
+
+        if let bid = MacAppLibrary.bundleID(of: resolvedURL) {
+            if bid.lowercased().hasPrefix("com.apple.") {
+                throw AppCloneError.codesignFailed("Refusing to remove Apple application: \(resolved)")
+            }
+            if let own = Bundle.main.bundleIdentifier,
+               bid.caseInsensitiveCompare(own) == .orderedSame {
+                throw AppCloneError.codesignFailed("Refusing to remove running application: \(resolved)")
+            }
+        }
+
+        let allowedRoots = [
+            canonicalPath(paths.apps),
+            canonicalPath(AppClonePaths.default.apps),
+            canonicalPath(AppClonePaths.userApplications)
+        ]
+        guard allowedRoots.contains(where: { isDescendant(resolved, ofDirectory: $0) }) else {
+            throw AppCloneError.codesignFailed("Refusing to remove clone outside managed roots: \(resolved)")
         }
     }
 
-    private static func validateSafeDataDeletion(_ url: URL) throws {
+    private static func validateSafeDataDeletion(
+        _ url: URL,
+        record: AppCloneRecord,
+        paths: AppClonePaths
+    ) throws {
         let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
-        let standardized = url.standardizedFileURL
-        guard !isSymbolicLink(url),
-              standardized.path != "/",
-              standardized.path != home.path,
-              !standardized.path.hasPrefix("/System/"),
-              !standardized.path.hasPrefix("/Applications"),
-              !CleanupDeniedPaths.contains(standardized, homeDirectory: home) else {
-            throw AppCloneError.codesignFailed("Refusing to remove unsafe data path: \(standardized.path)")
+        let rawPath = url.standardizedFileURL.path
+        guard !isSymbolicLink(url) else {
+            throw AppCloneError.codesignFailed("Refusing to remove unsafe data path: \(rawPath)")
         }
+        let resolved = canonicalPath(url)
+        let resolvedURL = URL(fileURLWithPath: resolved)
+        let resolvedHome = canonicalPath(home)
+        let resolvedSource = canonicalPath(record.sourceURL)
+        let resolvedSelf = canonicalPath(Bundle.main.bundleURL)
+
+        guard !pathsEqualCaseInsensitive(resolved, "/"),
+              !pathsEqualCaseInsensitive(resolved, resolvedHome),
+              !pathsEqualCaseInsensitive(resolved, "/System"),
+              !isDescendant(resolved, ofDirectory: "/System"),
+              !pathsEqualCaseInsensitive(resolved, "/Applications"),
+              !isDescendant(resolved, ofDirectory: "/Applications"),
+              !pathsEqualCaseInsensitive(resolved, resolvedSource),
+              !pathsEqualCaseInsensitive(resolved, resolvedSelf),
+              !CleanupDeniedPaths.contains(resolvedURL, homeDirectory: home) else {
+            throw AppCloneError.codesignFailed("Refusing to remove unsafe data path: \(resolved)")
+        }
+
+        let allowedDataRoots = [
+            canonicalPath(paths.data),
+            canonicalPath(AppClonePaths.default.data)
+        ]
+        guard allowedDataRoots.contains(where: { isDescendant(resolved, ofDirectory: $0) }) else {
+            throw AppCloneError.codesignFailed("Refusing to remove data outside managed roots: \(resolved)")
+        }
+    }
+
+    private static func uniqueDataDirectory(for cloneName: String, paths: AppClonePaths) -> URL {
+        let existingPaths = Set(loadRegistry(paths: paths).map { canonicalPath($0.dataURL).lowercased() })
+        let fm = FileManager.default
+        let base = paths.data.appendingPathComponent(cloneName, isDirectory: true)
+        if !fm.fileExists(atPath: base.path)
+            && !existingPaths.contains(canonicalPath(base).lowercased()) {
+            return base
+        }
+        for index in 2...10_000 {
+            let candidate = paths.data.appendingPathComponent("\(cloneName)-\(index)", isDirectory: true)
+            if !fm.fileExists(atPath: candidate.path)
+                && !existingPaths.contains(canonicalPath(candidate).lowercased()) {
+                return candidate
+            }
+        }
+        return paths.data.appendingPathComponent("\(cloneName)-\(UUID().uuidString)", isDirectory: true)
     }
 
     public static func installedApps() -> [URL] {
@@ -350,10 +448,32 @@ public enum AppCloneService {
             for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
                 environment[key] = proxy.urlString
             }
+            if proxy.kind == .socks5 {
+                environment["ALL_PROXY"] = proxy.urlString
+                environment["all_proxy"] = proxy.urlString
+            }
             environment["NO_PROXY"] = proxy.noProxy
             environment["no_proxy"] = proxy.noProxy
         }
         return environment
+    }
+
+    public static func resolvedArguments(
+        recipe: AppCloneRecipe,
+        dataDirectory: URL,
+        proxy: AppCloneProxy?
+    ) -> [String] {
+        var arguments = recipe.launchArguments.map { substitute($0, dataDirectory: dataDirectory) }
+        if let proxy, recipe.kind == .chromium || recipe.kind == .electron {
+            if !arguments.contains(where: { $0.hasPrefix("--proxy-server=") }) {
+                arguments.append("--proxy-server=\(proxy.urlString)")
+            }
+            let bypass = proxy.noProxy.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !bypass.isEmpty, !arguments.contains(where: { $0.hasPrefix("--proxy-bypass-list=") }) {
+                arguments.append("--proxy-bypass-list=\(bypass)")
+            }
+        }
+        return arguments
     }
 
     // MARK: - Engines
@@ -654,17 +774,26 @@ public enum AppCloneService {
 
     // MARK: - Signing / helpers
 
-    private static func resign(_ app: URL, source: URL, stripSandbox: Bool) throws {
+    private static func resign(
+        _ app: URL,
+        source: URL,
+        strategy: AppCloneStrategy,
+        stripSandbox: Bool
+    ) throws {
+        _ = stripSandbox
         _ = try? Shell.run("/usr/bin/xattr", ["-cr", app.path])
         stripFinderJunk(in: app)
         let entWorkDir = try FileSystemHelper.makeTemporaryDirectory(prefix: "appclone-ent")
         defer { try? FileManager.default.removeItem(at: entWorkDir) }
         do {
             let entitlementsFile: URL?
-            if let original = try? SigningService.signedEntitlements(at: source) {
-                // 无论原包是否带沙盒，ad-hoc 重签都需要剥离沙盒/Team/App Group 等受限键，
-                // 同时保留 allow-jit / disable-library-validation 等 Electron/运行时必要权限。
-                let filtered = filteredEntitlements(original)
+            if strategy == .hard,
+               let original = (try? SigningService.signedEntitlements(at: source))
+                ?? (try? SigningService.signedEntitlements(at: app)) {
+                // 硬分身无论 stripSandbox 真假，都需要提取原包 entitlements 并剥离沙盒/Team/App Group 等受限键，
+                // 同时保留 allow-jit / disable-library-validation 等运行时必要权限。
+                var filtered = filteredEntitlements(original)
+                filtered.removeValue(forKey: "application-identifier")
                 if !filtered.isEmpty {
                     let file = entWorkDir.appendingPathComponent("entitlements.plist")
                     try writePlist(filtered, to: file)
@@ -679,7 +808,7 @@ public enum AppCloneService {
             let result = try BinaryService.adhocSign(
                 fileAt: app,
                 entitlements: entitlementsFile,
-                deep: true
+                deep: false
             )
             try SigningService.requireSuccess(result, step: app.lastPathComponent)
             let verify = try ExternalTool.codesign.run(["--verify", "--deep", "--strict", app.path])
@@ -691,24 +820,30 @@ public enum AppCloneService {
         }
     }
 
-    /// 嵌套组件失败不中断（与参考实现对齐：`2>/dev/null || true`），最后再 `--deep` 签主包。
+    /// 由内向外逐层签名嵌套代码对象（独立 Mach-O/dylib → 嵌套 bundle），不使用 `--deep`。
     private static func resignNestedCode(in app: URL, entitlementsWorkDir: URL) throws {
         for item in cloneSigningOrder(app) where item != app {
             let ext = item.pathExtension.lowercased()
             let entitlementsURL: URL?
-            if ext == "app" || ext == "appex",
+            if (ext == "app" || ext == "appex" || ext == "xpc"),
                let nested = try? SigningService.signedEntitlements(at: item) {
-                let nestedFile = entitlementsWorkDir
-                    .appendingPathComponent("ent-\(UUID().uuidString).plist")
-                try writePlist(filteredEntitlements(nested), to: nestedFile)
-                entitlementsURL = nestedFile
+                var filtered = filteredEntitlements(nested)
+                filtered.removeValue(forKey: "application-identifier")
+                if !filtered.isEmpty {
+                    let nestedFile = entitlementsWorkDir
+                        .appendingPathComponent("ent-\(UUID().uuidString).plist")
+                    try writePlist(filtered, to: nestedFile)
+                    entitlementsURL = nestedFile
+                } else {
+                    entitlementsURL = nil
+                }
             } else {
                 entitlementsURL = nil
             }
             _ = try? BinaryService.adhocSign(
                 fileAt: item,
                 entitlements: entitlementsURL,
-                deep: ext == "framework" || ext == "app" || ext == "appex"
+                deep: false
             )
         }
     }
@@ -730,40 +865,63 @@ public enum AppCloneService {
         }
     }
 
-    /// `signingOrder` 只收集 bundle / dylib。硬分身会把原二进制改名为 `Foo.bin`，
-    /// 同时 Electron 应用还可能包含 `.bundle` / `.so` / `.node` 插件，必须一并重签。
+    /// 严格由内向外的签名顺序：先独立 Mach-O / dylib / so / node（深度倒序），
+    /// 再嵌套 bundle（.xpc / .appex / .app / .framework / .bundle，深度倒序），最后主 App。
     private static func cloneSigningOrder(_ app: URL) -> [URL] {
-        var order = SigningService.signingOrder(app: app)
-        var seen = Set(order.map { $0.standardizedFileURL.path })
-        let nestedExtras = FileSystemHelper.allFiles(in: app) { url in
-            let ext = url.pathExtension.lowercased()
-            return ext == "bundle" || ext == "so" || ext == "node"
-        }.sorted { $0.pathComponents.count > $1.pathComponents.count }
-        let extras = (nestedExtras + additionalMacOSExecutables(in: app)).filter { candidate in
-            seen.insert(candidate.standardizedFileURL.path).inserted
-        }
-        if let appIndex = order.lastIndex(of: app) {
-            order.insert(contentsOf: extras, at: appIndex)
-        } else {
-            order.append(contentsOf: extras)
-        }
-        return order
-    }
+        let rootPath = app.standardizedFileURL.path
+        let nestedBundleExts: Set<String> = ["framework", "appex", "app", "xpc", "bundle"]
+        let codeFileExts: Set<String> = ["dylib", "so", "node"]
 
-    private static func additionalMacOSExecutables(in app: URL) -> [URL] {
-        let macos = app.appendingPathComponent("Contents/MacOS", isDirectory: true)
-        guard FileSystemHelper.isDirectory(macos) else { return [] }
-        let items = (try? FileManager.default.contentsOfDirectory(
-            at: macos,
-            includingPropertiesForKeys: [.isDirectoryKey]
-        )) ?? []
-        return items.filter { url in
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
-                  !isDirectory.boolValue
-            else { return false }
-            return FileManager.default.isExecutableFile(atPath: url.path)
+        var codeFiles: [URL] = []
+        var nestedBundles: [URL] = []
+        var mainExecutablePath: String?
+        if let plist = try? IpaService.infoPlist(appBundle: app),
+           let execName = plist["CFBundleExecutable"] as? String,
+           !execName.isEmpty {
+            mainExecutablePath = app.appendingPathComponent("Contents/MacOS/\(execName)").standardizedFileURL.path
         }
+
+        if let enumerator = FileManager.default.enumerator(
+            at: app,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        ) {
+            for case let url as URL in enumerator {
+                if url.lastPathComponent == "_CodeSignature" {
+                    enumerator.skipDescendants()
+                    continue
+                }
+                if isSymbolicLink(url) {
+                    enumerator.skipDescendants()
+                    continue
+                }
+                let std = url.standardizedFileURL
+                if std.path == rootPath { continue }
+
+                let ext = std.pathExtension.lowercased()
+                if FileSystemHelper.isDirectory(std) {
+                    if nestedBundleExts.contains(ext) {
+                        nestedBundles.append(std)
+                    }
+                    continue
+                }
+                if std.path == mainExecutablePath { continue }
+                if codeFileExts.contains(ext) || MachOIdentifier.isMachO(fileAt: std) {
+                    codeFiles.append(std)
+                }
+            }
+        }
+
+        let byDepthDesc: (URL, URL) -> Bool = { lhs, rhs in
+            if lhs.pathComponents.count != rhs.pathComponents.count {
+                return lhs.pathComponents.count > rhs.pathComponents.count
+            }
+            return lhs.path < rhs.path
+        }
+
+        var order = codeFiles.sorted(by: byDepthDesc) + nestedBundles.sorted(by: byDepthDesc)
+        order.append(app)
+        return order
     }
 
     private static func register(_ app: URL) {
@@ -851,16 +1009,32 @@ public enum AppCloneService {
         guard ExternalTool.clang.isAvailable else {
             throw AppCloneError.helperBuildFailed(L("appclone.error.needClang"))
         }
-        var arguments = ["-O2", "-arch", HostArchitecture.processSlice, "-framework", "Foundation"]
-        if dynamic {
-            arguments += ["-dynamiclib", "-install_name", envInstallName]
+        let staging = cache.appendingPathComponent(".\(fileName).\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: staging) }
+
+        func build(archFlags: [String]) throws -> CommandResult {
+            var arguments = ["-O2"] + archFlags + ["-framework", "Foundation"]
+            if dynamic {
+                arguments += ["-dynamiclib", "-install_name", envInstallName]
+            }
+            arguments += ["-o", staging.path, source.path]
+            return try ExternalTool.clang.run(arguments)
         }
-        arguments += ["-o", output.path, source.path]
-        let result = try ExternalTool.clang.run(arguments)
-        guard result.succeeded, FileManager.default.fileExists(atPath: output.path) else {
+
+        // 优先构建通用二进制（arm64 + x86_64），以便 Apple Silicon 上分身 Rosetta x86_64 应用也能注入；
+        // 若当前工具链不支持双架构，回退到当前进程切片。
+        var result = try build(archFlags: ["-arch", "arm64", "-arch", "x86_64"])
+        if !result.succeeded || !FileManager.default.fileExists(atPath: staging.path) {
+            try? FileManager.default.removeItem(at: staging)
+            result = try build(archFlags: ["-arch", HostArchitecture.processSlice])
+        }
+        guard result.succeeded, FileManager.default.fileExists(atPath: staging.path) else {
             throw AppCloneError.helperBuildFailed(result.combinedOutput)
         }
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: output.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: staging.path)
+        if !FileManager.default.fileExists(atPath: output.path) {
+            try FileManager.default.moveItem(at: staging, to: output)
+        }
         return output
     }
 
@@ -888,22 +1062,22 @@ public enum AppCloneService {
         try writeRegistry(items, paths: paths)
     }
 
-    private static func replace(_ record: AppCloneRecord, paths: AppClonePaths) throws {
+    private static func replace(
+        _ record: AppCloneRecord,
+        removing temporaryID: UUID? = nil,
+        paths: AppClonePaths
+    ) throws {
         lock.lock()
         defer { lock.unlock() }
         var items = loadRegistryUnlocked(paths: paths)
+        if let temporaryID, temporaryID != record.id {
+            items.removeAll { $0.id == temporaryID }
+        }
         if let index = items.firstIndex(where: { $0.id == record.id }) {
             items[index] = record
         } else {
             items.append(record)
         }
-        try writeRegistry(items, paths: paths)
-    }
-
-    private static func removeDuplicate(named name: String, keeping id: UUID, paths: AppClonePaths) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        let items = loadRegistryUnlocked(paths: paths).filter { $0.id == id || $0.name != name }
         try writeRegistry(items, paths: paths)
     }
 
@@ -963,12 +1137,31 @@ public enum AppCloneService {
         return cleaned.isEmpty ? "App" : cleaned
     }
 
-    private static func makeTreeWritable(_ root: URL) {
+    internal static func makeTreeWritable(_ root: URL) {
         let fm = FileManager.default
-        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: root.path)
-        guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: nil) else { return }
+        addOwnerWritePermissionIfNotSymlink(at: root, fileManager: fm)
+        guard let enumerator = fm.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isSymbolicLinkKey],
+            options: []
+        ) else { return }
         for case let url as URL in enumerator {
-            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            if isSymbolicLink(url) {
+                enumerator.skipDescendants()
+                continue
+            }
+            addOwnerWritePermissionIfNotSymlink(at: url, fileManager: fm)
+        }
+    }
+
+    private static func addOwnerWritePermissionIfNotSymlink(at url: URL, fileManager: FileManager) {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return }
+        guard (st.st_mode & S_IFMT) != S_IFLNK else { return }
+        let existingMode = st.st_mode & 0o7777
+        let updatedMode = existingMode | 0o200
+        if updatedMode != existingMode {
+            try? fileManager.setAttributes([.posixPermissions: Int(updatedMode)], ofItemAtPath: url.path)
         }
     }
 }

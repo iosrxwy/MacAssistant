@@ -38,14 +38,17 @@ final class DuoStatusBarController: NSObject, ObservableObject {
     }
 
     func install() {
-        startMonitoring()
         if isEnabled {
+            startMonitoring()
             DuoMenuBarItems.hide()
+            applyStatusItem()
+            refresh()
         } else {
+            stopMonitoring()
             DuoMenuBarItems.restore()
+            applyStatusItem()
+            refresh(force: true)
         }
-        applyStatusItem()
-        refresh()
     }
 
     func prepareForTermination() {
@@ -63,18 +66,21 @@ final class DuoStatusBarController: NSObject, ObservableObject {
         }
         if !enabled {
             panel.close()
+            stopMonitoring()
             DuoMenuBarItems.restore()
             applyStatusItem()
             renderIcon(force: true)
             return
         }
+        startMonitoring()
         DuoMenuBarItems.hide()
         applyStatusItem()
+        refresh()
         renderIcon(force: true)
     }
 
-    func refresh() {
-        guard isEnabled || isPanelShown else { return }
+    func refresh(force: Bool = false) {
+        guard force || isEnabled || isPanelShown else { return }
         let next = DuoStatusReader.snapshot(path: pathFlags)
         if next != status {
             status = next
@@ -94,7 +100,7 @@ final class DuoStatusBarController: NSObject, ObservableObject {
 
     func setWiFiPower(_ on: Bool) {
         guard DuoStatusReader.setWiFiPower(on) else { return }
-        refresh()
+        refresh(force: true)
     }
 
     func closePanel() {
@@ -212,9 +218,11 @@ final class DuoStatusBarController: NSObject, ObservableObject {
         timer = nil
         chargeWatch?.invalidate()
         chargeWatch = nil
+        chargeWatchDeadline = nil
         pathMonitor.stop()
         if let source = powerSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            CFRunLoopSourceInvalidate(source)
             powerSource = nil
         }
         NotificationCenter.default.removeObserver(self)

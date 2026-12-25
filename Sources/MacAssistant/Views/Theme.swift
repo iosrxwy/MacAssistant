@@ -105,29 +105,54 @@ struct FeatureScaffold<Content: View, Trailing: View>: View {
     @ViewBuilder var trailing: () -> Trailing
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                HStack(alignment: .center, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(title).font(.largeTitle.bold())
-                        Text(subtitle).font(.callout).foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 12)
-                    trailing()
-                }
-                content()
+        scaffoldBody
+            .featureSurfaceBackground()
+    }
+
+    @ViewBuilder
+    private var scaffoldBody: some View {
+        // ScrollView 会按内容理想宽度撑开；通过 GeometryReader 把内容锁到实时可视宽度，
+        // 既避免窄窗口表单左右裁切，也绕开 macOS 26 上 containerRelativeFrame 在侧栏收起后
+        // 不随分栏宽度重新铺满（左右残留 114pt 灰边）的 SwiftUI 布局缺陷。
+        GeometryReader { geo in
+            let legacyScrollerWidth: CGFloat = NSScroller.preferredScrollerStyle == .legacy
+                ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
+                : 0
+            let lockedWidth: CGFloat? = geo.size.width > 80
+                ? max(geo.size.width - legacyScrollerWidth, 1)
+                : nil
+            ScrollView {
+                scrollContent
+                    .frame(width: lockedWidth, alignment: .topLeading)
             }
-            .padding(.horizontal, PageHeaderLayout.horizontalPadding)
-            .padding(.top, PageHeaderLayout.topPadding)
-            .padding(.bottom, PageHeaderLayout.bottomPadding)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .softScrollEdgeEffect()
+            // 不要在 onAppear 里 ScrollViewProxy.scrollTo：macOS 15.0–15.1 会在
+            // identity 尚未入图时 precondition 崩掉。首屏主线程再套 waitUntilExit
+            // 重入 runloop 时必现。初始锚点交给系统 API。
+            .defaultScrollAnchorTopIfAvailable()
         }
-        .softScrollEdgeEffect()
-        // 不要在 onAppear 里 ScrollViewProxy.scrollTo：macOS 15.0–15.1 会在
-        // identity 尚未入图时 precondition 崩掉。首屏主线程再套 waitUntilExit
-        // 重入 runloop 时必现。初始锚点交给系统 API。
-        .defaultScrollAnchorTopIfAvailable()
-        .featureSurfaceBackground()
+    }
+
+    private var scrollContent: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(alignment: .center, spacing: 16) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.largeTitle.bold())
+                    Text(subtitle)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 12)
+                trailing()
+            }
+            content()
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, PageHeaderLayout.horizontalPadding)
+        .padding(.top, PageHeaderLayout.topPadding)
+        .padding(.bottom, PageHeaderLayout.bottomPadding)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 }
 

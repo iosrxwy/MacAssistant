@@ -58,8 +58,25 @@ public struct AppCloneProxy: Hashable, Codable, Sendable {
     }
 
     public var urlString: String {
-        let auth = username.isEmpty ? "" : "\(username):\(password)@"
-        return "\(kind.rawValue)://\(auth)\(host):\(port)"
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let formattedHost = trimmedHost.contains(":") && !trimmedHost.hasPrefix("[")
+            ? "[\(trimmedHost)]"
+            : trimmedHost
+        let auth: String
+        if username.isEmpty {
+            auth = ""
+        } else {
+            let encodedUser = Self.percentEncodeCredential(username)
+            let encodedPass = Self.percentEncodeCredential(password)
+            auth = "\(encodedUser):\(encodedPass)@"
+        }
+        return "\(kind.rawValue)://\(auth)\(formattedHost):\(port)"
+    }
+
+    private static func percentEncodeCredential(_ value: String) -> String {
+        var allowed = CharacterSet.urlUserAllowed
+        allowed.remove(charactersIn: ":@/?#%[]")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
     }
 }
 

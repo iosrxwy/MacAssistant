@@ -59,7 +59,7 @@ public struct AppRepairDiagnosis: Sendable, Equatable {
     }
 
     public var hasIsolationAttributes: Bool {
-        hasQuarantine || hasProvenance
+        hasQuarantine
     }
 
     public var recommendation: AppRepairRecommendation {
@@ -131,7 +131,10 @@ public extension RepairService {
         let detailsLower = detailsOutput.lowercased()
         let verifyLower = verifyOutput.lowercased()
         if verifySucceeded {
-            if detailsLower.contains("signature=adhoc") || detailsLower.contains("adhoc") {
+            let isAdhoc = detailsOutput
+                .split(whereSeparator: \.isNewline)
+                .contains { $0.trimmingCharacters(in: .whitespaces).lowercased() == "signature=adhoc" }
+            if isAdhoc {
                 return .adhoc
             }
             return .valid
@@ -181,7 +184,7 @@ public extension RepairService {
         let hasQuarantine = attrs.contains("com.apple.quarantine")
         let hasProvenance = attrs.contains("com.apple.provenance")
 
-        let verifyResult = try? Shell.run("/usr/bin/codesign", ["--verify", "--strict", "--verbose=2", app.path])
+        let verifyResult = try? Shell.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", app.path])
         let detailsResult = try? Shell.run("/usr/bin/codesign", ["-dv", app.path])
         let verifyOutput = verifyResult?.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let detailsOutput = detailsResult?.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -219,7 +222,7 @@ public extension RepairService {
         var didRemoveQuarantine = false
         var didResign = false
 
-        if initial.hasIsolationAttributes || initial.recommendation == .healthy {
+        if initial.hasIsolationAttributes {
             let result = try removeQuarantine(app: app, fullReset: false)
             let out = result.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
             if !result.succeeded {

@@ -8,6 +8,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
@@ -15,11 +17,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <IOKit/IOKitLib.h>
+
+#define HELPER_PROTOCOL_VERSION "2"
+#define DAEMON_CLIENT_READ_TIMEOUT_MS 30000
 
 extern char **environ;
 
@@ -220,6 +227,28 @@ static int parse_strict_uint(const char *s, int min_val, int max_val, int *out) 
     return 1;
 }
 
+static int parse_strict_uid(const char *s, uid_t *out) {
+    if (s == NULL || *s == '\0') {
+        return 0;
+    }
+    for (const char *p = s; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            return 0;
+        }
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long val = strtoul(s, &end, 10);
+    if (errno != 0 || end == NULL || *end != '\0') {
+        return 0;
+    }
+    if (val >= (unsigned long)UINT32_MAX) {
+        return 0;
+    }
+    *out = (uid_t)val;
+    return 1;
+}
+
 static int write_all(int fd, const char *text) {
     size_t length = strlen(text);
     size_t sent = 0;
@@ -239,15 +268,50 @@ static int write_all(int fd, const char *text) {
     return 0;
 }
 
-/* 1 读到一行，0 对端关闭，-1 出错或一行长得不像协议。 */
-static int read_line(int fd, char *buffer, size_t capacity) {
+/* 1 读到一行，0 对端关闭或超时，-1 出错或一行长得不像协议。timeout_ms < 0 表示不设超时。 */
+static int read_line_timeout(int fd, char *buffer, size_t capacity, int timeout_ms) {
     size_t used = 0;
+    struct timespec start;
     if (capacity == 0) {
         return -1;
+    }
+    if (timeout_ms >= 0) {
+        clock_gettime(CLOCK_MONOTONIC, &start);
     }
     while (used + 1 < capacity) {
         if (g_should_exit) {
             return 0;
+        }
+        if (timeout_ms >= 0) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            long elapsed_ms = (now.tv_sec - start.tv_sec) * 1000L
+                            + (now.tv_nsec - start.tv_nsec) / 1000000L;
+            long remaining_ms = (long)timeout_ms - elapsed_ms;
+            if (remaining_ms <= 0) {
+                return 0;
+            }
+            int slice_ms = remaining_ms > 500 ? 500 : (int)remaining_ms;
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int ready = poll(&pfd, 1, slice_ms);
+            if (ready == 0) {
+                continue;
+            }
+            if (ready < 0) {
+                if (errno == EINTR) {
+                    if (g_should_exit) {
+                        return 0;
+                    }
+                    continue;
+                }
+                return -1;
+            }
+            if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+                return -1;
+            }
         }
         char byte = 0;
         ssize_t count = read(fd, &byte, 1);
@@ -272,6 +336,10 @@ static int read_line(int fd, char *buffer, size_t capacity) {
         }
     }
     return -1;
+}
+
+static int read_line(int fd, char *buffer, size_t capacity) {
+    return read_line_timeout(fd, buffer, capacity, -1);
 }
 
 static int run_pmset(const char *flag, const char *mode) {
@@ -320,7 +388,11 @@ static int run_pmset(const char *flag, const char *mode) {
     if (rc != 0) {
         return 0;
     }
-    if (waitpid(pid, &status, 0) < 0) {
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited < 0) {
         return 0;
     }
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
@@ -461,13 +533,21 @@ static int apply_smc_line(const char *line, char *reply, size_t reply_size) {
         uint8_t full = 0x64;
         int any = 0;
         int ok = 1;
+        int adapter_any = 0;
+        int adapter_ok = 1;
         if (smc_get_key_info(conn, "CHIE", NULL)) {
             any = 1;
-            ok = smc_write_key(conn, "CHIE", &zero, 1) && ok;
+            adapter_any = 1;
+            int wrote = smc_write_key(conn, "CHIE", &zero, 1);
+            adapter_ok = wrote && adapter_ok;
+            ok = wrote && ok;
         }
         if (smc_get_key_info(conn, "CH0I", NULL)) {
             any = 1;
-            ok = smc_write_key(conn, "CH0I", &zero, 1) && ok;
+            adapter_any = 1;
+            int wrote = smc_write_key(conn, "CH0I", &zero, 1);
+            adapter_ok = wrote && adapter_ok;
+            ok = wrote && ok;
         }
         if (smc_get_key_info(conn, "CHTE", NULL)) {
             any = 1;
@@ -488,7 +568,9 @@ static int apply_smc_line(const char *line, char *reply, size_t reply_size) {
         if (smc_get_key_info(conn, "ACLC", NULL)) {
             (void)smc_write_key(conn, "ACLC", &zero, 1);
         }
-        g_adapter_inhibited = 0;
+        if (adapter_any && adapter_ok) {
+            g_adapter_inhibited = 0;
+        }
         smc_close(conn);
         return any ? ok : 1;
     }
@@ -499,6 +581,14 @@ static int apply_smc_line(const char *line, char *reply, size_t reply_size) {
 /* 1 已切换，0 执行失败，-1 不是允许的指令。 */
 static int apply_line(const char *line, char *reply, size_t reply_size) {
     reply[0] = '\0';
+    if (strcmp(line, "ping") == 0) {
+        snprintf(reply, reply_size, "ok\n");
+        return 1;
+    }
+    if (strcmp(line, "version") == 0) {
+        snprintf(reply, reply_size, "ok %s\n", HELPER_PROTOCOL_VERSION);
+        return 1;
+    }
     if (strcmp(line, "-b 0") == 0) return run_pmset("-b", "0");
     if (strcmp(line, "-b 1") == 0) return run_pmset("-b", "1");
     if (strcmp(line, "-b 2") == 0) return run_pmset("-b", "2");
@@ -511,7 +601,14 @@ static int apply_line(const char *line, char *reply, size_t reply_size) {
 
 static int connect_socket(const char *path) {
     struct sockaddr_un addr;
+    struct stat parent_st;
+    struct stat st;
+    char parent[sizeof(addr.sun_path)];
+    const char *slash;
     size_t length;
+    size_t dir_length;
+    uid_t peer_uid = (uid_t)-1;
+    gid_t peer_gid = (gid_t)-1;
     int fd;
     int nosigpipe = 1;
 
@@ -522,6 +619,31 @@ static int connect_socket(const char *path) {
     if (length == 0 || length >= sizeof(addr.sun_path) || strchr(path, '\n') != NULL) {
         return -1;
     }
+    slash = strrchr(path, '/');
+    if (slash == NULL || slash == path || slash[1] == '\0') {
+        return -1;
+    }
+    dir_length = (size_t)(slash - path);
+    if (dir_length >= sizeof(parent)) {
+        return -1;
+    }
+    memcpy(parent, path, dir_length);
+    parent[dir_length] = '\0';
+
+    if (lstat(parent, &parent_st) != 0) {
+        return -1;
+    }
+    if (S_ISLNK(parent_st.st_mode) || !S_ISDIR(parent_st.st_mode) || (parent_st.st_mode & 0022) != 0) {
+        return -1;
+    }
+
+    if (lstat(path, &st) != 0) {
+        return -1;
+    }
+    if (S_ISLNK(st.st_mode) || !S_ISSOCK(st.st_mode)) {
+        return -1;
+    }
+
     fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
         return -1;
@@ -539,7 +661,191 @@ static int connect_socket(const char *path) {
         close(fd);
         return -1;
     }
+    if (getpeereid(fd, &peer_uid, &peer_gid) != 0 || peer_uid != st.st_uid) {
+        close(fd);
+        return -1;
+    }
     return fd;
+}
+
+static void unlink_if_socket(const char *path) {
+    struct stat st;
+    if (path != NULL && lstat(path, &st) == 0 && !S_ISLNK(st.st_mode) && S_ISSOCK(st.st_mode)) {
+        (void)unlink(path);
+    }
+}
+
+static int listen_daemon_socket(const char *path, uid_t allowed_uid) {
+    struct sockaddr_un addr;
+    struct stat parent_st;
+    struct stat st;
+    char parent[sizeof(addr.sun_path)];
+    const char *slash;
+    size_t length;
+    size_t dir_length;
+    int server_fd;
+    int nosigpipe = 1;
+
+    if (path == NULL || path[0] != '/') {
+        return -1;
+    }
+    length = strlen(path);
+    if (length == 0 || length >= sizeof(addr.sun_path) || strchr(path, '\n') != NULL) {
+        return -1;
+    }
+    slash = strrchr(path, '/');
+    if (slash == NULL || slash == path || slash[1] == '\0') {
+        return -1;
+    }
+    dir_length = (size_t)(slash - path);
+    if (dir_length >= sizeof(parent)) {
+        return -1;
+    }
+    memcpy(parent, path, dir_length);
+    parent[dir_length] = '\0';
+
+    if (lstat(parent, &parent_st) != 0) {
+        return -1;
+    }
+    if (S_ISLNK(parent_st.st_mode) || !S_ISDIR(parent_st.st_mode)) {
+        return -1;
+    }
+
+    if (lstat(path, &st) == 0) {
+        if (S_ISLNK(st.st_mode) || !S_ISSOCK(st.st_mode)) {
+            return -1;
+        }
+        if (unlink(path) != 0) {
+            return -1;
+        }
+    } else if (errno != ENOENT) {
+        return -1;
+    }
+
+    server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (server_fd < 0) {
+        return -1;
+    }
+    if (fcntl(server_fd, F_SETFD, FD_CLOEXEC) < 0) {
+        close(server_fd);
+        return -1;
+    }
+    setsockopt(server_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof(nosigpipe));
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    addr.sun_len = (unsigned char)sizeof(addr);
+    memcpy(addr.sun_path, path, length);
+
+    mode_t old_umask = umask(0177);
+    int bound = bind(server_fd, (struct sockaddr *)&addr, sizeof(addr));
+    umask(old_umask);
+    if (bound != 0) {
+        close(server_fd);
+        return -1;
+    }
+
+    if (chmod(path, 0600) != 0) {
+        close(server_fd);
+        unlink_if_socket(path);
+        return -1;
+    }
+    if (chown(path, allowed_uid, 0) != 0 && geteuid() == 0) {
+        close(server_fd);
+        unlink_if_socket(path);
+        return -1;
+    }
+    if (listen(server_fd, 8) != 0) {
+        close(server_fd);
+        unlink_if_socket(path);
+        return -1;
+    }
+    return server_fd;
+}
+
+static void serve_daemon_client(int client_fd) {
+    char line[128];
+    char reply[160];
+    int nosigpipe = 1;
+
+    (void)fcntl(client_fd, F_SETFD, FD_CLOEXEC);
+    setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof(nosigpipe));
+
+    while (!g_should_exit) {
+        int got = read_line_timeout(client_fd, line, sizeof(line), DAEMON_CLIENT_READ_TIMEOUT_MS);
+        int applied;
+        if (got <= 0) {
+            break;
+        }
+        if (strcmp(line, "quit") == 0) {
+            break;
+        }
+        applied = apply_line(line, reply, sizeof(reply));
+        if (applied == 1) {
+            const char *out = reply[0] != '\0' ? reply : "ok\n";
+            if (write_all(client_fd, out) != 0) {
+                break;
+            }
+        } else {
+            if (write_all(client_fd, "no\n") != 0) {
+                break;
+            }
+        }
+    }
+}
+
+static int run_daemon_mode(const char *socket_path, const char *uid_arg) {
+    uid_t allowed_uid = 0;
+    int server_fd;
+
+    if (!parse_strict_uid(uid_arg, &allowed_uid)) {
+        return 2;
+    }
+    server_fd = listen_daemon_socket(socket_path, allowed_uid);
+    if (server_fd < 0) {
+        return 1;
+    }
+
+    while (!g_should_exit) {
+        struct pollfd pfd;
+        pfd.fd = server_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int ready = poll(&pfd, 1, 500);
+        if (ready == 0) {
+            continue;
+        }
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+            break;
+        }
+        int client_fd = accept(server_fd, NULL, NULL);
+        if (client_fd < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == ECONNABORTED) {
+                continue;
+            }
+            break;
+        }
+        uid_t peer_uid = (uid_t)-1;
+        gid_t peer_gid = (gid_t)-1;
+        if (getpeereid(client_fd, &peer_uid, &peer_gid) != 0
+            || (peer_uid != allowed_uid && peer_uid != 0)) {
+            close(client_fd);
+            continue;
+        }
+        serve_daemon_client(client_fd);
+        close(client_fd);
+    }
+
+    restore_adapter_failsafe();
+    close(server_fd);
+    unlink_if_socket(socket_path);
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -555,6 +861,9 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
 
+    if (argc == 5 && strcmp(argv[1], "--daemon") == 0 && strcmp(argv[3], "--uid") == 0) {
+        return run_daemon_mode(argv[2], argv[4]);
+    }
     if (argc != 2) {
         return 2;
     }

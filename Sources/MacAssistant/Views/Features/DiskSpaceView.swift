@@ -72,6 +72,7 @@ final class DiskSpaceViewModel: ObservableObject {
     @Published var showAllMinorItems = false
 
     private var scanTask: Task<Void, Never>?
+    private var activeScanID = UUID()
 
     var currentNode: DiskSpaceNode? {
         guard let report else { return nil }
@@ -90,11 +91,15 @@ final class DiskSpaceViewModel: ObservableObject {
         guard let report, let node = currentNode else { return [] }
         let rootPath = report.root.id
         var crumbs: [(String, String)] = [(report.root.name, rootPath)]
-        guard node.id != rootPath, node.id.hasPrefix(rootPath + "/") else {
+        guard node.id != rootPath else {
             return crumbs
         }
-        let relative = String(node.id.dropFirst(rootPath.count + 1))
-        var running = rootPath
+        let prefix = rootPath == "/" ? "/" : rootPath + "/"
+        guard node.id.hasPrefix(prefix) else {
+            return crumbs
+        }
+        let relative = String(node.id.dropFirst(prefix.count))
+        var running = rootPath == "/" ? "" : rootPath
         for component in relative.split(separator: "/") {
             running += "/" + component
             crumbs.append((String(component), running))
@@ -171,39 +176,57 @@ final class DiskSpaceViewModel: ObservableObject {
         let scanRoot = (url ?? targetURL).standardizedFileURL
         targetURL = scanRoot
         scanTask?.cancel()
+        let scanID = UUID()
+        activeScanID = scanID
         scanning = true
         errorMessage = nil
         statusBanner = nil
         progress = DiskSpaceScanProgress(scannedFiles: 0, scannedBytes: 0, currentPath: scanRoot.path)
 
-        scanTask = Task { [weak self] in
-            do {
-                let result = try await Task.detached(priority: .userInitiated) {
-                    try DiskSpaceService.scan(root: scanRoot) { update in
-                        Task { @MainActor in
-                            self?.progress = update
-                        }
-                    }
-                }.value
+        let publishProgress: @Sendable (DiskSpaceScanProgress) -> Void = { [weak self] update in
+            guard let model = self else { return }
+            Task { @MainActor in
+                guard model.activeScanID == scanID, model.scanning else { return }
+                model.progress = update
+            }
+        }
 
-                guard !Task.isCancelled, let self else { return }
+        scanTask = Task { [weak self] in
+            let worker = Task.detached(priority: .userInitiated) {
+                try DiskSpaceService.scan(root: scanRoot, onProgress: publishProgress)
+            }
+
+            do {
+                let result = try await withTaskCancellationHandler {
+                    try await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+
+                guard !Task.isCancelled, let self, self.activeScanID == scanID else { return }
                 self.report = result
                 self.currentPath = result.root.id
                 self.showAllMinorItems = false
                 self.scanning = false
                 self.progress = nil
+                self.scanTask = nil
             } catch is CancellationError {
-                self?.scanning = false
-                self?.progress = nil
+                guard let self, self.activeScanID == scanID else { return }
+                self.scanning = false
+                self.progress = nil
+                self.scanTask = nil
             } catch {
-                self?.scanning = false
-                self?.progress = nil
-                self?.errorMessage = error.localizedDescription
+                guard let self, self.activeScanID == scanID else { return }
+                self.scanning = false
+                self.progress = nil
+                self.errorMessage = error.localizedDescription
+                self.scanTask = nil
             }
         }
     }
 
     func cancelScan() {
+        activeScanID = UUID()
         scanTask?.cancel()
         scanTask = nil
         scanning = false
@@ -229,13 +252,14 @@ final class DiskSpaceViewModel: ObservableObject {
 
     func goUp() {
         guard let report, let node = currentNode, node.id != report.root.id else { return }
-        let parentPath = node.url.deletingLastPathComponent().standardizedFileURL.path
+        let parentPath = DiskSpaceService.normalizedPath(
+            node.url.deletingLastPathComponent().standardizedFileURL.path
+        )
+        let rootPath = report.root.id
+        let withinRoot = parentPath == rootPath
+            || (rootPath == "/" ? parentPath.hasPrefix("/") : parentPath.hasPrefix(rootPath + "/"))
         withAnimation(.easeInOut(duration: 0.2)) {
-            if parentPath.hasPrefix(report.root.id) {
-                currentPath = parentPath
-            } else {
-                currentPath = report.root.id
-            }
+            currentPath = withinRoot ? parentPath : rootPath
             searchQuery = ""
             showAllMinorItems = false
         }
@@ -251,19 +275,26 @@ final class DiskSpaceViewModel: ObservableObject {
     }
 
     func moveToTrash(url: URL, displayName: String) {
-        do {
-            try DiskSpaceService.moveToTrash(url: url)
-            if let existing = report {
-                let updated = existing.removing(path: url.standardizedFileURL.path)
-                report = updated
-                if let current = currentPath, updated.root.node(at: current) == nil {
-                    currentPath = updated.root.id
+        let targetURL = url.standardizedFileURL
+        Task { [weak self] in
+            let outcome: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+                Result { try DiskSpaceService.moveToTrash(url: targetURL) }
+            }.value
+            guard let self else { return }
+            switch outcome {
+            case .success:
+                if let existing = self.report {
+                    let updated = existing.removing(path: targetURL.path)
+                    self.report = updated
+                    if let current = self.currentPath, updated.root.node(at: current) == nil {
+                        self.currentPath = updated.root.id
+                    }
                 }
+                self.errorMessage = nil
+                self.statusBanner = L("diskspace.trashed", displayName)
+            case let .failure(error):
+                self.errorMessage = error.localizedDescription
             }
-            errorMessage = nil
-            statusBanner = L("diskspace.trashed", displayName)
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 }

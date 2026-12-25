@@ -11,19 +11,24 @@ public struct ShellRecipe: Identifiable, Sendable {
     public let command: String
     public let needsSudo: Bool
     public let dangerous: Bool
+    /// 含占位路径的模板命令仅支持复制，不直接运行。
+    public let copyOnly: Bool
     /// 少数配方的说明就是命令本身,没有可翻译的内容。
     private let literalDetail: String?
 
     public init(id: String, categoryID: String, command: String,
-                literalDetail: String? = nil, needsSudo: Bool = false, dangerous: Bool = false) {
+                literalDetail: String? = nil, needsSudo: Bool = false,
+                dangerous: Bool = false, copyOnly: Bool = false) {
         self.id = id
         self.categoryID = categoryID
         self.command = command
         self.literalDetail = literalDetail
         self.needsSudo = needsSudo
         self.dangerous = dangerous
+        self.copyOnly = copyOnly
     }
 
+    public var isCopyOnly: Bool { needsSudo || copyOnly }
     public var category: String { L("recipe.category.\(categoryID)") }
     public var name: String { L("recipe.\(id).name") }
     public var detail: String { literalDetail ?? L("recipe.\(id).detail") }
@@ -50,41 +55,42 @@ public enum RecipeLibrary {
 
     public static let finder: [ShellRecipe] = [
         .init(id: "finder-show-hidden-on", categoryID: "finder",
-              command: "defaults write com.apple.finder AppleShowAllFiles -bool true && killall Finder"),
+              command: "defaults write com.apple.finder AppleShowAllFiles -bool true && (killall Finder 2>/dev/null || true)"),
         .init(id: "finder-show-hidden-off", categoryID: "finder",
-              command: "defaults write com.apple.finder AppleShowAllFiles -bool false && killall Finder"),
+              command: "defaults write com.apple.finder AppleShowAllFiles -bool false && (killall Finder 2>/dev/null || true)"),
         .init(id: "finder-extensions", categoryID: "finder",
-              command: "defaults write NSGlobalDomain AppleShowAllExtensions -bool true && killall Finder"),
+              command: "defaults write NSGlobalDomain AppleShowAllExtensions -bool true && (killall Finder 2>/dev/null || true)"),
         .init(id: "finder-pathbar", categoryID: "finder",
-              command: "defaults write com.apple.finder ShowPathbar -bool true && killall Finder"),
+              command: "defaults write com.apple.finder ShowPathbar -bool true && (killall Finder 2>/dev/null || true)"),
         .init(id: "finder-statusbar", categoryID: "finder",
-              command: "defaults write com.apple.finder ShowStatusBar -bool true && killall Finder"),
+              command: "defaults write com.apple.finder ShowStatusBar -bool true && (killall Finder 2>/dev/null || true)"),
         .init(id: "finder-no-dsstore", categoryID: "finder",
               command: "defaults write com.apple.desktopservices DSDontWriteNetworkStores -bool true")
     ]
 
     public static let dock: [ShellRecipe] = [
         .init(id: "dock-autohide-on", categoryID: "dock",
-              command: "defaults write com.apple.dock autohide -bool true && killall Dock"),
+              command: "defaults write com.apple.dock autohide -bool true && (killall Dock 2>/dev/null || true)"),
         .init(id: "dock-autohide-off", categoryID: "dock",
-              command: "defaults write com.apple.dock autohide -bool false && killall Dock"),
+              command: "defaults write com.apple.dock autohide -bool false && (killall Dock 2>/dev/null || true)"),
         .init(id: "dock-fast", categoryID: "dock",
-              command: "defaults write com.apple.dock autohide-delay -float 0 && defaults write com.apple.dock autohide-time-modifier -float 0 && killall Dock"),
+              command: "defaults write com.apple.dock autohide-delay -float 0 && defaults write com.apple.dock autohide-time-modifier -float 0 && (killall Dock 2>/dev/null || true)"),
         .init(id: "dock-reset-speed", categoryID: "dock",
-              command: "defaults delete com.apple.dock autohide-delay; defaults delete com.apple.dock autohide-time-modifier; killall Dock"),
+              command: "(defaults delete com.apple.dock autohide-delay 2>/dev/null || true); (defaults delete com.apple.dock autohide-time-modifier 2>/dev/null || true); (killall Dock 2>/dev/null || true)"),
         .init(id: "dock-static-only", categoryID: "dock",
-              command: "defaults write com.apple.dock static-only -bool true && killall Dock")
+              command: "defaults write com.apple.dock static-only -bool true && (killall Dock 2>/dev/null || true)",
+              dangerous: true)
     ]
 
     public static let screenshot: [ShellRecipe] = [
         .init(id: "shot-jpg", categoryID: "screenshot",
-              command: "defaults write com.apple.screencapture type jpg && killall SystemUIServer"),
+              command: "defaults write com.apple.screencapture type jpg && (killall SystemUIServer 2>/dev/null || true)"),
         .init(id: "shot-png", categoryID: "screenshot",
-              command: "defaults write com.apple.screencapture type png && killall SystemUIServer"),
+              command: "defaults write com.apple.screencapture type png && (killall SystemUIServer 2>/dev/null || true)"),
         .init(id: "shot-no-shadow", categoryID: "screenshot",
-              command: "defaults write com.apple.screencapture disable-shadow -bool true && killall SystemUIServer"),
+              command: "defaults write com.apple.screencapture disable-shadow -bool true && (killall SystemUIServer 2>/dev/null || true)"),
         .init(id: "shot-location", categoryID: "screenshot",
-              command: "mkdir -p ~/Desktop/Screenshots && defaults write com.apple.screencapture location ~/Desktop/Screenshots && killall SystemUIServer")
+              command: "mkdir -p ~/Desktop/Screenshots && defaults write com.apple.screencapture location ~/Desktop/Screenshots && (killall SystemUIServer 2>/dev/null || true)")
     ]
 
     public static let maintenance: [ShellRecipe] = [
@@ -101,7 +107,8 @@ public enum RecipeLibrary {
         .init(id: "flush-dns", categoryID: "maintenance",
               command: NetworkService.flushDNSCommand, needsSudo: true),
         .init(id: "rebuild-launchservices", categoryID: "maintenance",
-              command: "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -kill -r -domain local -domain system -domain user && killall Finder"),
+              command: "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -kill -r -domain local -domain system -domain user && (killall Finder 2>/dev/null || true)",
+              dangerous: true),
         .init(id: "spotlight-reindex", categoryID: "maintenance",
               command: "sudo mdutil -E /", needsSudo: true, dangerous: true),
         .init(id: "memory-pressure", categoryID: "maintenance",
@@ -112,7 +119,8 @@ public enum RecipeLibrary {
         .init(id: "remove-quarantine", categoryID: "security",
               command: "sudo xattr -rd com.apple.quarantine /Applications/示例.app", needsSudo: true),
         .init(id: "gatekeeper-assess", categoryID: "security",
-              command: "spctl --assess --type execute --verbose=4 /Applications/示例.app"),
+              command: "spctl --assess --type execute --verbose=4 /Applications/示例.app",
+              copyOnly: true),
         .init(id: "gatekeeper-settings", categoryID: "security",
               command: "open 'x-apple.systempreferences:com.apple.preference.security?Privacy'"),
         .init(id: "software-update-off", categoryID: "security",

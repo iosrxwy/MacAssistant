@@ -222,7 +222,8 @@ public enum WorkspaceSigningPlanner {
         extraProfiles: [URL] = [],
         certificateURL: URL? = nil,
         certificatePassword: String? = nil,
-        method: SideloadSigningChoice? = nil
+        method: SideloadSigningChoice? = nil,
+        mainBundleID: String? = nil
     ) -> WorkspaceSigningDecision {
         switch method {
         case .some(.none):
@@ -234,7 +235,8 @@ public enum WorkspaceSigningPlanner {
                 requiredBundleIDs: requiredBundleIDs,
                 extraProfiles: extraProfiles,
                 certificateURL: certificateURL,
-                certificatePassword: certificatePassword
+                certificatePassword: certificatePassword,
+                mainBundleID: mainBundleID
             )
             if case .unsigned = p12 {
                 return .waitingForAssets(
@@ -255,7 +257,8 @@ public enum WorkspaceSigningPlanner {
                 requiredBundleIDs: requiredBundleIDs,
                 extraProfiles: extraProfiles,
                 certificateURL: certificateURL,
-                certificatePassword: certificatePassword
+                certificatePassword: certificatePassword,
+                mainBundleID: mainBundleID
             )
             if case .readyToSign = p12 { return p12 }
             if let appleID, appleID.isComplete, !requiredBundleIDs.isEmpty {
@@ -266,6 +269,33 @@ public enum WorkspaceSigningPlanner {
             }
             return p12
         }
+    }
+
+    /// 优先使用显式传入的主 App Bundle ID；否则从 requiredBundleIDs 中找出根 Bundle ID
+    ///（不把 `profileBundleIDs(in:)` 排在前面的嵌套扩展误判为主 App）。
+    public static func resolveMainBundleID(
+        mainBundleID: String?,
+        requiredBundleIDs: [String]
+    ) -> String? {
+        if let explicit = mainBundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            return explicit
+        }
+        guard !requiredBundleIDs.isEmpty else { return nil }
+        if requiredBundleIDs.count == 1 { return requiredBundleIDs[0] }
+        let nonChildren = requiredBundleIDs.filter { candidate in
+            !requiredBundleIDs.contains { other in
+                other != candidate && candidate.hasPrefix(other + ".")
+            }
+        }
+        if let parent = nonChildren.first(where: { candidate in
+            requiredBundleIDs.contains { other in
+                other != candidate && other.hasPrefix(candidate + ".")
+            }
+        }) {
+            return parent
+        }
+        return nonChildren.last ?? requiredBundleIDs.last
     }
 
     private static func decideAppleID(
@@ -299,7 +329,8 @@ public enum WorkspaceSigningPlanner {
         requiredBundleIDs: [String],
         extraProfiles: [URL],
         certificateURL: URL? = nil,
-        certificatePassword: String? = nil
+        certificatePassword: String? = nil,
+        mainBundleID: String? = nil
     ) -> WorkspaceSigningDecision {
         let fileCert = hasUsableP12File(certificateURL, password: certificatePassword)
         let hasAnyAsset = identity != nil
@@ -308,9 +339,13 @@ public enum WorkspaceSigningPlanner {
             || !extraProfiles.isEmpty
         guard hasAnyAsset else { return .unsigned }
 
+        let preferredMainBundleID = resolveMainBundleID(
+            mainBundleID: mainBundleID,
+            requiredBundleIDs: requiredBundleIDs
+        )
         let provision = IpaZsignSigner.primaryProvision(
             profilesByBundleID: profilesByBundleID,
-            preferring: requiredBundleIDs.first,
+            preferring: preferredMainBundleID,
             extraProfiles: extraProfiles
         )
         let missingIdentity = identity == nil && !fileCert
@@ -325,8 +360,8 @@ public enum WorkspaceSigningPlanner {
         }
 
         var active = profilesByBundleID.filter { requiredBundleIDs.contains($0.key) }
-        if active.isEmpty {
-            active[requiredBundleIDs[0]] = provision
+        if active.isEmpty, let primaryKey = preferredMainBundleID {
+            active[primaryKey] = provision
         }
         return .readyToSign(RealDeviceSigningRecipe(
             identityID: identity?.id ?? "",
@@ -730,6 +765,8 @@ public enum WorkspacePlanAssembler {
         public var orderedDylibs: [URL]
         /// 额外 Framework 依赖,复制进 Frameworks 目录。
         public var frameworks: [URL]
+        /// 额外 .bundle 资源：iOS 放 App 根目录，macOS 放 Contents/Resources。
+        public var bundles: [URL]
         public var recipe: InjectionRecipe
         public var signing: InjectionSigningMode
         public var customOutputName: String?
@@ -738,6 +775,7 @@ public enum WorkspacePlanAssembler {
             input: InjectionInput,
             orderedDylibs: [URL],
             frameworks: [URL] = [],
+            bundles: [URL] = [],
             recipe: InjectionRecipe,
             signing: InjectionSigningMode,
             customOutputName: String? = nil
@@ -745,6 +783,7 @@ public enum WorkspacePlanAssembler {
             self.input = input
             self.orderedDylibs = orderedDylibs
             self.frameworks = frameworks
+            self.bundles = bundles
             self.recipe = recipe
             self.signing = signing
             self.customOutputName = customOutputName
@@ -764,12 +803,15 @@ public enum WorkspacePlanAssembler {
             )
         }
 
-        let frameworkDirectory: String
-        if case .app = inputs.input {
-            frameworkDirectory = "Contents/Frameworks"
+        let isMacOSApp: Bool
+        if case let .app(appURL) = inputs.input {
+            isMacOSApp = FileSystemHelper.isDirectory(
+                appURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+            )
         } else {
-            frameworkDirectory = "Frameworks"
+            isMacOSApp = false
         }
+        let frameworkDirectory = isMacOSApp ? "Contents/Frameworks" : "Frameworks"
         var resources: [InjectionResource] = []
         for framework in inputs.frameworks {
             let destination = try ValidatedRelativePath(
@@ -778,6 +820,18 @@ public enum WorkspacePlanAssembler {
             guard !resources.contains(where: { $0.destination == destination }) else { continue }
             resources.append(InjectionResource(
                 sourceURL: framework,
+                destination: destination,
+                replaceExisting: true
+            ))
+        }
+        for bundle in inputs.bundles {
+            let rawDestination = isMacOSApp
+                ? "Contents/Resources/\(bundle.lastPathComponent)"
+                : bundle.lastPathComponent
+            let destination = try ValidatedRelativePath(rawDestination)
+            guard !resources.contains(where: { $0.destination == destination }) else { continue }
+            resources.append(InjectionResource(
+                sourceURL: bundle,
                 destination: destination,
                 replaceExisting: true
             ))

@@ -391,22 +391,29 @@ public enum DesktopIconService {
     public static func applyIcon(_ image: NSImage, to url: URL) throws {
         try validateWritableTarget(url)
         let prepared = prepareIconImage(image)
-        let path = url.standardizedFileURL.path
+        let standardized = url.standardizedFileURL
+        let path = standardized.path
+        let originalMTime = (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate]) as? Date
         let applied = runOnMain {
             NSWorkspace.shared.setIcon(prepared, forFile: path, options: [])
         }
         guard applied else { throw DesktopIconError.applyFailed }
-        refreshPresentation(for: url)
+        refreshPresentation(for: standardized, originalModificationDate: originalMTime)
     }
 
     public static func restoreDefaultIcon(at url: URL) throws {
         try validateWritableTarget(url)
-        let path = url.standardizedFileURL.path
+        let standardized = url.standardizedFileURL
+        let path = standardized.path
+        let originalMTime = (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate]) as? Date
         let restored = runOnMain {
             NSWorkspace.shared.setIcon(nil, forFile: path, options: [])
         }
         guard restored else { throw DesktopIconError.restoreFailed }
-        refreshPresentation(for: url)
+        if hasCustomIcon(at: standardized) {
+            clearResidualFolderIcon(at: standardized)
+        }
+        refreshPresentation(for: standardized, originalModificationDate: originalMTime)
     }
 
     public static func createDesktopAlias(to target: URL) throws -> URL {
@@ -435,14 +442,73 @@ public enum DesktopIconService {
     }
 
     public static func refreshPresentation(for url: URL) {
+        let standardized = url.standardizedFileURL
+        let originalMTime = (try? FileManager.default.attributesOfItem(atPath: standardized.path)[.modificationDate]) as? Date
+        refreshPresentation(for: standardized, originalModificationDate: originalMTime)
+    }
+
+    private static func refreshPresentation(for url: URL, originalModificationDate: Date?) {
         let path = url.standardizedFileURL.path
-        runOnMain {
-            NSWorkspace.shared.noteFileSystemChanged(path)
-        }
-        try? FileManager.default.setAttributes(
+        let fm = FileManager.default
+        let preserved = originalModificationDate ?? (try? fm.attributesOfItem(atPath: path)[.modificationDate] as? Date)
+        try? fm.setAttributes(
             [.modificationDate: Date()],
             ofItemAtPath: path
         )
+        runOnMain {
+            NSWorkspace.shared.noteFileSystemChanged(path)
+        }
+        if let preserved {
+            try? fm.setAttributes(
+                [.modificationDate: preserved],
+                ofItemAtPath: path
+            )
+        }
+    }
+
+    private static func clearResidualFolderIcon(at url: URL) {
+        var info = stat()
+        if lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR {
+            let iconFile = url.appendingPathComponent("Icon\r")
+            var iconStat = stat()
+            if lstat(iconFile.path, &iconStat) == 0, (iconStat.st_mode & S_IFMT) == S_IFREG {
+                try? FileManager.default.removeItem(at: iconFile)
+            }
+            _ = runOnMain {
+                NSWorkspace.shared.setIcon(nil, forFile: url.path, options: [])
+            }
+        }
+        if hasCustomIcon(at: url) {
+            clearCustomIconFinderFlag(at: url)
+        }
+    }
+
+    private static func clearCustomIconFinderFlag(at url: URL) {
+        var attributes = attrlist(
+            bitmapcount: u_short(ATTR_BIT_MAP_COUNT),
+            reserved: 0,
+            commonattr: attrgroup_t(ATTR_CMN_FNDRINFO),
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0
+        )
+        var buffer = [UInt8](repeating: 0, count: 4 + 32)
+        let getStatus = buffer.withUnsafeMutableBytes { raw -> Int32 in
+            guard let base = raw.baseAddress else { return -1 }
+            return url.path.withCString { path in
+                getattrlist(path, &attributes, base, raw.count, 0)
+            }
+        }
+        guard getStatus == 0 else { return }
+        var finderInfo = Array(buffer[4..<36])
+        finderInfo[8] &= ~UInt8(0x04)
+        _ = finderInfo.withUnsafeMutableBytes { raw -> Int32 in
+            guard let base = raw.baseAddress else { return -1 }
+            return url.path.withCString { path in
+                setattrlist(path, &attributes, base, raw.count, 0)
+            }
+        }
     }
 
     public static func refreshDock() {
@@ -517,8 +583,16 @@ public enum DesktopIconService {
         let fileName = "\(id.uuidString).png"
         let file = directory.appendingPathComponent(fileName)
         let prepared = prepareIconImage(image)
-        guard let tiff = prepared.tiffRepresentation,
-              let representation = NSBitmapImageRep(data: tiff),
+        let bestBitmap = prepared.representations
+            .compactMap { $0 as? NSBitmapImageRep }
+            .max { ($0.pixelsWide * $0.pixelsHigh) < ($1.pixelsWide * $1.pixelsHigh) }
+            ?? rasterize(
+                image,
+                canvas: 512,
+                fitted: fittedRect(imageSize: pixelSize(of: image), in: 512),
+                output: 512
+            )
+        guard let representation = bestBitmap,
               let data = representation.representation(using: .png, properties: [:])
         else {
             throw DesktopIconError.imageUnreadable
@@ -616,6 +690,13 @@ public enum DesktopIconService {
 
         let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
         if path == home { return true }
+        let allowedLibraryPrefixes = [
+            home + "/Library/Mobile Documents/com~apple~CloudDocs",
+            home + "/Library/CloudStorage"
+        ]
+        if allowedLibraryPrefixes.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
+            return false
+        }
         for name in [".ssh", ".gnupg", "Library"] {
             let prefix = home + "/" + name
             if path == prefix || path.hasPrefix(prefix + "/") {

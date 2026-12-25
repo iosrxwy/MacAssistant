@@ -236,6 +236,7 @@ struct InjectDylibTab: View {
     @State private var log = ""
     @State private var ok: Bool?
     @State private var showWeakHelp = false
+    @State private var discoveryTask: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: IpaLayout.sectionSpacing) {
@@ -995,8 +996,9 @@ struct InjectDylibTab: View {
     }
 
     private func discoverTargets() {
-        guard let inputURL else { return }
-            let input: InjectionInput = inputMode == .macOSApp ? .app(inputURL) : .ipa(inputURL)
+        discoveryTask?.cancel()
+        guard let selectedURL = inputURL else { return }
+        let input: InjectionInput = inputMode == .macOSApp ? .app(selectedURL) : .ipa(selectedURL)
         targetSession = nil
         displayName = ""
         bundleID = ""
@@ -1019,13 +1021,14 @@ struct InjectDylibTab: View {
         busy = true
         ok = nil
         log = L("ipaview.scanning")
-        Task {
+        discoveryTask = Task {
             do {
                 let session = try await Task.detached {
-                    try FileSystemHelper.withSecurityScopedAccess(to: [inputURL]) {
+                    try FileSystemHelper.withSecurityScopedAccess(to: [selectedURL]) {
                         try InjectionTargetDiscovery.open(input)
                     }
                 }.value
+                guard !Task.isCancelled, inputURL == selectedURL else { return }
                 targetSession = session
                 fillMetadataDefaults(from: session.appURL)
                 let defaultID = session.targets.first(where: \.isRecommended)?.id ?? session.targets.first?.id
@@ -1035,11 +1038,14 @@ struct InjectDylibTab: View {
                 ok = true
                 log = L("ipaview.scanned", session.targets.count)
             } catch {
+                guard !Task.isCancelled, inputURL == selectedURL else { return }
                 targetSession = nil
                 ok = false
-                log = "❌ \(operationError(error, paths: [inputURL]))"
+                log = "❌ \(operationError(error, paths: [selectedURL]))"
             }
-            busy = false
+            if inputURL == selectedURL {
+                busy = false
+            }
         }
     }
 

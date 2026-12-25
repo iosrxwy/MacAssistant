@@ -251,8 +251,10 @@ public enum BatteryChargePolicy {
             )
         }
 
-        // 2. 高温保护（仅在启用限制或 Top Up 时生效，防过热充电，带 3°C 回差）
-        if settings.heatProtectionEnabled, (settings.limitEnabled || topUpActive),
+        // 2. 高温保护（仅在接通外部电源或适配器被软件切断，且启用限制或 Top Up 时生效，带 3°C 回差）
+        if settings.heatProtectionEnabled,
+           (settings.limitEnabled || topUpActive),
+           (snapshot.externalConnected || probe.isAdapterInhibited),
            let temp = snapshot.primaryTemperatureCelsius {
             let enterLimit = Double(settings.maxTemperatureCelsius)
             let exitLimit = enterLimit - heatCooldownHysteresisCelsius
@@ -265,7 +267,8 @@ public enum BatteryChargePolicy {
                 case .bclm:
                     command = .setBCLM(max(BatteryChargeSettings.minChargeLimit, min(soc, settings.chargeLimitPercent)))
                 case .chieCycle:
-                    command = soc > 20 ? .cutAdapter : .allowCharging
+                    // CHIE 只能通过切断适配器强制放电；高温下绝不切适配器强放电，避免加剧发热。
+                    command = .allowCharging
                 case .unsupported:
                     command = .none
                 }
@@ -321,7 +324,7 @@ public enum BatteryChargePolicy {
         guard settings.limitEnabled else {
             return BatteryPolicyDecision(
                 phase: .inactive,
-                command: (probe.isChargeInhibited || probe.isAdapterInhibited) ? .restoreNormal : .none,
+                command: probe.hasActiveHardwareLimit ? .restoreNormal : .none,
                 ledCommand: ledCommand(for: settings.magsafeLEDMode, phase: .inactive, probe: probe)
             )
         }
@@ -396,6 +399,35 @@ public enum BatteryChargePolicy {
         }
     }
 
+    /// 校验当前 SMC 实际硬件状态是否已经满足目标指令，防止固件/休眠重置后仅靠本地缓存漏写。
+    public static func hardwareMatches(
+        command: BatteryHardwareCommand,
+        probe: BatterySMCProbe
+    ) -> Bool {
+        switch command {
+        case .none:
+            return true
+        case .allowCharging:
+            guard probe.smcAccessible else { return false }
+            let chargeAllowed = !probe.supportsChargePause || !probe.isChargeInhibited
+            let adapterAllowed = !probe.supportsForceDischarge || !probe.isAdapterInhibited
+            return chargeAllowed && adapterAllowed
+        case .pauseCharging:
+            guard probe.smcAccessible else { return false }
+            let adapterAllowed = !probe.supportsForceDischarge || !probe.isAdapterInhibited
+            return probe.isChargeInhibited && adapterAllowed
+        case .cutAdapter:
+            guard probe.smcAccessible else { return false }
+            return probe.isAdapterInhibited
+        case let .setBCLM(target):
+            guard probe.smcAccessible else { return false }
+            return probe.hasBCLM && probe.bclmValue == target
+        case .restoreNormal:
+            guard probe.smcAccessible else { return false }
+            return !probe.hasActiveHardwareLimit
+        }
+    }
+
     static func ledCommand(
         for mode: BatteryMagSafeLEDMode,
         phase: BatteryChargePhase,
@@ -433,30 +465,67 @@ public final class BatteryChargeController: ObservableObject {
     public static let shared = BatteryChargeController()
 
     @Published public private(set) var snapshot: BatteryDetailedSnapshot
+    @Published public private(set) var hasLoadedSnapshot = false
     @Published public private(set) var settings: BatteryChargeSettings
     @Published public private(set) var phase: BatteryChargePhase = .inactive
     @Published public private(set) var topUpActive = false
     @Published public private(set) var dischargeActive = false
     @Published public private(set) var isAuthorizing = false
     @Published public private(set) var isHelperAuthorized = false
+    @Published public private(set) var isDaemonInstalled = false
+    @Published public var needsStartupAuthPrompt = false
     @Published public private(set) var lastNotice: String?
     @Published public private(set) var lastError: String?
     @Published public private(set) var history: [BatteryTelemetrySample] = []
 
+    private enum PrivilegedActionKind {
+        case enableLimit(previousEnabled: Bool)
+        case disableLimit(previousEnabled: Bool, previousTopUp: Bool, previousDischarge: Bool)
+        case changeLimit(previousLimit: Int)
+        case topUp(previousTopUp: Bool, previousDischarge: Bool)
+        case discharge(previousDischarge: Bool, previousTopUp: Bool)
+        case magsafeLED(previousMode: BatteryMagSafeLEDMode)
+        case authorize
+        case reset
+        case policyEvaluation
+
+        var isBackgroundPolicy: Bool {
+            if case .policyEvaluation = self { return true }
+            return false
+        }
+    }
+
+    private struct PrivilegedBatch {
+        let commands: [String]
+        let allowPrompt: Bool
+        let prompt: String?
+        let action: PrivilegedActionKind
+        let completion: (@MainActor (PrivilegedEnergySession.BatteryHelperOutcome) -> Void)?
+    }
+
     private static let historyLimit = 45
     private var monitorTask: Task<Void, Never>?
+    private var refreshTask: Task<Void, Never>?
+    private var pendingRefresh = false
+    private var privilegedQueue: [PrivilegedBatch] = []
+    private var privilegedWorkerTask: Task<Void, Never>?
     private var viewVisibleCount = 0
     private var lastAppliedCommand: BatteryHardwareCommand?
     private var lastAppliedLED: String?
+    private var lastExternalConnected: Bool?
+    private var consecutiveFailureCount = 0
+    private var retryNotBefore: Date?
     private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var installed = false
+    private var hasEvaluatedStartupAuthPrompt = false
 
     private init() {
         settings = BatteryChargeSettings.load()
-        snapshot = BatteryService.snapshot()
+        snapshot = BatteryDetailedSnapshot()
         isHelperAuthorized = PrivilegedEnergySession.shared.isAuthorized
-        recordSample(from: snapshot)
+        isDaemonInstalled = PrivilegedEnergySession.shared.isDaemonInstalled
+        refresh()
     }
 
     public func install() {
@@ -464,13 +533,22 @@ public final class BatteryChargeController: ObservableObject {
         installed = true
 
         let workspaceCenter = NSWorkspace.shared.notificationCenter
+        // 休眠前必须同步执行适配器恢复，因此使用 queue: nil 直接在通知投递线程同步回调。
         sleepObserver = workspaceCenter.addObserver(
             forName: NSWorkspace.willSleepNotification,
             object: nil,
-            queue: .main
+            queue: nil
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleWillSleep()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleWillSleep()
+                }
+            } else {
+                DispatchQueue.main.sync {
+                    MainActor.assumeIsolated {
+                        self?.handleWillSleep()
+                    }
+                }
             }
         }
         wakeObserver = workspaceCenter.addObserver(
@@ -483,6 +561,21 @@ public final class BatteryChargeController: ObservableObject {
             }
         }
 
+        Task { [weak self] in
+            await Task.detached(priority: .utility) {
+                _ = PrivilegedEnergySession.shared.connectToDaemonIfAvailable()
+            }.value
+            guard let self else { return }
+            self.isDaemonInstalled = PrivilegedEnergySession.shared.isDaemonInstalled
+            self.isHelperAuthorized = PrivilegedEnergySession.shared.isAuthorized
+            if self.isHelperAuthorized {
+                self.needsStartupAuthPrompt = false
+            }
+            if self.settings.limitEnabled {
+                self.refresh()
+            }
+        }
+
         if settings.limitEnabled {
             ensureMonitorRunning()
         }
@@ -492,13 +585,20 @@ public final class BatteryChargeController: ObservableObject {
     public func prepareForTermination() {
         monitorTask?.cancel()
         monitorTask = nil
+        refreshTask?.cancel()
+        refreshTask = nil
+        privilegedWorkerTask?.cancel()
+        privilegedWorkerTask = nil
+        privilegedQueue.removeAll()
         if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         sleepObserver = nil
         wakeObserver = nil
 
         if PrivilegedEnergySession.shared.isAuthorized {
-            if settings.restoreOnQuit || dischargeActive || snapshot.smcProbe.backend == .chieCycle {
+            let backend = snapshot.smcProbe.backend
+            let isSoftwareEnforcedBackend = (backend == .chte || backend == .ch0bc || backend == .chieCycle)
+            if isSoftwareEnforcedBackend || settings.restoreOnQuit || dischargeActive {
                 _ = PrivilegedEnergySession.shared.applyBatterySMCIfAuthorized("smc reset")
             } else if snapshot.smcProbe.isAdapterInhibited {
                 _ = PrivilegedEnergySession.shared.applyBatterySMCIfAuthorized("smc adapter enable")
@@ -521,18 +621,128 @@ public final class BatteryChargeController: ObservableObject {
     }
 
     public func refresh() {
-        let latest = BatteryService.snapshot()
+        if refreshTask != nil {
+            pendingRefresh = true
+            return
+        }
+        refreshTask = Task { [weak self] in
+            await self?.runRefreshLoop()
+        }
+    }
+
+    private func refreshAsync() async {
+        if let existing = refreshTask {
+            pendingRefresh = true
+            await existing.value
+            return
+        }
+        let task = Task<Void, Never> { [weak self] in
+            await self?.runRefreshLoop()
+        }
+        refreshTask = task
+        await task.value
+    }
+
+    private func runRefreshLoop() async {
+        defer { refreshTask = nil }
+        while !Task.isCancelled {
+            pendingRefresh = false
+            let latest = await Task.detached(priority: .utility) {
+                if !PrivilegedEnergySession.shared.isAuthorized {
+                    _ = PrivilegedEnergySession.shared.connectToDaemonIfAvailable()
+                }
+                return BatteryService.snapshot()
+            }.value
+            guard !Task.isCancelled else { break }
+            applyRefreshedSnapshot(latest)
+            if !pendingRefresh { break }
+        }
+    }
+
+    private func applyRefreshedSnapshot(_ latest: BatteryDetailedSnapshot) {
+        if let previousExternal = lastExternalConnected, previousExternal != latest.externalConnected {
+            lastAppliedCommand = nil
+            lastAppliedLED = nil
+            consecutiveFailureCount = 0
+            retryNotBefore = nil
+        }
+        lastExternalConnected = latest.externalConnected
+
         snapshot = latest
+        hasLoadedSnapshot = true
+        isDaemonInstalled = PrivilegedEnergySession.shared.isDaemonInstalled
         isHelperAuthorized = PrivilegedEnergySession.shared.isAuthorized
+        if !hasEvaluatedStartupAuthPrompt {
+            hasEvaluatedStartupAuthPrompt = true
+            if settings.limitEnabled
+                && latest.isPresent
+                && latest.smcProbe.canControlCharging
+                && !isHelperAuthorized {
+                needsStartupAuthPrompt = true
+            }
+        }
+        if isHelperAuthorized || !settings.limitEnabled {
+            needsStartupAuthPrompt = false
+        }
         recordSample(from: latest)
         if needsBackgroundMonitoring, isHelperAuthorized {
             evaluateAndApply(allowPrompt: false)
         } else if !settings.limitEnabled && !dischargeActive && !topUpActive {
-            phase = .inactive
+            if isHelperAuthorized, latest.smcProbe.hasActiveHardwareLimit {
+                evaluateAndApply(allowPrompt: false)
+            } else {
+                phase = .inactive
+            }
         }
     }
 
     // MARK: 用户操作
+
+    public func dismissStartupAuthPrompt() {
+        needsStartupAuthPrompt = false
+    }
+
+    public func uninstallBackgroundService() {
+        guard !isAuthorizing else { return }
+        lastError = nil
+        lastNotice = nil
+        isAuthorizing = true
+        let prompt = L("battery.auth.once")
+        Task { [weak self] in
+            let outcome = await Task.detached(priority: .userInitiated) {
+                let result = PrivilegedEnergySession.shared.uninstallDaemon(prompt: prompt)
+                if case .cancelled = result {
+                    _ = PrivilegedEnergySession.shared.connectToDaemonIfAvailable()
+                }
+                return result
+            }.value
+            guard let self else { return }
+            self.isAuthorizing = false
+            self.isDaemonInstalled = PrivilegedEnergySession.shared.isDaemonInstalled
+            self.isHelperAuthorized = PrivilegedEnergySession.shared.isAuthorized
+            switch outcome {
+            case .ok:
+                self.settings.limitEnabled = false
+                self.settings.save()
+                self.topUpActive = false
+                self.dischargeActive = false
+                self.phase = .inactive
+                self.lastAppliedCommand = nil
+                self.lastAppliedLED = nil
+                self.needsStartupAuthPrompt = false
+                self.lastNotice = L("battery.daemon.uninstalled")
+                if self.viewVisibleCount == 0 && !self.needsBackgroundMonitoring {
+                    self.monitorTask?.cancel()
+                    self.monitorTask = nil
+                }
+                self.refresh()
+            case .cancelled:
+                self.lastNotice = L("battery.notice.authCancelled")
+            case .failed:
+                self.lastError = L("battery.daemon.uninstallFailed")
+            }
+        }
+    }
 
     public func setLimitEnabled(_ enabled: Bool) {
         lastError = nil
@@ -542,28 +752,60 @@ public final class BatteryChargeController: ObservableObject {
                 lastError = L("battery.error.unsupported")
                 return
             }
+            let previousEnabled = settings.limitEnabled
             settings.limitEnabled = true
             settings.save()
             lastAppliedCommand = nil
-            evaluateAndApply(allowPrompt: true)
+            let prompt = PrivilegedEnergySession.shared.isDaemonInstalled
+                ? L("battery.auth.once")
+                : L("battery.daemon.installPrompt")
+            evaluateAndApply(
+                allowPrompt: true,
+                action: .enableLimit(previousEnabled: previousEnabled),
+                prompt: prompt
+            )
             ensureMonitorRunning()
         } else {
+            let previousEnabled = settings.limitEnabled
+            let previousTopUp = topUpActive
+            let previousDischarge = dischargeActive
             settings.limitEnabled = false
             settings.save()
+            needsStartupAuthPrompt = false
             topUpActive = false
             dischargeActive = false
-            phase = .inactive
             lastAppliedCommand = nil
-            if PrivilegedEnergySession.shared.isAuthorized || snapshot.smcProbe.isChargeInhibited || snapshot.smcProbe.isAdapterInhibited {
-                runPrivilegedCommands(["smc reset"], allowPrompt: snapshot.smcProbe.isChargeInhibited || snapshot.smcProbe.isAdapterInhibited) { [weak self] ok in
-                    if ok {
-                        self?.lastNotice = L("battery.notice.restored")
+            let hardwareLimited = snapshot.smcProbe.hasActiveHardwareLimit
+            if PrivilegedEnergySession.shared.isAuthorized || hardwareLimited {
+                consecutiveFailureCount = 0
+                retryNotBefore = nil
+                enqueuePrivilegedCommands(
+                    ["smc reset"],
+                    allowPrompt: hardwareLimited,
+                    action: .disableLimit(
+                        previousEnabled: previousEnabled,
+                        previousTopUp: previousTopUp,
+                        previousDischarge: previousDischarge
+                    )
+                ) { [weak self] outcome in
+                    guard let self else { return }
+                    if case .ok = outcome {
+                        self.phase = .inactive
+                        self.lastAppliedCommand = nil
+                        self.lastAppliedLED = nil
+                        self.lastNotice = L("battery.notice.restored")
+                        if self.viewVisibleCount == 0 && !self.needsBackgroundMonitoring {
+                            self.monitorTask?.cancel()
+                            self.monitorTask = nil
+                        }
                     }
                 }
-            }
-            if viewVisibleCount == 0 {
-                monitorTask?.cancel()
-                monitorTask = nil
+            } else {
+                phase = .inactive
+                if viewVisibleCount == 0 {
+                    monitorTask?.cancel()
+                    monitorTask = nil
+                }
             }
         }
     }
@@ -571,11 +813,15 @@ public final class BatteryChargeController: ObservableObject {
     public func setChargeLimit(_ percent: Int) {
         let clamped = min(BatteryChargeSettings.maxChargeLimit, max(BatteryChargeSettings.minChargeLimit, percent))
         guard clamped != settings.chargeLimitPercent else { return }
+        let previousLimit = settings.chargeLimitPercent
         settings.chargeLimitPercent = clamped
         settings.save()
         lastAppliedCommand = nil
         if settings.limitEnabled {
-            evaluateAndApply(allowPrompt: true)
+            evaluateAndApply(
+                allowPrompt: true,
+                action: .changeLimit(previousLimit: previousLimit)
+            )
         }
     }
 
@@ -586,6 +832,8 @@ public final class BatteryChargeController: ObservableObject {
         }
         settings.save()
         lastAppliedCommand = nil
+        consecutiveFailureCount = 0
+        retryNotBefore = nil
         if settings.limitEnabled {
             evaluateAndApply(allowPrompt: false)
         }
@@ -598,6 +846,8 @@ public final class BatteryChargeController: ObservableObject {
         }
         settings.save()
         lastAppliedCommand = nil
+        consecutiveFailureCount = 0
+        retryNotBefore = nil
         if settings.limitEnabled || topUpActive {
             evaluateAndApply(allowPrompt: false)
         }
@@ -609,6 +859,7 @@ public final class BatteryChargeController: ObservableObject {
     }
 
     public func setMagSafeLEDMode(_ mode: BatteryMagSafeLEDMode) {
+        let previousMode = settings.magsafeLEDMode
         settings.magsafeLEDMode = mode
         settings.save()
         lastAppliedLED = nil
@@ -622,8 +873,16 @@ public final class BatteryChargeController: ObservableObject {
         case .matchState:
             cmd = BatteryChargePolicy.ledCommand(for: .matchState, phase: phase, probe: snapshot.smcProbe) ?? "smc led auto"
         }
-        runPrivilegedCommands([cmd], allowPrompt: true) { [weak self] ok in
-            if ok { self?.lastAppliedLED = cmd }
+        consecutiveFailureCount = 0
+        retryNotBefore = nil
+        enqueuePrivilegedCommands(
+            [cmd],
+            allowPrompt: true,
+            action: .magsafeLED(previousMode: previousMode)
+        ) { [weak self] outcome in
+            if case .ok = outcome {
+                self?.lastAppliedLED = cmd
+            }
         }
     }
 
@@ -631,15 +890,25 @@ public final class BatteryChargeController: ObservableObject {
         lastError = nil
         lastNotice = nil
         if topUpActive {
+            let previousTopUp = topUpActive
+            let previousDischarge = dischargeActive
             topUpActive = false
             lastAppliedCommand = nil
-            evaluateAndApply(allowPrompt: false)
+            evaluateAndApply(
+                allowPrompt: false,
+                action: .topUp(previousTopUp: previousTopUp, previousDischarge: previousDischarge)
+            )
             return
         }
+        let previousTopUp = topUpActive
+        let previousDischarge = dischargeActive
         dischargeActive = false
         topUpActive = true
         lastAppliedCommand = nil
-        evaluateAndApply(allowPrompt: true)
+        evaluateAndApply(
+            allowPrompt: true,
+            action: .topUp(previousTopUp: previousTopUp, previousDischarge: previousDischarge)
+        )
         ensureMonitorRunning()
     }
 
@@ -647,14 +916,30 @@ public final class BatteryChargeController: ObservableObject {
         lastError = nil
         lastNotice = nil
         if dischargeActive {
+            let previousDischarge = dischargeActive
+            let previousTopUp = topUpActive
             dischargeActive = false
             lastAppliedCommand = nil
             if settings.limitEnabled {
-                evaluateAndApply(allowPrompt: false)
-            } else {
-                runPrivilegedCommands(["smc adapter enable"], allowPrompt: false) { [weak self] _ in
-                    self?.phase = .inactive
+                evaluateAndApply(
+                    allowPrompt: snapshot.smcProbe.isAdapterInhibited,
+                    action: .discharge(previousDischarge: previousDischarge, previousTopUp: previousTopUp)
+                )
+            } else if PrivilegedEnergySession.shared.isAuthorized || snapshot.smcProbe.isAdapterInhibited {
+                consecutiveFailureCount = 0
+                retryNotBefore = nil
+                enqueuePrivilegedCommands(
+                    ["smc adapter enable"],
+                    allowPrompt: snapshot.smcProbe.isAdapterInhibited,
+                    action: .discharge(previousDischarge: previousDischarge, previousTopUp: previousTopUp)
+                ) { [weak self] outcome in
+                    if case .ok = outcome {
+                        self?.phase = .inactive
+                        self?.lastAppliedCommand = nil
+                    }
                 }
+            } else {
+                phase = .inactive
             }
             return
         }
@@ -667,19 +952,29 @@ public final class BatteryChargeController: ObservableObject {
             lastNotice = L("battery.notice.alreadyAtTarget", floor)
             return
         }
+        let previousDischarge = dischargeActive
+        let previousTopUp = topUpActive
         topUpActive = false
         dischargeActive = true
         lastAppliedCommand = nil
-        evaluateAndApply(allowPrompt: true)
+        evaluateAndApply(
+            allowPrompt: true,
+            action: .discharge(previousDischarge: previousDischarge, previousTopUp: previousTopUp)
+        )
         ensureMonitorRunning()
     }
 
     public func authorizeHelper() {
         lastError = nil
         lastNotice = nil
-        runPrivilegedCommands(["smc probe"], allowPrompt: true) { [weak self] ok in
+        consecutiveFailureCount = 0
+        retryNotBefore = nil
+        let prompt = PrivilegedEnergySession.shared.isDaemonInstalled
+            ? L("battery.auth.once")
+            : L("battery.daemon.installPrompt")
+        enqueuePrivilegedCommands(["smc probe"], allowPrompt: true, prompt: prompt, action: .authorize) { [weak self] outcome in
             guard let self else { return }
-            if ok {
+            if case .ok = outcome {
                 self.lastNotice = L("battery.notice.authorized")
                 if self.settings.limitEnabled {
                     self.lastAppliedCommand = nil
@@ -692,17 +987,20 @@ public final class BatteryChargeController: ObservableObject {
     public func resetSMCToDefaults() {
         lastError = nil
         lastNotice = nil
-        settings.limitEnabled = false
-        settings.magsafeLEDMode = .auto
-        settings.save()
-        topUpActive = false
-        dischargeActive = false
-        phase = .inactive
-        lastAppliedCommand = nil
-        lastAppliedLED = nil
-        runPrivilegedCommands(["smc reset"], allowPrompt: true) { [weak self] ok in
-            if ok {
-                self?.lastNotice = L("battery.notice.restored")
+        consecutiveFailureCount = 0
+        retryNotBefore = nil
+        enqueuePrivilegedCommands(["smc reset"], allowPrompt: true, action: .reset) { [weak self] outcome in
+            guard let self else { return }
+            if case .ok = outcome {
+                self.settings.limitEnabled = false
+                self.settings.magsafeLEDMode = .auto
+                self.settings.save()
+                self.topUpActive = false
+                self.dischargeActive = false
+                self.phase = .inactive
+                self.lastAppliedCommand = nil
+                self.lastAppliedLED = nil
+                self.lastNotice = L("battery.notice.restored")
             }
         }
     }
@@ -721,6 +1019,12 @@ public final class BatteryChargeController: ObservableObject {
 
     // MARK: 内部调度与执行
 
+    nonisolated static func failureBackoffSeconds(forFailureCount count: Int) -> TimeInterval {
+        guard count > 0 else { return 0 }
+        let exponent = Double(min(count - 1, 6))
+        return min(300, 5 * pow(2, exponent))
+    }
+
     private var needsBackgroundMonitoring: Bool {
         settings.limitEnabled || topUpActive || dischargeActive
     }
@@ -734,25 +1038,33 @@ public final class BatteryChargeController: ObservableObject {
                     : 15_000_000_000
                 try? await Task.sleep(nanoseconds: intervalNs)
                 guard !Task.isCancelled else { break }
-                self?.refresh()
+                await self?.refreshAsync()
             }
         }
     }
 
     private func handleWillSleep() {
-        // 休眠前务必恢复被切断的适配器供电，避免合盖后意外把电池耗干。
+        // 休眠前务必同步恢复被切断的适配器供电，避免合盖后意外把电池耗干。
         if PrivilegedEnergySession.shared.isAuthorized,
-           (dischargeActive || snapshot.smcProbe.isAdapterInhibited) {
+           (dischargeActive || lastAppliedCommand == .cutAdapter || snapshot.smcProbe.isAdapterInhibited) {
             _ = PrivilegedEnergySession.shared.applyBatterySMCIfAuthorized("smc adapter enable")
             lastAppliedCommand = nil
         }
     }
 
     private func handleDidWake() {
+        lastAppliedCommand = nil
+        lastAppliedLED = nil
+        consecutiveFailureCount = 0
+        retryNotBefore = nil
         refresh()
     }
 
-    private func evaluateAndApply(allowPrompt: Bool) {
+    private func evaluateAndApply(
+        allowPrompt: Bool,
+        action: PrivilegedActionKind = .policyEvaluation,
+        prompt: String? = nil
+    ) {
         let decision = BatteryChargePolicy.evaluate(
             snapshot: snapshot,
             settings: settings,
@@ -760,27 +1072,68 @@ public final class BatteryChargeController: ObservableObject {
             topUpActive: topUpActive,
             dischargeActive: dischargeActive
         )
-        phase = decision.phase
-        if decision.clearTopUp { topUpActive = false }
-        if decision.clearDischarge { dischargeActive = false }
 
         var commands: [String] = []
-        if decision.command != .none, decision.command != lastAppliedCommand {
+        let needsCommand: Bool
+        if decision.command == .none {
+            needsCommand = false
+        } else if snapshot.smcProbe.smcAccessible {
+            needsCommand = !BatteryChargePolicy.hardwareMatches(command: decision.command, probe: snapshot.smcProbe)
+        } else {
+            needsCommand = decision.command != lastAppliedCommand
+        }
+        if needsCommand {
             commands.append(contentsOf: smcCommands(for: decision.command))
         }
-        if let led = decision.ledCommand, led != lastAppliedLED {
+
+        let needsLED = decision.ledCommand != nil && decision.ledCommand != lastAppliedLED
+        if needsLED, let led = decision.ledCommand {
             commands.append(led)
         }
-        guard !commands.isEmpty else { return }
+
+        // 用户主动开启限制但当前硬件恰好已满足指令（例如 50% 开启 80% 上限）时，仍先完成一次授权探针。
+        let needsBootstrapAuth = allowPrompt
+            && !PrivilegedEnergySession.shared.isAuthorized
+            && commands.isEmpty
+            && decision.command != .none
+        if needsBootstrapAuth {
+            commands.append("smc probe")
+        }
+
+        guard !commands.isEmpty else {
+            phase = decision.phase
+            if decision.clearTopUp { topUpActive = false }
+            if decision.clearDischarge { dischargeActive = false }
+            if decision.command != .none { lastAppliedCommand = decision.command }
+            return
+        }
+
+        if !allowPrompt {
+            if let retryNotBefore, Date() < retryNotBefore {
+                return
+            }
+        } else {
+            consecutiveFailureCount = 0
+            retryNotBefore = nil
+        }
 
         let targetCommand = decision.command
-        let targetLED = decision.ledCommand
-        runPrivilegedCommands(commands, allowPrompt: allowPrompt) { [weak self] ok in
+        let targetLED = needsLED ? decision.ledCommand : nil
+        enqueuePrivilegedCommands(commands, allowPrompt: allowPrompt, prompt: prompt, action: action) { [weak self] outcome in
             guard let self else { return }
-            if ok {
-                if targetCommand != .none { self.lastAppliedCommand = targetCommand }
-                if let targetLED { self.lastAppliedLED = targetLED }
+            guard case .ok = outcome else { return }
+            self.phase = decision.phase
+            if decision.clearTopUp { self.topUpActive = false }
+            if decision.clearDischarge { self.dischargeActive = false }
+            if targetCommand != .none {
+                self.lastAppliedCommand = targetCommand
+                if !needsBootstrapAuth,
+                   self.snapshot.smcProbe.smcAccessible,
+                   !BatteryChargePolicy.hardwareMatches(command: targetCommand, probe: self.snapshot.smcProbe) {
+                    self.recordFailureBackoff()
+                }
             }
+            if let targetLED { self.lastAppliedLED = targetLED }
         }
     }
 
@@ -813,60 +1166,141 @@ public final class BatteryChargeController: ObservableObject {
         }
     }
 
-    private func runPrivilegedCommands(
+    private func enqueuePrivilegedCommands(
         _ commands: [String],
         allowPrompt: Bool,
-        completion: (@MainActor (Bool) -> Void)? = nil
+        prompt: String? = nil,
+        action: PrivilegedActionKind,
+        completion: (@MainActor (PrivilegedEnergySession.BatteryHelperOutcome) -> Void)? = nil
     ) {
         guard !commands.isEmpty else { return }
         if !allowPrompt && !PrivilegedEnergySession.shared.isAuthorized {
             return
         }
-        isAuthorizing = true
-        lastError = nil
-        Task {
-            let result: PrivilegedEnergySession.BatteryHelperOutcome = await Task.detached(priority: .userInitiated) {
-                var lastOutcome: PrivilegedEnergySession.BatteryHelperOutcome = .ok("")
-                for command in commands {
-                    let outcome = allowPrompt
-                        ? PrivilegedEnergySession.shared.applyBatterySMC(command)
-                        : PrivilegedEnergySession.shared.applyBatterySMCIfAuthorized(command)
-                    lastOutcome = outcome
-                    if case .ok = outcome {
-                        continue
-                    } else {
-                        break
-                    }
-                }
-                return lastOutcome
-            }.value
+        // 避免后台 2 秒巡检在已有写入队列时无限堆积重复批次。
+        if action.isBackgroundPolicy && !allowPrompt {
+            if privilegedWorkerTask != nil || privilegedQueue.contains(where: { $0.action.isBackgroundPolicy }) {
+                return
+            }
+        }
+        privilegedQueue.append(
+            PrivilegedBatch(
+                commands: commands,
+                allowPrompt: allowPrompt,
+                prompt: prompt,
+                action: action,
+                completion: completion
+            )
+        )
+        startPrivilegedWorkerIfNeeded()
+    }
 
+    private func startPrivilegedWorkerIfNeeded() {
+        guard privilegedWorkerTask == nil else { return }
+        privilegedWorkerTask = Task { [weak self] in
+            await self?.drainPrivilegedQueue()
+        }
+    }
+
+    private func drainPrivilegedQueue() async {
+        defer {
             isAuthorizing = false
+            privilegedWorkerTask = nil
+        }
+        while !Task.isCancelled, !privilegedQueue.isEmpty {
+            let batch = privilegedQueue.removeFirst()
+            if !batch.allowPrompt && !PrivilegedEnergySession.shared.isAuthorized {
+                continue
+            }
+            isAuthorizing = true
+            lastError = nil
+
+            let commands = batch.commands
+            let allowPrompt = batch.allowPrompt
+            let prompt = batch.prompt
+            let (result, updatedSnapshot): (PrivilegedEnergySession.BatteryHelperOutcome, BatteryDetailedSnapshot?) =
+                await Task.detached(priority: .userInitiated) {
+                    var lastOutcome: PrivilegedEnergySession.BatteryHelperOutcome = .ok("")
+                    for command in commands {
+                        let outcome = allowPrompt
+                            ? PrivilegedEnergySession.shared.applyBatterySMC(command, prompt: prompt)
+                            : PrivilegedEnergySession.shared.applyBatterySMCIfAuthorized(command)
+                        lastOutcome = outcome
+                        if case .ok = outcome {
+                            continue
+                        } else {
+                            break
+                        }
+                    }
+                    if case .ok = lastOutcome {
+                        return (lastOutcome, BatteryService.snapshot())
+                    }
+                    return (lastOutcome, nil)
+                }.value
+
+            guard !Task.isCancelled else { break }
+            isDaemonInstalled = PrivilegedEnergySession.shared.isDaemonInstalled
             isHelperAuthorized = PrivilegedEnergySession.shared.isAuthorized
+            if isHelperAuthorized || !settings.limitEnabled {
+                needsStartupAuthPrompt = false
+            }
 
             switch result {
             case .ok:
-                let updated = BatteryService.snapshot()
-                snapshot = updated
-                recordSample(from: updated)
-                completion?(true)
-            case .cancelled:
-                // 用户点取消授权时回退刚开启的临时开关，不显示吓人的报错。
-                if !isHelperAuthorized {
-                    if settings.limitEnabled && lastAppliedCommand == nil {
-                        settings.limitEnabled = false
-                        settings.save()
-                        phase = .inactive
-                    }
-                    topUpActive = false
-                    dischargeActive = false
+                consecutiveFailureCount = 0
+                retryNotBefore = nil
+                if let updatedSnapshot {
+                    lastExternalConnected = updatedSnapshot.externalConnected
+                    snapshot = updatedSnapshot
+                    hasLoadedSnapshot = true
+                    recordSample(from: updatedSnapshot)
                 }
+                batch.completion?(result)
+            case .cancelled:
+                rollbackCancelledAction(batch.action)
                 lastNotice = L("battery.notice.authCancelled")
-                completion?(false)
+                batch.completion?(result)
             case .failed:
+                recordFailureBackoff()
                 lastError = L("battery.error.smcFailed")
-                completion?(false)
+                batch.completion?(result)
             }
+        }
+    }
+
+    private func recordFailureBackoff() {
+        consecutiveFailureCount += 1
+        let delay = Self.failureBackoffSeconds(forFailureCount: consecutiveFailureCount)
+        retryNotBefore = Date().addingTimeInterval(delay)
+    }
+
+    private func rollbackCancelledAction(_ action: PrivilegedActionKind) {
+        switch action {
+        case let .enableLimit(previousEnabled):
+            settings.limitEnabled = previousEnabled
+            settings.save()
+            if !previousEnabled {
+                phase = .inactive
+            }
+        case let .disableLimit(previousEnabled, previousTopUp, previousDischarge):
+            settings.limitEnabled = previousEnabled
+            settings.save()
+            topUpActive = previousTopUp
+            dischargeActive = previousDischarge
+        case let .changeLimit(previousLimit):
+            settings.chargeLimitPercent = previousLimit
+            settings.save()
+        case let .topUp(previousTopUp, previousDischarge):
+            topUpActive = previousTopUp
+            dischargeActive = previousDischarge
+        case let .discharge(previousDischarge, previousTopUp):
+            dischargeActive = previousDischarge
+            topUpActive = previousTopUp
+        case let .magsafeLED(previousMode):
+            settings.magsafeLEDMode = previousMode
+            settings.save()
+        case .authorize, .reset, .policyEvaluation:
+            break
         }
     }
 

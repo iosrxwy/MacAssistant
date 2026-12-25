@@ -560,7 +560,7 @@ struct LaunchItemsView: View {
         errorMessage = nil
         statusBanner = nil
         let title = item.presentation.title
-        Task {
+        Task { @MainActor in
             do {
                 try await Task.detached(priority: .userInitiated) {
                     try LaunchItemsService.setEnabled(item, enabled: enabled)
@@ -572,6 +572,9 @@ struct LaunchItemsView: View {
                     LaunchItemsService.scan()
                 }.value
                 items = refreshed
+            } catch LaunchItemError.cancelled {
+                statusBanner = nil
+                errorMessage = nil
             } catch {
                 errorMessage = error.localizedDescription
             }

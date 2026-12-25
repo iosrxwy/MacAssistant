@@ -8,7 +8,9 @@ struct DashboardView: View {
     @State private var cpuFraction: Double?
     @State private var networkRate = NetworkRateSnapshot.empty
     @State private var history: [UsageHistorySample] = []
-    @State private var sampler = SystemLiveSampler()
+    @State private var sampler: SystemLiveSampler?
+    @State private var isRefreshing = false
+    @State private var manualRefreshTask: Task<Void, Never>?
     @State private var live = true
 
     private let columns = [GridItem(.adaptive(minimum: 230), spacing: 14)]
@@ -29,25 +31,32 @@ struct DashboardView: View {
             .controlSize(.small)
             .help(L("dashboard.live.help"))
             Button {
-                apply(tick())
+                manualRefreshTask?.cancel()
+                manualRefreshTask = Task {
+                    await refreshSample()
+                }
             } label: {
                 Label(L("dashboard.refresh"), systemImage: "arrow.clockwise")
             }
             .softActionButtonStyle(.secondary)
         }
         .task(id: live) {
-            apply(tick())
+            await refreshSample()
             if live {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 if !Task.isCancelled {
-                    apply(tick())
+                    await refreshSample()
                 }
             }
             while live, !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 guard !Task.isCancelled else { break }
-                apply(tick())
+                await refreshSample()
             }
+        }
+        .onDisappear {
+            manualRefreshTask?.cancel()
+            manualRefreshTask = nil
         }
     }
 
@@ -242,11 +251,24 @@ struct DashboardView: View {
         }
     }
 
-    private func tick() -> SystemLiveSample {
-        var next = sampler
-        let sample = next.tick()
-        sampler = next
-        return sample
+    private func refreshSample() async {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        defer { isRefreshing = false }
+
+        let currentSampler = sampler
+        let result: (SystemLiveSampler, SystemLiveSample) = await Task.detached(priority: .utility) {
+            let now = Date()
+            let cpu = SystemInfoService.cpuTicks()
+            let counters = NetworkService.linkCounters()
+            let snapshot = SystemInfoService.snapshot()
+            var next = currentSampler ?? SystemLiveSampler(now: now, cpu: cpu, counters: counters)
+            let sample = next.tick(now: now, snapshot: snapshot, cpu: cpu, counters: counters)
+            return (next, sample)
+        }.value
+        guard !Task.isCancelled else { return }
+        sampler = result.0
+        apply(result.1)
     }
 
     private func apply(_ sample: SystemLiveSample) {
@@ -294,9 +316,11 @@ private struct DashboardJumpButton<Content: View>: View {
     var accessibilityTitle: String? = nil
     var accessibilityValueText: String? = nil
     @ViewBuilder var content: () -> Content
+    @State private var isHovered = false
 
     var body: some View {
         Button {
+            popCursorIfNeeded()
             workspace.request(destination)
         } label: {
             content()
@@ -304,16 +328,27 @@ private struct DashboardJumpButton<Content: View>: View {
         .buttonStyle(.plain)
         .contentShape(Rectangle())
         .onHover { hovering in
+            guard hovering != isHovered else { return }
+            isHovered = hovering
             if hovering {
                 NSCursor.pointingHand.push()
             } else {
                 NSCursor.pop()
             }
         }
+        .onDisappear {
+            popCursorIfNeeded()
+        }
         .help(L("root.accessibility.open", destination.sidebarItem.title))
         .accessibilityLabel(accessibilityTitle ?? destination.sidebarItem.title)
         .accessibilityValue(accessibilityValueText ?? "")
         .accessibilityHint(L("root.accessibility.open", destination.sidebarItem.title))
         .accessibilityIdentifier(identifier)
+    }
+
+    private func popCursorIfNeeded() {
+        guard isHovered else { return }
+        isHovered = false
+        NSCursor.pop()
     }
 }

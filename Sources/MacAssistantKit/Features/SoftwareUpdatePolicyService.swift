@@ -1,8 +1,9 @@
+import CoreFoundation
 import Foundation
 
 /// macOS 系统「软件更新」自动检查 / 下载 / 安装的策略。
 ///
-/// 只写 Apple 公开的 `com.apple.SoftwareUpdate` 偏好和 `softwareupdate --schedule`，
+/// 只写 Apple 公开的 `com.apple.SoftwareUpdate` 偏好，
 /// 不伪装系统版本、不改 hosts、不停 `softwareupdated`。
 public struct SoftwareUpdatePolicy: Equatable, Sendable {
     public var automaticCheckEnabled: Bool
@@ -44,6 +45,11 @@ public struct SoftwareUpdatePolicy: Equatable, Sendable {
         return flags.contains(true) && flags.contains(false)
     }
 
+    /// 系统数据文件或安全更新自动安装中至少有一项已被关闭。
+    public var disablesSecurityDataUpdates: Bool {
+        !configDataInstall || !criticalUpdateInstall
+    }
+
     public static let automatic = SoftwareUpdatePolicy(
         automaticCheckEnabled: true,
         automaticDownload: true,
@@ -59,6 +65,15 @@ public struct SoftwareUpdatePolicy: Equatable, Sendable {
             criticalUpdateInstall: true,
             writeSecurityDataKeys: includingSecurityData
         )
+    }
+
+    /// 重新开启自动更新时，如果安全/系统数据更新当前有任意一项被关掉，始终一并恢复为 true。
+    public static func reenabled(
+        from current: SoftwareUpdatePolicy,
+        includingSecurityData: Bool = false
+    ) -> SoftwareUpdatePolicy {
+        let shouldRestoreSecurity = includingSecurityData || current.disablesSecurityDataUpdates
+        return .automatic(includingSecurityData: shouldRestoreSecurity)
     }
 
     public static let suppressed = SoftwareUpdatePolicy(
@@ -94,6 +109,7 @@ public enum SoftwareUpdatePolicyError: LocalizedError, Equatable {
 
 /// 读写系统 Software Update 偏好。读不必提权；写走 `AdminRunner` 白名单。
 public enum SoftwareUpdatePolicyService {
+    public static let domainIdentifier = "com.apple.SoftwareUpdate"
     public static let domainPath = "/Library/Preferences/com.apple.SoftwareUpdate"
     public static let plistURL = URL(fileURLWithPath: domainPath + ".plist")
 
@@ -104,6 +120,14 @@ public enum SoftwareUpdatePolicyService {
         "ConfigDataInstall",
         "CriticalUpdateInstall",
         "RecommendedUpdates"
+    ]
+
+    private static let policyBoolKeys: [String] = [
+        "AutomaticCheckEnabled",
+        "AutomaticDownload",
+        "AutomaticallyInstallMacOSUpdates",
+        "ConfigDataInstall",
+        "CriticalUpdateInstall"
     ]
 
     /// Ventura+ 的「系统设置 → 通用 → 软件更新」，旧版作后备。
@@ -122,20 +146,34 @@ public enum SoftwareUpdatePolicyService {
         )
     }
 
-    /// 读不到 plist 时按苹果默认（自动更新开着）处理，不把权限不足伪装成「已关闭」。
+    /// 读不到 plist 时通过 `CFPreferencesCopyValue` 兜底读取 cfprefsd 缓存；均缺失则按苹果默认（自动更新开着）处理。
     public static func read(from plist: [String: Any]? = nil) -> SoftwareUpdatePolicy {
         if let plist {
             return policy(from: plist)
         }
-        guard let values = NSDictionary(contentsOf: plistURL) as? [String: Any] else {
-            return .automatic
+        var merged = (NSDictionary(contentsOf: plistURL) as? [String: Any]) ?? [:]
+        let domain = domainIdentifier as CFString
+        CFPreferencesSynchronize(domain, kCFPreferencesAnyUser, kCFPreferencesCurrentHost)
+        for key in policyBoolKeys {
+            if let value = CFPreferencesCopyValue(
+                key as CFString,
+                domain,
+                kCFPreferencesAnyUser,
+                kCFPreferencesCurrentHost
+            ) ?? CFPreferencesCopyValue(
+                key as CFString,
+                domain,
+                kCFPreferencesAnyUser,
+                kCFPreferencesAnyHost
+            ) {
+                merged[key] = value
+            }
         }
-        return policy(from: values)
+        return policy(from: merged)
     }
 
     public static func shellLines(for policy: SoftwareUpdatePolicy) -> [String] {
         var lines = [
-            "softwareupdate --schedule \(policy.automaticCheckEnabled ? "on" : "off")",
             defaultsWriteBoolLine("AutomaticCheckEnabled", policy.automaticCheckEnabled),
             defaultsWriteBoolLine("AutomaticDownload", policy.automaticDownload),
             defaultsWriteBoolLine("AutomaticallyInstallMacOSUpdates", policy.automaticallyInstallMacOSUpdates)
@@ -165,10 +203,6 @@ public enum SoftwareUpdatePolicyService {
         for policy: SoftwareUpdatePolicy
     ) throws -> [AdminRunner.PrivilegedCommand] {
         var commands = [
-            try AdminRunner.PrivilegedCommand(
-                executable: "/usr/sbin/softwareupdate",
-                arguments: ["--schedule", policy.automaticCheckEnabled ? "on" : "off"]
-            ),
             try defaultsWriteBool("AutomaticCheckEnabled", policy.automaticCheckEnabled),
             try defaultsWriteBool("AutomaticDownload", policy.automaticDownload),
             try defaultsWriteBool("AutomaticallyInstallMacOSUpdates", policy.automaticallyInstallMacOSUpdates)

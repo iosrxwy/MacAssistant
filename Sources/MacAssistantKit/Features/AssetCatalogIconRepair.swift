@@ -28,11 +28,22 @@ public enum AssetCatalogIconRepair {
     }
 
     public static func repair(in app: URL) throws -> [Removal] {
+        let fm = FileManager.default
         var removals: [Removal] = []
         for catalog in catalogURLs(in: app) {
+            let stagingURL = catalog
+                .deletingLastPathComponent()
+                .appendingPathComponent(".\(catalog.lastPathComponent).repair-\(UUID().uuidString).tmp")
+            defer {
+                try? fm.removeItem(at: stagingURL)
+            }
+            try fm.copyItem(at: catalog, to: stagingURL)
             let names = try MAAssetCatalogIconRepair.removeTargetRenditionsInCatalog(
-                atPath: catalog.path
+                atPath: stagingURL.path
             )
+            if !names.isEmpty {
+                _ = try fm.replaceItemAt(catalog, withItemAt: stagingURL, backupItemName: nil, options: [])
+            }
             removals += names.map {
                 Removal(catalogFileName: catalog.lastPathComponent, renditionName: $0)
             }

@@ -1,13 +1,30 @@
+import Darwin
 import Foundation
 import IOBluetooth
 import IOKit
 
-/// `IOBluetoothPreference*` 在框架里导出，但没有写进公开头文件。菜单栏开关蓝牙用的就是这对函数。
-@_silgen_name("IOBluetoothPreferenceGetControllerPowerState")
-private func duoBluetoothPowerState() -> Int32
+/// `IOBluetoothPreferenceSetControllerPowerState` 在框架里导出，但没有写进公开头文件。
+/// 用 `dlopen`/`dlsym` 运行时解析，避免未来系统移除该私有符号导致启动期动态链接崩溃。
+private enum DuoBluetoothPowerSPI {
+    private typealias Setter = @convention(c) (Int32) -> Void
 
-@_silgen_name("IOBluetoothPreferenceSetControllerPowerState")
-private func duoBluetoothSetPowerState(_ state: Int32)
+    private static let setter: Setter? = {
+        guard let handle = dlopen(
+            "/System/Library/Frameworks/IOBluetooth.framework/IOBluetooth",
+            RTLD_LAZY
+        ), let symbol = dlsym(handle, "IOBluetoothPreferenceSetControllerPowerState") else {
+            return nil
+        }
+        return unsafeBitCast(symbol, to: Setter.self)
+    }()
+
+    @discardableResult
+    static func setPowerState(_ state: Int32) -> Bool {
+        guard let setter else { return false }
+        setter(state)
+        return true
+    }
+}
 
 struct DuoBluetoothDevice: Identifiable, Equatable {
     var id: String { address }
@@ -90,7 +107,11 @@ final class DuoBluetoothModel: ObservableObject {
 
     func setPower(_ on: Bool) {
         guard IOBluetoothHostController.default() != nil else { return }
-        duoBluetoothSetPowerState(on ? 1 : 0)
+        guard DuoBluetoothPowerSPI.setPowerState(on ? 1 : 0) else {
+            readPower()
+            reloadDevices()
+            return
+        }
         poweredOn = on
         if !on {
             connectGeneration += 1
@@ -98,11 +119,16 @@ final class DuoBluetoothModel: ObservableObject {
             pendingAddress = nil
         }
         reloadDevices()
-        guard on, pendingAddress != nil else { return }
+        let hasPending = on && pendingAddress != nil
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             let model = self
             Task { @MainActor in
-                model?.resumePendingConnect()
+                guard let model else { return }
+                if hasPending {
+                    model.resumePendingConnect()
+                } else {
+                    model.refresh()
+                }
             }
         }
     }
@@ -114,6 +140,12 @@ final class DuoBluetoothModel: ObservableObject {
             connectingAddress = nil
             _ = device.closeConnection()
             refresh()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                let model = self
+                Task { @MainActor in
+                    model?.refresh()
+                }
+            }
             return
         }
         if poweredOn != true {
@@ -141,7 +173,10 @@ final class DuoBluetoothModel: ObservableObject {
 
     private func resumePendingConnect() {
         readPower()
-        guard poweredOn == true, let pending = pendingAddress else { return }
+        guard poweredOn == true, let pending = pendingAddress else {
+            reloadDevices()
+            return
+        }
         pendingAddress = nil
         guard let device = IOBluetoothDevice(addressString: pending), !device.isConnected() else {
             reloadDevices()

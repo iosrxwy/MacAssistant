@@ -7,6 +7,7 @@ struct MemoryView: View {
     @State private var snapshot: MemorySnapshot?
     @State private var processes: [ProcessMemoryInfo] = []
     @State private var processByPID: [Int32: ProcessMemoryInfo] = [:]
+    @State private var mainProcessByBundle: [String: ProcessMemoryInfo] = [:]
     @State private var selectedID: String?
     @State private var query = ""
     @State private var sort: ProcessListSort = .memory
@@ -29,6 +30,10 @@ struct MemoryView: View {
     @State private var loadGeneration = 0
     @State private var isLoading = false
     @State private var terminateRefreshTask: Task<Void, Never>?
+    @State private var detailTask: Task<Void, Never>?
+    @State private var detailRequestID = 0
+    @State private var sampleTask: Task<Void, Never>?
+    @State private var sampleRequestID = 0
     @State private var dataVersion = 0
     @State private var derivedCache = MemoryListDerivedCache()
 
@@ -84,7 +89,7 @@ struct MemoryView: View {
             guard let app = ProcessLineage.owningApplication(
                 for: process,
                 byPID: processByPID,
-                allProcesses: processes
+                mainByBundle: mainProcessByBundle
             ) else { return false }
             return app.displayName.localizedCaseInsensitiveContains(needle)
         }
@@ -151,6 +156,14 @@ struct MemoryView: View {
         .onDisappear {
             terminateRefreshTask?.cancel()
             terminateRefreshTask = nil
+            detailTask?.cancel()
+            detailTask = nil
+            detailRequestID &+= 1
+            detailLoading = false
+            sampleTask?.cancel()
+            sampleTask = nil
+            sampleRequestID &+= 1
+            sampling = false
         }
         .alert(item: $pendingSignal) { pending in
             confirmation(for: pending)
@@ -506,6 +519,7 @@ struct MemoryView: View {
                 newProcesses.map { ($0.pid, $0) },
                 uniquingKeysWith: { first, _ in first }
             )
+            mainProcessByBundle = ProcessLineage.mainProcessesByBundle(newProcesses)
             dataVersion &+= 1
         }
         if process(for: selectedID, among: processes) == nil {
@@ -687,7 +701,7 @@ struct MemoryView: View {
         let owningApp = ProcessLineage.owningApplication(
             for: process,
             byPID: processByPID,
-            allProcesses: processes
+            mainByBundle: mainProcessByBundle
         )
         // 不在应用组里的命令行子进程，用带 App 图标的小徽标明确标出「由哪个 App 启动」；
         // 没有启动者但有归属 App（如 agy → Antigravity）时，用归属 App 的图标和名称作徽标。
@@ -706,7 +720,7 @@ struct MemoryView: View {
         return ProcessListEntry(
             id: "p:\(process.pid)",
             title: process.displayName,
-            subtitle: processSubtitle(process, badgeName: badge?.name),
+            subtitle: processSubtitle(process, badgeName: badge?.name, owningApp: owningApp),
             stopped: process.isStopped,
             fresh: isFresh(process.pid),
             cpuPercent: process.cpuPercent,
@@ -718,7 +732,11 @@ struct MemoryView: View {
         )
     }
 
-    private func processSubtitle(_ process: ProcessMemoryInfo, badgeName: String? = nil) -> String {
+    private func processSubtitle(
+        _ process: ProcessMemoryInfo,
+        badgeName: String? = nil,
+        owningApp: ProcessMemoryInfo?
+    ) -> String {
         let pid = "PID \(process.pid)"
         var parts: [String] = []
         // 归属软件：node → rea-agents / Claude Code 等；来源 App 由标题行徽标或分组头表达。
@@ -727,7 +745,7 @@ struct MemoryView: View {
             if attribution.owner.caseInsensitiveCompare(badgeName ?? "") != .orderedSame {
                 parts.append(attribution.owner)
             }
-        } else if ProcessLineage.owningApplication(for: process, byPID: processByPID, allProcesses: processes) == nil,
+        } else if owningApp == nil,
                   let launcher = ProcessLineage.launcher(for: process, byPID: processByPID) {
             let launcherName = launcher.attribution?.owner ?? launcher.displayName
             if launcherName != process.displayName {
@@ -763,12 +781,15 @@ struct MemoryView: View {
     private func process(for selection: String?, among processes: [ProcessMemoryInfo]) -> ProcessMemoryInfo? {
         guard let selection else { return nil }
         if selection.hasPrefix("p:"), let pid = Int32(selection.dropFirst(2)) {
-            return processes.first { $0.pid == pid }
+            return processByPID[pid] ?? processes.first { $0.pid == pid }
         }
         guard selection.hasPrefix("g:") else { return nil }
         let groupID = String(selection.dropFirst(2))
+        if let main = mainProcessByBundle[groupID] {
+            return main
+        }
         let members = processes.filter {
-            ProcessListOrganizer.groupKey(for: $0, byPID: processByPID, allProcesses: processes) == groupID
+            ProcessListOrganizer.groupKey(for: $0, byPID: processByPID, mainByBundle: mainProcessByBundle) == groupID
         }
         if let app = members.first(where: {
             $0.applicationBundlePath == groupID && MemoryService.isApplicationMainProcess($0)
@@ -803,14 +824,19 @@ struct MemoryView: View {
 
     private func openDetail() {
         guard let selectedProcess else { return }
+        detailTask?.cancel()
+        detailRequestID &+= 1
+        let requestID = detailRequestID
         detailLoading = true
         let peers = processes
-        Task {
-            let result = await Task.detached {
+        detailTask = Task {
+            let result = await Task.detached(priority: .userInitiated) {
                 ProcessInspectionService.inspect(selectedProcess, among: peers)
             }.value
+            guard !Task.isCancelled, requestID == detailRequestID else { return }
             inspection = result
             detailLoading = false
+            detailTask = nil
         }
     }
 
@@ -838,21 +864,37 @@ struct MemoryView: View {
 
     private func sampleSelection() {
         guard let selectedProcess else { return }
+        sampleTask?.cancel()
+        sampleRequestID &+= 1
+        let requestID = sampleRequestID
         sampling = true
         showingTopProcessHint = false
         statusText = L("memoryview.sample.running")
-        let name = selectedProcess.displayName
-        Task {
+        let targetPID = selectedProcess.pid
+        let targetName = selectedProcess.name
+        let displayName = selectedProcess.displayName
+        sampleTask = Task {
             do {
-                let result = try await Task.detached {
-                    try MemoryService.sample(pid: selectedProcess.pid, processName: selectedProcess.name)
-                }.value
-                sampleSheet = SampleSheet(name: name, result: result)
+                let result = try await MemoryService.sampleAsync(
+                    pid: targetPID,
+                    processName: targetName
+                )
+                guard !Task.isCancelled, requestID == sampleRequestID else { return }
+                sampleSheet = SampleSheet(name: displayName, result: result)
                 statusText = ""
+            } catch is CancellationError {
+                guard requestID == sampleRequestID else { return }
+                if statusText == L("memoryview.sample.running") {
+                    statusText = ""
+                }
             } catch {
+                guard !Task.isCancelled, requestID == sampleRequestID else { return }
                 statusText = error.localizedDescription
             }
-            sampling = false
+            if requestID == sampleRequestID {
+                sampling = false
+                sampleTask = nil
+            }
         }
     }
 

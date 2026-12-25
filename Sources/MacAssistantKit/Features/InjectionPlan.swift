@@ -384,6 +384,7 @@ public struct RealDeviceSigningRecipe: Codable, Hashable, Sendable {
     public var profilesByBundleID: [String: URL]
     /// 工作台直接丢入的 p12。有文件时 zsign 用它，不必先导入钥匙串。
     public var p12URL: URL?
+    /// 仅在运行期内存中持有，不参与 Codable 持久化，避免把明文密码写入计划或预设文件。
     public var p12Password: String?
 
     public init(
@@ -398,6 +399,30 @@ public struct RealDeviceSigningRecipe: Codable, Hashable, Sendable {
         self.profilesByBundleID = profilesByBundleID
         self.p12URL = p12URL
         self.p12Password = p12Password
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case identityID
+        case identityName
+        case profilesByBundleID
+        case p12URL
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        identityID = try container.decode(String.self, forKey: .identityID)
+        identityName = try container.decode(String.self, forKey: .identityName)
+        profilesByBundleID = try container.decode([String: URL].self, forKey: .profilesByBundleID)
+        p12URL = try container.decodeIfPresent(URL.self, forKey: .p12URL)
+        p12Password = nil
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(identityID, forKey: .identityID)
+        try container.encode(identityName, forKey: .identityName)
+        try container.encode(profilesByBundleID, forKey: .profilesByBundleID)
+        try container.encodeIfPresent(p12URL, forKey: .p12URL)
     }
 }
 

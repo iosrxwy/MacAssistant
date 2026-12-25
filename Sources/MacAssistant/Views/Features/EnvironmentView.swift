@@ -7,6 +7,7 @@ struct EnvironmentView: View {
     /// 放在 @State 初始值里会在每次视图构造时同步重跑，直接卡死主线程。
     @State private var tools: [ToolAvailability] = []
     @State private var isChecking = false
+    @State private var needsRefresh = false
     @State private var pendingTool: ExternalTool?
     @State private var commandPreview = ""
     @State private var showConfirmation = false
@@ -19,6 +20,7 @@ struct EnvironmentView: View {
     @State private var theosInstalling = false
     @State private var theosInstallLog = ""
     @State private var managedTheosCommands: [InstallCommand] = []
+    @State private var managedTheosExists = false
 
     private var availableCount: Int {
         tools.filter(\.isAvailable).count
@@ -65,7 +67,8 @@ struct EnvironmentView: View {
                         ForEach(installLogs.keys.sorted(), id: \.self) { id in
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack {
-                                    Text(id).font(.callout.weight(.medium))
+                                    Text(ExternalTool(rawValue: id)?.commandName ?? id)
+                                        .font(.callout.weight(.medium))
                                     Spacer()
                                     if installing.contains(id) {
                                         ProgressView().controlSize(.small)
@@ -194,10 +197,6 @@ struct EnvironmentView: View {
         }
     }
 
-    private var managedTheosExists: Bool {
-        FileManager.default.fileExists(atPath: TheosEnvironmentService.managedRoot.appendingPathComponent(".git").path)
-    }
-
     private var managedTheosCommandPreview: String {
         managedTheosCommands.map(\.preview).joined(separator: "\n")
     }
@@ -294,21 +293,22 @@ struct EnvironmentView: View {
     }
 
     private func requestInstallation(_ tool: ExternalTool) {
+        let id = tool.rawValue
         do {
             let command = try EnvironmentInstaller.makeCommand(for: tool.installStrategy)
             pendingTool = tool
             commandPreview = command.preview
             showConfirmation = true
         } catch {
-            installLogs[tool.commandName] = error.localizedDescription
-            installSuccess[tool.commandName] = false
+            installLogs[id] = error.localizedDescription
+            installSuccess[id] = false
         }
     }
 
     private func executePendingInstallation() {
         guard let tool = pendingTool else { return }
         pendingTool = nil
-        let id = tool.commandName
+        let id = tool.rawValue
         installing.insert(id)
         installSuccess[id] = nil
         installLogs[id] = L("env.install.preparing", commandPreview)
@@ -346,23 +346,36 @@ struct EnvironmentView: View {
 
     @MainActor
     private func refresh() async {
-        guard !isChecking else { return }
+        if isChecking {
+            needsRefresh = true
+            return
+        }
         isChecking = true
-        let preferredRoot = selectedTheosRoot
-        // Task.detached：探测缺失工具会逐个 spawn `which`，不能占用主线程。
-        async let toolSnapshot = Task.detached(priority: .userInitiated) {
-            Environment.toolAvailabilities()
-        }.value
-        async let theosSnapshot = Task.detached(priority: .userInitiated) {
-            TheosEnvironmentService.inspect(preferredRoot: preferredRoot)
-        }.value
-        async let commandSnapshot = Task.detached(priority: .userInitiated) {
-            (try? TheosEnvironmentService.managedCommands()) ?? []
-        }.value
-        tools = await toolSnapshot
-        theos = await theosSnapshot
-        managedTheosCommands = await commandSnapshot
-        isChecking = false
+        defer { isChecking = false }
+
+        repeat {
+            needsRefresh = false
+            let preferredRoot = selectedTheosRoot
+            // Task.detached：探测缺失工具会逐个 spawn `which`，不能占用主线程。
+            async let toolSnapshot = Task.detached(priority: .userInitiated) {
+                Environment.toolAvailabilities()
+            }.value
+            async let theosSnapshot = Task.detached(priority: .userInitiated) {
+                TheosEnvironmentService.inspect(preferredRoot: preferredRoot)
+            }.value
+            async let commandSnapshot = Task.detached(priority: .userInitiated) {
+                (try? TheosEnvironmentService.managedCommands()) ?? []
+            }.value
+            async let managedExistsSnapshot = Task.detached(priority: .userInitiated) {
+                FileManager.default.fileExists(
+                    atPath: TheosEnvironmentService.managedRoot.appendingPathComponent(".git").path
+                )
+            }.value
+            tools = await toolSnapshot
+            theos = await theosSnapshot
+            managedTheosCommands = await commandSnapshot
+            managedTheosExists = await managedExistsSnapshot
+        } while needsRefresh && !Task.isCancelled
     }
 
     private func toolDetail(_ availability: ToolAvailability) -> String {

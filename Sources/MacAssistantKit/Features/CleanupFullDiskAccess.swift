@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum CleanupFullDiskAccessStatus: String, Equatable, Sendable {
@@ -40,31 +41,88 @@ public struct CleanupFullDiskAccessProbe: Sendable {
 
     public func probe(homeDirectory: URL) -> CleanupFullDiskAccessStatus {
         let home = homeDirectory.standardizedFileURL
-        let doors: [(URL, Bool)] = [
-            (home.appendingPathComponent("Library/Application Support/com.apple.TCC/TCC.db"), false),
-            (home.appendingPathComponent("Library/Safari"), true),
-            (home.appendingPathComponent("Library/Mail"), true),
-            (home.appendingPathComponent("Library/Containers/com.apple.Safari"), true)
-        ]
+        let tccURL = home.appendingPathComponent("Library/Application Support/com.apple.TCC/TCC.db")
 
         var attempted = 0
         var succeeded = 0
-        for (url, isDirectory) in doors {
-            guard itemExists(url) else { continue }
+        var tccGranted = false
+        var sawPermissionDenied = false
+
+        // 不先用 fileExists 过滤 TCC.db：无 FDA 时 stat/access 本身就会因 EPERM 返回 false，
+        // 必须直接尝试打开，并把 EPERM/EACCES 明确判为 .denied。
+        do {
+            try openFile(tccURL)
+            tccGranted = true
             attempted += 1
-            do {
-                if isDirectory {
-                    try readDirectory(url)
-                } else {
-                    try openFile(url)
-                }
-                succeeded += 1
-            } catch {
-                continue
+            succeeded += 1
+        } catch {
+            if Self.isPermissionDeniedError(error) {
+                return .denied
+            }
+            if !Self.isMissingError(error) {
+                attempted += 1
             }
         }
 
-        if attempted == 0 { return .unknown }
-        return succeeded > 0 ? .granted : .denied
+        let directoryDoors: [URL] = [
+            home.appendingPathComponent("Library/Safari"),
+            home.appendingPathComponent("Library/Mail"),
+            home.appendingPathComponent("Library/Containers/com.apple.Safari")
+        ]
+
+        for url in directoryDoors {
+            guard itemExists(url) else { continue }
+            do {
+                try readDirectory(url)
+                attempted += 1
+                succeeded += 1
+            } catch {
+                if Self.isMissingError(error) {
+                    continue
+                }
+                attempted += 1
+                if Self.isPermissionDeniedError(error) {
+                    sawPermissionDenied = true
+                }
+            }
+        }
+
+        if tccGranted {
+            return .granted
+        }
+        if sawPermissionDenied {
+            return .denied
+        }
+        if attempted == 0 {
+            return .unknown
+        }
+        return succeeded == attempted ? .granted : .denied
+    }
+
+    private static func isPermissionDeniedError(_ error: Error) -> Bool {
+        if FileSystemHelper.isAccessPermissionError(error) { return true }
+        let nsError = error as NSError
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isPermissionDeniedError(underlying)
+        }
+        return false
+    }
+
+    private static func isMissingError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain {
+            let missingCodes: Set<Int> = [
+                CocoaError.fileReadNoSuchFile.rawValue,
+                CocoaError.fileNoSuchFile.rawValue
+            ]
+            if missingCodes.contains(nsError.code) { return true }
+        }
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isMissingError(underlying)
+        }
+        return false
     }
 }

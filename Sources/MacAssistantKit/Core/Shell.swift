@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// 命令执行结果。
@@ -74,6 +75,8 @@ public enum Shell {
         process.standardError = stderrPipe
         if let stdinPipe {
             process.standardInput = stdinPipe
+        } else {
+            process.standardInput = FileHandle.nullDevice
         }
 
         do {
@@ -102,7 +105,7 @@ public enum Shell {
                 try? stdoutPipe.fileHandleForReading.close()
                 group.leave()
             }
-            stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            stdoutData = (try? stdoutPipe.fileHandleForReading.readToEnd()) ?? Data()
         }
         group.enter()
         ioQueue.async {
@@ -110,7 +113,7 @@ public enum Shell {
                 try? stderrPipe.fileHandleForReading.close()
                 group.leave()
             }
-            stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            stderrData = (try? stderrPipe.fileHandleForReading.readToEnd()) ?? Data()
         }
 
         if let input, let stdinPipe {
@@ -120,6 +123,8 @@ public enum Shell {
                     try? stdinPipe.fileHandleForWriting.close()
                     group.leave()
                 }
+                // 抑制 SIGPIPE，避免子进程提前退出关闭读端时直接杀掉宿主进程。
+                _ = fcntl(stdinPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
                 // 使用 throwing write(contentsOf:)，避免子进程提前退出触发不可捕获的 EPIPE NSException。
                 try? stdinPipe.fileHandleForWriting.write(contentsOf: input)
             }
@@ -200,10 +205,23 @@ public enum Shell {
     /// 会在主线程重入 runloop。SwiftUI 渲染期一碰就会
     /// `AG::precondition_failure` 闪退（系统清理页曾经因此必现）。
     public static func which(_ tool: String) -> String? {
+        which(tool, pathEnvironment: ProcessInfo.processInfo.environment["PATH"])
+    }
+
+    static func which(_ tool: String, pathEnvironment: String?) -> String? {
         guard isSearchableToolName(tool) else { return nil }
-        return candidatePaths(for: tool).first {
-            FileManager.default.isExecutableFile(atPath: $0)
+        return candidatePaths(for: tool, pathEnvironment: pathEnvironment).first {
+            isExecutableRegularPath($0)
         }
+    }
+
+    static func isExecutableRegularPath(_ path: String) -> Bool {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
+              !isDirectory.boolValue else {
+            return false
+        }
+        return FileManager.default.isExecutableFile(atPath: path)
     }
 
     /// 拒绝带路径分隔符的名字，避免把 `which` 当成任意路径探测。
@@ -212,6 +230,10 @@ public enum Shell {
     }
 
     static func candidatePaths(for tool: String) -> [String] {
+        candidatePaths(for: tool, pathEnvironment: ProcessInfo.processInfo.environment["PATH"])
+    }
+
+    static func candidatePaths(for tool: String, pathEnvironment: String?) -> [String] {
         var seen = Set<String>()
         var paths: [String] = []
 
@@ -229,7 +251,7 @@ public enum Shell {
             )
         }
 
-        for raw in (ProcessInfo.processInfo.environment["PATH"] ?? "")
+        for raw in (pathEnvironment ?? "")
             .split(separator: ":", omittingEmptySubsequences: true)
         {
             let directory = String(raw)

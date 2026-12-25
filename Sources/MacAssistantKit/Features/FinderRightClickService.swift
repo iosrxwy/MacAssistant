@@ -1,6 +1,8 @@
 import AppKit
 import CryptoKit
+import Darwin
 import Foundation
+import Security
 
 /// 右键增强（FinderSync + 访达导航与效率动作）的核心服务层。
 public enum FinderRightClickService {
@@ -165,7 +167,7 @@ public enum FinderRightClickService {
 
         for candidate in knownApps where candidate.kind != .disassembler {
             var resolvedPath: String?
-            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: candidate.bundleID),
+            if let url = onMain({ NSWorkspace.shared.urlForApplication(withBundleIdentifier: candidate.bundleID) }),
                fm.fileExists(atPath: url.path) {
                 resolvedPath = url.path
             } else {
@@ -206,7 +208,7 @@ public enum FinderRightClickService {
 
         for candidate in knownApps where candidate.kind == .disassembler {
             var resolvedPath: String?
-            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: candidate.bundleID),
+            if let url = onMain({ NSWorkspace.shared.urlForApplication(withBundleIdentifier: candidate.bundleID) }),
                fm.fileExists(atPath: url.path) {
                 resolvedPath = url.path
             } else {
@@ -403,24 +405,68 @@ public enum FinderRightClickService {
         extensionID: String = FinderRightClickIPC.extensionBundleID,
         bundledPath: String?
     ) -> FinderExtensionStatus {
+        func normalized(_ raw: String) -> String {
+            URL(fileURLWithPath: raw).standardizedFileURL.path
+        }
+        func resolved(_ raw: String) -> String {
+            URL(fileURLWithPath: raw).resolvingSymlinksInPath().standardizedFileURL.path
+        }
+
         let lines = output
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
+        var matched: [(isEnabled: Bool, path: String?)] = []
         for line in lines where line.contains(extensionID) {
             let isEnabled = line.hasPrefix("+")
             let path: String? = {
+                let tabs = line.components(separatedBy: "\t")
+                if let last = tabs.last?.trimmingCharacters(in: .whitespacesAndNewlines), last.hasPrefix("/") {
+                    return last
+                }
                 if let range = line.range(of: "/") {
                     return String(line[range.lowerBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
                 }
-                return bundledPath
+                return nil
             }()
+            matched.append((isEnabled: isEnabled, path: path))
+        }
+
+        if !matched.isEmpty {
+            if let bundledPath, !bundledPath.isEmpty {
+                let targetNorm = normalized(bundledPath)
+                let targetResolved = resolved(bundledPath)
+                let exactMatches = matched.filter { entry in
+                    guard let entryPath = entry.path else { return false }
+                    return normalized(entryPath) == targetNorm || resolved(entryPath) == targetResolved
+                }
+                if let exact = exactMatches.first(where: \.isEnabled) ?? exactMatches.first {
+                    return FinderExtensionStatus(
+                        isBundled: true,
+                        isRegistered: true,
+                        isEnabled: exact.isEnabled,
+                        extensionPath: exact.path ?? bundledPath,
+                        rawOutput: output
+                    )
+                }
+                let fallback = matched.first(where: \.isEnabled) ?? matched[0]
+                let enabledForBundled = fallback.path == nil ? fallback.isEnabled : false
+                return FinderExtensionStatus(
+                    isBundled: true,
+                    isRegistered: true,
+                    isEnabled: enabledForBundled,
+                    extensionPath: fallback.path ?? bundledPath,
+                    rawOutput: output
+                )
+            }
+
+            let selected = matched.first(where: \.isEnabled) ?? matched[0]
             return FinderExtensionStatus(
-                isBundled: bundledPath != nil,
+                isBundled: false,
                 isRegistered: true,
-                isEnabled: isEnabled,
-                extensionPath: path,
+                isEnabled: selected.isEnabled,
+                extensionPath: selected.path,
                 rawOutput: output
             )
         }
@@ -520,10 +566,45 @@ public enum FinderRightClickService {
         return result.sorted()
     }
 
+    /// 生成每会话 256-bit 随机十六进制认证令牌，用于主程序与 FinderSync 扩展之间的 IPC 鉴权。
+    public static func generateSessionAuthToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if status != errSecSuccess {
+            var rng = SystemRandomNumberGenerator()
+            for idx in bytes.indices {
+                bytes[idx] = UInt8.random(in: 0...255, using: &rng)
+            }
+        }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 常量时间校验来自 FinderSync 的动作请求是否携带有效的会话认证令牌。
+    public static func isAuthorizedRequest(
+        _ request: FinderSyncActionRequest,
+        expectedToken: String
+    ) -> Bool {
+        guard !expectedToken.isEmpty,
+              let provided = request.authToken,
+              !provided.isEmpty
+        else {
+            return false
+        }
+        let lhs = Array(expectedToken.utf8)
+        let rhs = Array(provided.utf8)
+        guard lhs.count == rhs.count else { return false }
+        var diff: UInt8 = 0
+        for idx in lhs.indices {
+            diff |= lhs[idx] ^ rhs[idx]
+        }
+        return diff == 0
+    }
+
     public static func makePushPayload(
         config: FinderRightClickConfig,
         installedApps: [FinderExternalApp],
-        cutItemCount: Int
+        cutItemCount: Int,
+        authToken: String? = nil
     ) -> FinderSyncPushPayload {
         let mountedVolumes = mountedExternalVolumePaths()
 
@@ -564,7 +645,8 @@ public enum FinderRightClickService {
             pinnedFolders: pins,
             quickFolderIcons: FinderRightClickMediaOps.curatedQuickFolderIconOptions(),
             cutItemCount: cutItemCount,
-            strings: extensionLocalizedStrings()
+            strings: extensionLocalizedStrings(),
+            authToken: authToken
         )
     }
 
@@ -674,7 +756,9 @@ public enum FinderRightClickService {
         guard FileManager.default.fileExists(atPath: destURL.path) else { return false }
 
         if openInNewWindow {
-            NSWorkspace.shared.open(destURL)
+            onMain {
+                _ = NSWorkspace.shared.open(destURL)
+            }
             return true
         }
 
@@ -716,10 +800,12 @@ public enum FinderRightClickService {
         }
 
         // 降级：若访达自动化权限尚未授予，仍可通过 NSWorkspace 稳定打开目标目录
-        if let selectPath, FileManager.default.fileExists(atPath: selectPath) {
-            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: selectPath)])
-        } else {
-            NSWorkspace.shared.open(destURL)
+        onMain {
+            if let selectPath, FileManager.default.fileExists(atPath: selectPath) {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: selectPath)])
+            } else {
+                _ = NSWorkspace.shared.open(destURL)
+            }
         }
         return true
     }
@@ -729,7 +815,8 @@ public enum FinderRightClickService {
     public static func execute(
         request: FinderSyncActionRequest,
         config: FinderRightClickConfig,
-        cutPaths: [String]
+        cutPaths: [String],
+        installedApps: [FinderExternalApp]? = nil
     ) -> FinderActionExecutionResult {
         let targetDirPath = resolvedDirectoryPath(targetPath: request.targetPath, itemPaths: request.itemPaths)
 
@@ -772,10 +859,14 @@ public enum FinderRightClickService {
                     in: URL(fileURLWithPath: dirPath, isDirectory: true)
                 )
                 if config.revealAfterCreate {
-                    NSWorkspace.shared.activateFileViewerSelecting([created])
+                    onMain {
+                        NSWorkspace.shared.activateFileViewerSelecting([created])
+                    }
                 }
                 if config.openAfterCreate {
-                    NSWorkspace.shared.open(created)
+                    onMain {
+                        _ = NSWorkspace.shared.open(created)
+                    }
                 }
                 return FinderActionExecutionResult(
                     succeeded: true,
@@ -798,10 +889,14 @@ public enum FinderRightClickService {
                     in: URL(fileURLWithPath: dirPath, isDirectory: true)
                 )
                 if config.revealAfterCreate {
-                    NSWorkspace.shared.activateFileViewerSelecting([created])
+                    onMain {
+                        NSWorkspace.shared.activateFileViewerSelecting([created])
+                    }
                 }
                 if config.openAfterCreate {
-                    NSWorkspace.shared.open(created)
+                    onMain {
+                        _ = NSWorkspace.shared.open(created)
+                    }
                 }
                 return FinderActionExecutionResult(
                     succeeded: true,
@@ -812,8 +907,16 @@ public enum FinderRightClickService {
             }
 
         case "openTerminal":
-            guard let dirPath = targetDirPath, let appPath = request.argument else {
-                return FinderActionExecutionResult(succeeded: false, message: L("rightclick.exec.appNotFound"))
+            guard let dirPath = targetDirPath,
+                  let rawAppPath = request.argument,
+                  let appPath = validateExternalAppPath(
+                      rawAppPath,
+                      kind: .terminal,
+                      config: config,
+                      installedApps: installedApps
+                  )
+            else {
+                return FinderActionExecutionResult(succeeded: false, message: L("rightclick.exec.appNotFound"), shouldShowHUD: true)
             }
             let ok = openDirectory(dirPath, inTerminalAt: appPath)
             let appName = URL(fileURLWithPath: appPath).deletingPathExtension().lastPathComponent
@@ -823,8 +926,15 @@ public enum FinderRightClickService {
             )
 
         case "openEditor":
-            guard let appPath = request.argument else {
-                return FinderActionExecutionResult(succeeded: false, message: L("rightclick.exec.appNotFound"))
+            guard let rawAppPath = request.argument,
+                  let appPath = validateExternalAppPath(
+                      rawAppPath,
+                      kind: .editor,
+                      config: config,
+                      installedApps: installedApps
+                  )
+            else {
+                return FinderActionExecutionResult(succeeded: false, message: L("rightclick.exec.appNotFound"), shouldShowHUD: true)
             }
             let targets: [String]
             if !request.itemPaths.isEmpty {
@@ -842,8 +952,15 @@ public enum FinderRightClickService {
             )
 
         case "openDisassembler":
-            guard let appPath = request.argument else {
-                return FinderActionExecutionResult(succeeded: false, message: L("rightclick.exec.appNotFound"))
+            guard let rawAppPath = request.argument,
+                  let appPath = validateExternalAppPath(
+                      rawAppPath,
+                      kind: .disassembler,
+                      config: config,
+                      installedApps: installedApps
+                  )
+            else {
+                return FinderActionExecutionResult(succeeded: false, message: L("rightclick.exec.appNotFound"), shouldShowHUD: true)
             }
             let rawTargets = !request.itemPaths.isEmpty ? request.itemPaths : (targetDirPath.map { [$0] } ?? [])
             guard !rawTargets.isEmpty else {
@@ -898,7 +1015,7 @@ public enum FinderRightClickService {
             }
 
         case "cutItems":
-            let items = request.itemPaths.filter { FileManager.default.fileExists(atPath: $0) }
+            let items = request.itemPaths.filter { FinderRightClickTemplates.entryExists(atPath: $0) }
             guard !items.isEmpty else {
                 return FinderActionExecutionResult(succeeded: false, message: L("rightclick.exec.selectFileFirst"))
             }
@@ -923,7 +1040,7 @@ public enum FinderRightClickService {
             )
 
         case "permanentDelete":
-            let items = request.itemPaths.filter { FileManager.default.fileExists(atPath: $0) }
+            let items = request.itemPaths.filter { FinderRightClickTemplates.entryExists(atPath: $0) }
             guard !items.isEmpty else {
                 return FinderActionExecutionResult(succeeded: false, message: L("rightclick.exec.selectFileFirst"))
             }
@@ -934,7 +1051,7 @@ public enum FinderRightClickService {
             )
 
         case "toggleFileHidden":
-            let items = request.itemPaths.filter { FileManager.default.fileExists(atPath: $0) }
+            let items = request.itemPaths.filter { FinderRightClickTemplates.entryExists(atPath: $0) }
             guard !items.isEmpty else {
                 return FinderActionExecutionResult(succeeded: false, message: L("rightclick.exec.selectFileFirst"))
             }
@@ -942,7 +1059,8 @@ public enum FinderRightClickService {
             let flag = shouldHide ? "hidden" : "nohidden"
             var okCount = 0
             for path in items {
-                if let res = try? Shell.run("/usr/bin/chflags", [flag, path]), res.succeeded {
+                let args = isSymbolicLink(atPath: path) ? ["-h", "--", flag, path] : ["--", flag, path]
+                if let res = try? Shell.run("/usr/bin/chflags", args), res.succeeded {
                     okCount += 1
                 }
             }
@@ -1105,26 +1223,116 @@ public enum FinderRightClickService {
     }
 
     private static func writeClipboard(_ text: String) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        onMain {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(text, forType: .string)
+        }
+    }
+
+    private static func isSymbolicLink(atPath path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFLNK
+    }
+
+    private static func onMain<T: Sendable>(_ work: @MainActor () -> T) -> T {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated(work)
+        }
+        return DispatchQueue.main.sync {
+            MainActor.assumeIsolated(work)
+        }
+    }
+
+    /// 校验外部应用路径是否属于已探测的可用应用或已知白名单路径，防止恶意 IPC 启动任意可执行体。
+    internal static func validateExternalAppPath(
+        _ rawAppPath: String,
+        kind: FinderExternalAppKind,
+        config: FinderRightClickConfig,
+        installedApps: [FinderExternalApp]?
+    ) -> String? {
+        let trimmed = rawAppPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let url = URL(fileURLWithPath: trimmed).standardizedFileURL
+        guard url.pathExtension.lowercased() == "app",
+              FileSystemHelper.isDirectory(url)
+        else {
+            return nil
+        }
+
+        func canonical(_ path: String) -> String {
+            URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        }
+
+        let targetCanonical = canonical(url.path)
+        let allowedApps = installedApps ?? detectInstalledApps(
+            customApps: config.customApps,
+            disabledAppIDs: config.disabledAppIDs
+        )
+        if let match = allowedApps.first(where: {
+            $0.kind == kind && $0.isEnabled && canonical($0.appPath) == targetCanonical
+        }) {
+            return match.appPath
+        }
+
+        let disabled = Set(config.disabledAppIDs)
+        for custom in config.customApps where custom.kind == kind && !disabled.contains(custom.id) {
+            if canonical(custom.appPath) == targetCanonical {
+                return custom.appPath
+            }
+        }
+        for candidate in knownApps where candidate.kind == kind && !disabled.contains(candidate.id) {
+            for fallback in candidate.fallbackPaths {
+                if canonical(fallback) == targetCanonical
+                    || canonical(NSHomeDirectory() + fallback) == targetCanonical {
+                    return url.path
+                }
+            }
+        }
+        return nil
+    }
+
+    /// 构造 Warp 新标签页 URL（使用 `URLComponents` + `URLQueryItem` 正确编码 `&`、`=`、`#` 等字符）。
+    public static func warpNewTabURL(for directoryPath: String) -> URL? {
+        var components = URLComponents()
+        components.scheme = "warp"
+        components.host = "action"
+        components.path = "/new_tab"
+        components.queryItems = [URLQueryItem(name: "path", value: directoryPath)]
+        return components.url
+    }
+
+    internal static func terminalOpenArguments(dirPath: String, appPath: String, bundleID: String) -> [String] {
+        switch bundleID.lowercased() {
+        case "com.mitchellh.ghostty":
+            return ["-na", appPath, "--args", "--working-directory=\(dirPath)"]
+        case "com.github.wez.wezterm":
+            return ["-na", appPath, "--args", "start", "--cwd", dirPath]
+        case "net.kovidgoyal.kitty":
+            return ["-na", appPath, "--args", "--directory", dirPath]
+        case "org.alacritty":
+            return ["-na", appPath, "--args", "--working-directory", dirPath]
+        default:
+            return ["-a", appPath, dirPath]
+        }
     }
 
     private static func openDirectory(_ dirPath: String, inTerminalAt appPath: String) -> Bool {
+        let normalizedDir = URL(fileURLWithPath: dirPath).standardizedFileURL.path
         let bundleID = Bundle(path: appPath)?.bundleIdentifier?.lowercased() ?? ""
-        if bundleID == "com.apple.terminal" {
-            if let res = try? Shell.run("/usr/bin/open", ["-a", appPath, dirPath]), res.succeeded {
+        if bundleID == "dev.warp.warp-stable" || bundleID.hasPrefix("dev.warp.warp") {
+            if let url = warpNewTabURL(for: normalizedDir),
+               onMain({ NSWorkspace.shared.open(url) }) {
                 return true
             }
         }
-        if bundleID == "dev.warp.warp-stable" {
-            if let encoded = dirPath.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-               let url = URL(string: "warp://action/new_tab?path=\(encoded)"),
-               NSWorkspace.shared.open(url) {
-                return true
-            }
+        let args = terminalOpenArguments(dirPath: normalizedDir, appPath: appPath, bundleID: bundleID)
+        if let res = try? Shell.run("/usr/bin/open", args), res.succeeded {
+            return true
         }
-        if let res = try? Shell.run("/usr/bin/open", ["-a", appPath, dirPath]), res.succeeded {
+        if args != ["-a", appPath, normalizedDir],
+           let fallback = try? Shell.run("/usr/bin/open", ["-a", appPath, normalizedDir]),
+           fallback.succeeded {
             return true
         }
         return false
@@ -1152,7 +1360,7 @@ public enum FinderRightClickService {
 
         if isIDA {
             let alreadyRunning = !bundleID.isEmpty
-                && !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
+                && onMain { !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty }
             if alreadyRunning || paths.count > 1 {
                 var anyOK = false
                 for path in paths {
@@ -1262,7 +1470,9 @@ public enum FinderRightClickService {
 
         if !outputDirs.isEmpty {
             if revealInFinder {
-                NSWorkspace.shared.activateFileViewerSelecting(outputDirs)
+                onMain {
+                    NSWorkspace.shared.activateFileViewerSelecting(outputDirs)
+                }
             }
             let targetLabel = outputDirs.count == 1
                 ? outputDirs[0].lastPathComponent
@@ -1337,7 +1547,9 @@ public enum FinderRightClickService {
 
         if !outputDirs.isEmpty {
             if revealInFinder {
-                NSWorkspace.shared.activateFileViewerSelecting(outputDirs)
+                onMain {
+                    NSWorkspace.shared.activateFileViewerSelecting(outputDirs)
+                }
             }
             let targetLabel = outputDirs.count == 1
                 ? outputDirs[0].lastPathComponent
@@ -1397,7 +1609,9 @@ public enum FinderRightClickService {
 
         if !outputDirs.isEmpty {
             if revealInFinder {
-                NSWorkspace.shared.activateFileViewerSelecting(outputDirs)
+                onMain {
+                    NSWorkspace.shared.activateFileViewerSelecting(outputDirs)
+                }
             }
             let targetLabel = outputDirs.count == 1
                 ? outputDirs[0].lastPathComponent
@@ -1509,7 +1723,9 @@ public enum FinderRightClickService {
             }
 
             if revealInFinder {
-                NSWorkspace.shared.activateFileViewerSelecting([outputURL])
+                onMain {
+                    NSWorkspace.shared.activateFileViewerSelecting([outputURL])
+                }
             }
             return FinderActionExecutionResult(
                 succeeded: true,
@@ -1564,7 +1780,9 @@ public enum FinderRightClickService {
 
         if !outputDirs.isEmpty {
             if revealInFinder {
-                NSWorkspace.shared.activateFileViewerSelecting(outputDirs)
+                onMain {
+                    NSWorkspace.shared.activateFileViewerSelecting(outputDirs)
+                }
             }
             let label = outputDirs.count == 1 ? outputDirs[0].lastPathComponent : L("rightclick.exec.folderCount", outputDirs.count)
             return FinderActionExecutionResult(
@@ -1593,7 +1811,7 @@ public enum FinderRightClickService {
             let url = URL(fileURLWithPath: path)
             guard FileManager.default.fileExists(atPath: url.path) else { continue }
             do {
-                let res = try Shell.run("/usr/bin/codesign", ["--force", "--sign", "-", url.path])
+                let res = try Shell.run("/usr/bin/codesign", ["--force", "--sign", "-", "--", url.path])
                 if res.succeeded {
                     okCount += 1
                 } else {
@@ -1617,29 +1835,38 @@ public enum FinderRightClickService {
         )
     }
 
-    private static func moveCutItems(_ sourcePaths: [String], into destinationDir: URL) -> (moved: Int, remaining: [String], message: String) {
+    internal static func moveCutItems(_ sourcePaths: [String], into destinationDir: URL) -> (moved: Int, remaining: [String], message: String) {
         let fm = FileManager.default
-        let destStd = destinationDir.standardizedFileURL.path
+        guard let validDest = FinderRightClickFileOps.validatedDirectory(destinationDir) else {
+            return (0, sourcePaths, L("rightclick.exec.destinationNotFolder"))
+        }
         var moved = 0
+        var skippedInPlace = 0
         var remaining: [String] = []
         var movedURLs: [URL] = []
 
         for src in sourcePaths {
-            guard fm.fileExists(atPath: src) else { continue }
+            guard FinderRightClickTemplates.entryExists(atPath: src) else { continue }
             let srcURL = URL(fileURLWithPath: src).standardizedFileURL
-            // 禁止把目录移进自己内部
-            if destStd == srcURL.path || destStd.hasPrefix(srcURL.path + "/") {
+            // 保护系统关键根路径
+            if FinderRightClickFileOps.isProtectedRoot(srcURL) {
                 remaining.append(src)
                 continue
             }
-            // 同目录直接跳过
-            if srcURL.deletingLastPathComponent().standardizedFileURL.path == destStd {
+            // 符号链接安全的自嵌套拦截：禁止把目录移进自己内部
+            if FinderRightClickFileOps.wouldNest(destination: validDest, source: srcURL) {
+                remaining.append(src)
                 continue
             }
-            let target = FinderRightClickTemplates.nextAvailableURL(
-                in: destinationDir,
-                baseName: srcURL.deletingPathExtension().lastPathComponent,
-                fileExtension: srcURL.pathExtension,
+            // 同目录跳过时保留剪切缓冲区，避免原地粘贴误清空剪切项
+            if FinderRightClickFileOps.sameDirectory(srcURL.deletingLastPathComponent(), validDest) {
+                skippedInPlace += 1
+                remaining.append(src)
+                continue
+            }
+            let target = FinderRightClickFileOps.collisionDestination(
+                for: srcURL,
+                in: validDest,
                 fileManager: fm
             )
             do {
@@ -1652,11 +1879,18 @@ public enum FinderRightClickService {
         }
 
         if !movedURLs.isEmpty {
-            NSWorkspace.shared.activateFileViewerSelecting(movedURLs)
+            onMain {
+                NSWorkspace.shared.activateFileViewerSelecting(movedURLs)
+            }
         }
-        let message = moved > 0
-            ? L("rightclick.exec.pastedItems", moved)
-            : L("rightclick.exec.pasteFailed")
+        let message: String
+        if moved > 0 {
+            message = L("rightclick.exec.pastedItems", moved)
+        } else if skippedInPlace > 0 {
+            message = L("rightclick.exec.alreadyInPlace")
+        } else {
+            message = L("rightclick.exec.pasteFailed")
+        }
         return (moved, remaining, message)
     }
 
@@ -1812,7 +2046,7 @@ public enum FinderRightClickService {
         case .makeExecutable:
             var count = 0
             for path in targets {
-                if let res = try? Shell.run("/bin/chmod", ["+x", path]), res.succeeded {
+                if let res = try? Shell.run("/bin/chmod", ["--", "+x", path]), res.succeeded {
                     count += 1
                 }
             }
@@ -1820,9 +2054,11 @@ public enum FinderRightClickService {
         case .clearQuarantine:
             var count = 0
             for path in targets {
-                _ = try? Shell.run("/usr/bin/xattr", ["-rd", "com.apple.quarantine", path])
-                _ = try? Shell.run("/usr/bin/xattr", ["-rd", "com.apple.provenance", path])
-                count += 1
+                guard FinderRightClickTemplates.entryExists(atPath: path) else { continue }
+                if let res = try? Shell.run("/usr/bin/xattr", ["-rd", "--", "com.apple.quarantine", path]), res.succeeded {
+                    _ = try? Shell.run("/usr/bin/xattr", ["-rd", "--", "com.apple.provenance", path])
+                    count += 1
+                }
             }
             return FinderActionExecutionResult(succeeded: count > 0, message: L("rightclick.exec.quarantineCleared", count), shouldShowHUD: true)
         }
@@ -1856,7 +2092,9 @@ public enum FinderRightClickService {
         if let res = try? Shell.run("/usr/bin/iconutil", ["-c", "icns", iconset.path, "-o", dest.path]),
            res.succeeded,
            FileManager.default.fileExists(atPath: dest.path) {
-            NSWorkspace.shared.activateFileViewerSelecting([dest])
+            onMain {
+                NSWorkspace.shared.activateFileViewerSelecting([dest])
+            }
             return FinderActionExecutionResult(succeeded: true, message: L("rightclick.exec.convertedImages", 1, "ICNS"), revealedURLs: [dest], shouldShowHUD: true)
         }
         return FinderActionExecutionResult(succeeded: false, message: L("rightclick.exec.convertFailed"), shouldShowHUD: true)

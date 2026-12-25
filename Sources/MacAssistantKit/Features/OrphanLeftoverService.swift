@@ -107,7 +107,11 @@ public enum OrphanLeftoverService {
         "com.openssh.",
         "org.xquartz.",
         "com.google.keystone",
+        "com.google.googleupdater",
         "com.microsoft.autoupdate",
+        "com.microsoft.office",
+        "com.microsoft.shared",
+        "com.adobe.acc.",
         "com.macassistant."
     ]
 
@@ -117,6 +121,7 @@ public enum OrphanLeftoverService {
         installedBundleIDs: Set<String>? = nil
     ) -> OrphanLeftoverSurvey {
         let homeURL = home.standardizedFileURL
+        let isLiveScan = (installedBundleIDs == nil)
         var knownIDs = (installedBundleIDs ?? collectInstalledAndRunningBundleIDs(home: homeURL))
             .map { $0.lowercased() }
         if let own = Bundle.main.bundleIdentifier?.lowercased() {
@@ -126,6 +131,7 @@ public enum OrphanLeftoverService {
 
         var grouped: [String: [OrphanLeftoverItem]] = [:]
         var unreadable: [String] = []
+        var launchServicesCache: [String: Bool] = [:]
 
         for spec in scanRoots {
             let rootURL = homeURL.appendingPathComponent(spec.relative, isDirectory: true)
@@ -155,10 +161,27 @@ public enum OrphanLeftoverService {
                 if spec.plistOnly && !name.lowercased().hasSuffix(".plist") { continue }
                 if spec.savedStateOnly && !name.lowercased().hasSuffix(".savedstate") { continue }
 
-                guard let candidateID = extractReverseDNSBundleID(from: name, kind: spec.kind) else {
+                guard let rawID = rawReverseDNSBundleID(from: name, kind: spec.kind) else {
                     continue
                 }
+                let candidateID = rawID.lowercased()
                 if isProtectedOrInstalled(candidateID: candidateID, installed: installedSet) {
+                    continue
+                }
+                if isLiveScan && isRegisteredInLaunchServices(
+                    rawID: rawID,
+                    lowerID: candidateID,
+                    cache: &launchServicesCache
+                ) {
+                    continue
+                }
+                if spec.kind == .launchAgent,
+                   shouldSkipLaunchAgent(
+                       at: entry,
+                       installed: installedSet,
+                       isLiveScan: isLiveScan,
+                       launchServicesCache: &launchServicesCache
+                   ) {
                     continue
                 }
 
@@ -189,20 +212,24 @@ public enum OrphanLeftoverService {
         items: [OrphanLeftoverItem],
         home: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> AppUninstallResult {
-        let libraryRoot = home
+        let libraryURL = home
             .standardizedFileURL
             .appendingPathComponent("Library", isDirectory: true)
-            .path
+        let libraryRoot = libraryURL.path
+        let resolvedLibraryRoot = libraryURL.resolvingSymlinksInPath().standardizedFileURL.path
         var trashed: [String] = []
         var failures: [AppUninstallFailure] = []
 
         for item in items {
             let url = URL(fileURLWithPath: item.path).standardizedFileURL
-            guard url.path.hasPrefix(libraryRoot + "/") else {
+            let resolvedURL = url.resolvingSymlinksInPath().standardizedFileURL
+            guard url.path.hasPrefix(libraryRoot + "/"),
+                  resolvedURL.path.hasPrefix(resolvedLibraryRoot + "/") else {
                 failures.append(AppUninstallFailure(path: item.path, message: L("diskspace.error.protected")))
                 continue
             }
-            guard !CleanupDeniedPaths.contains(url, homeDirectory: home) else {
+            guard !CleanupDeniedPaths.contains(url, homeDirectory: home),
+                  !CleanupDeniedPaths.contains(resolvedURL, homeDirectory: home) else {
                 failures.append(AppUninstallFailure(path: item.path, message: L("diskspace.error.protected")))
                 continue
             }
@@ -226,6 +253,11 @@ public enum OrphanLeftoverService {
 
     /// 从目录或 plist 文件名中提取规范的第三方反向域名 Bundle ID；非反向域名返回 nil 以避免误报。
     public static func extractReverseDNSBundleID(from name: String, kind: AppUninstallKind) -> String? {
+        rawReverseDNSBundleID(from: name, kind: kind)?.lowercased()
+    }
+
+    private static func rawReverseDNSBundleID(from name: String, kind: AppUninstallKind) -> String? {
+        _ = kind
         var base = name
         let lower = base.lowercased()
         if lower.hasSuffix(".plist") {
@@ -255,7 +287,7 @@ public enum OrphanLeftoverService {
             return nil
         }
 
-        return base.lowercased()
+        return base
     }
 
     public static func isProtectedOrInstalled(candidateID: String, installed: Set<String>) -> Bool {
@@ -295,15 +327,27 @@ public enum OrphanLeftoverService {
 
     // MARK: - 内部扫描辅助
 
-    private static func collectInstalledAndRunningBundleIDs(home: URL) -> Set<String> {
+    internal static func collectInstalledAndRunningBundleIDs(home: URL) -> Set<String> {
         var ids: Set<String> = []
-        let appRoots: [URL] = [
+        var appRoots: [URL] = [
             URL(fileURLWithPath: "/Applications", isDirectory: true),
             home.appendingPathComponent("Applications", isDirectory: true),
             URL(fileURLWithPath: "/System/Applications", isDirectory: true),
             URL(fileURLWithPath: "/System/Applications/Utilities", isDirectory: true),
-            URL(fileURLWithPath: "/System/Library/CoreServices", isDirectory: true)
+            URL(fileURLWithPath: "/System/Library/CoreServices", isDirectory: true),
+            URL(fileURLWithPath: "/Library/Input Methods", isDirectory: true),
+            URL(fileURLWithPath: "/Library/PreferencePanes", isDirectory: true),
+            home.appendingPathComponent("Library/Input Methods", isDirectory: true),
+            home.appendingPathComponent("Library/PreferencePanes", isDirectory: true),
+            AppClonePaths.default.apps
         ]
+        let homeCloneApps = home.appendingPathComponent(
+            "Library/Application Support/Mac小助手/AppClones/Apps",
+            isDirectory: true
+        )
+        if !appRoots.contains(where: { $0.standardizedFileURL.path == homeCloneApps.standardizedFileURL.path }) {
+            appRoots.append(homeCloneApps)
+        }
 
         for root in appRoots {
             collectBundleIDs(in: root, depth: 0, into: &ids)
@@ -319,46 +363,183 @@ public enum OrphanLeftoverService {
         return ids
     }
 
-    private static func collectBundleIDs(in directory: URL, depth: Int, into ids: inout Set<String>) {
+    private static let scannableBundleExtensions: Set<String> = [
+        "app", "prefpane", "bundle", "appex", "xpc", "systemextension", "framework"
+    ]
+
+    internal static func collectBundleIDs(in directory: URL, depth: Int = 0, into ids: inout Set<String>) {
         guard depth <= 1 else { return }
         let entries = (try? FileManager.default.contentsOfDirectory(
             at: directory,
-            includingPropertiesForKeys: [.isDirectoryKey],
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]
         )) ?? []
 
         for entry in entries {
-            if entry.pathExtension.lowercased() == "app" {
-                if let bid = MacAppLibrary.bundleID(of: entry), !bid.isEmpty {
+            let ext = entry.pathExtension.lowercased()
+            if scannableBundleExtensions.contains(ext) {
+                if let bid = readBundleIdentifier(of: entry), !bid.isEmpty {
                     ids.insert(bid.lowercased())
                 }
-                // 也采集 .app 内部嵌的 LoginItems / PlugIns / XPCServices / Frameworks 中的子 bundleID
-                collectNestedBundleIDs(inApp: entry, into: &ids)
-            } else if depth == 0, FileSystemHelper.isDirectory(entry) {
+                if !isSymlink(entry) && (ext == "app" || ext == "prefpane" || ext == "framework") {
+                    collectNestedBundleIDs(inApp: entry, into: &ids)
+                }
+            } else if depth == 0, !isSymlink(entry), FileSystemHelper.isDirectory(entry) {
                 collectBundleIDs(in: entry, depth: 1, into: &ids)
             }
         }
     }
 
-    private static func collectNestedBundleIDs(inApp appURL: URL, into ids: inout Set<String>) {
-        let subdirs = [
-            "Contents/Library/LoginItems",
-            "Contents/PlugIns",
-            "Contents/XPCServices"
-        ]
+    internal static func collectNestedBundleIDs(inApp appURL: URL, into ids: inout Set<String>) {
+        collectNestedBundleIDs(inBundle: appURL, depth: 0, into: &ids)
+    }
+
+    private static func collectNestedBundleIDs(inBundle bundleURL: URL, depth: Int, into ids: inout Set<String>) {
+        guard depth <= 2 else { return }
+        let isFramework = bundleURL.pathExtension.lowercased() == "framework"
+        let subdirs: [String] = isFramework
+            ? [
+                "Versions/Current/XPCServices",
+                "Versions/Current/Helpers",
+                "Versions/Current/PlugIns",
+                "Versions/Current/Frameworks",
+                "XPCServices",
+                "Helpers",
+                "PlugIns",
+                "Frameworks"
+            ]
+            : [
+                "Contents/Library/LoginItems",
+                "Contents/PlugIns",
+                "Contents/XPCServices",
+                "Contents/Frameworks",
+                "Contents/Helpers",
+                "Contents/Library/LaunchServices",
+                "Contents/Library/SystemExtensions"
+            ]
+
         for rel in subdirs {
-            let dir = appURL.appendingPathComponent(rel, isDirectory: true)
+            let dir = bundleURL.appendingPathComponent(rel, isDirectory: true)
+            guard FileSystemHelper.isDirectory(dir) else { continue }
             let children = (try? FileManager.default.contentsOfDirectory(
                 at: dir,
-                includingPropertiesForKeys: nil,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
                 options: [.skipsHiddenFiles]
             )) ?? []
             for child in children {
-                if let bid = MacAppLibrary.bundleID(of: child), !bid.isEmpty {
+                if let bid = readBundleIdentifier(of: child), !bid.isEmpty {
                     ids.insert(bid.lowercased())
+                } else if rel == "Contents/Library/LaunchServices",
+                          let toolID = extractReverseDNSBundleID(from: child.lastPathComponent, kind: .launchAgent) {
+                    ids.insert(toolID)
+                }
+                if !isSymlink(child) {
+                    let ext = child.pathExtension.lowercased()
+                    if ext == "app" || ext == "framework" || ext == "appex" || ext == "xpc" {
+                        collectNestedBundleIDs(inBundle: child, depth: depth + 1, into: &ids)
+                    }
                 }
             }
         }
+    }
+
+    private static func readBundleIdentifier(of bundleURL: URL) -> String? {
+        if let bid = MacAppLibrary.bundleID(of: bundleURL), !bid.isEmpty {
+            return bid
+        }
+        let candidates = [
+            bundleURL.appendingPathComponent("Resources/Info.plist"),
+            bundleURL.appendingPathComponent("Versions/Current/Resources/Info.plist"),
+            bundleURL.appendingPathComponent("Contents/Info.plist"),
+            bundleURL.appendingPathComponent("Info.plist")
+        ]
+        for plistURL in candidates {
+            guard FileManager.default.isReadableFile(atPath: plistURL.path),
+                  let data = try? Data(contentsOf: plistURL, options: [.mappedIfSafe]),
+                  let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                  let bid = (plist["CFBundleIdentifier"] as? String)?
+                      .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !bid.isEmpty
+            else { continue }
+            return bid
+        }
+        return nil
+    }
+
+    private static func isRegisteredInLaunchServices(
+        rawID: String,
+        lowerID: String,
+        cache: inout [String: Bool]
+    ) -> Bool {
+        #if canImport(AppKit)
+        if let cached = cache[lowerID] {
+            return cached
+        }
+        let queries = rawID == lowerID ? [rawID] : [rawID, lowerID]
+        var registered = false
+        for query in queries {
+            if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: query) {
+                let path = appURL.standardizedFileURL.path
+                if FileManager.default.fileExists(atPath: path), !path.contains("/.Trash/") {
+                    registered = true
+                    break
+                }
+            }
+        }
+        cache[lowerID] = registered
+        return registered
+        #else
+        return false
+        #endif
+    }
+
+    private static func shouldSkipLaunchAgent(
+        at plistURL: URL,
+        installed: Set<String>,
+        isLiveScan: Bool,
+        launchServicesCache: inout [String: Bool]
+    ) -> Bool {
+        guard let data = try? Data(contentsOf: plistURL, options: [.mappedIfSafe]),
+              data.count < 1_000_000,
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        else {
+            return false
+        }
+
+        if let program = (plist["Program"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           program.hasPrefix("/"),
+           FileManager.default.fileExists(atPath: program) {
+            return true
+        }
+        if let args = plist["ProgramArguments"] as? [String],
+           let first = args.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+           first.hasPrefix("/"),
+           FileManager.default.fileExists(atPath: first) {
+            return true
+        }
+
+        var associatedIDs: [String] = []
+        if let single = plist["AssociatedBundleIdentifiers"] as? String {
+            associatedIDs.append(single)
+        } else if let list = plist["AssociatedBundleIdentifiers"] as? [String] {
+            associatedIDs.append(contentsOf: list)
+        }
+        for rawAssociated in associatedIDs {
+            let trimmed = rawAssociated.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let lower = trimmed.lowercased()
+            if isProtectedOrInstalled(candidateID: lower, installed: installed) {
+                return true
+            }
+            if isLiveScan && isRegisteredInLaunchServices(
+                rawID: trimmed,
+                lowerID: lower,
+                cache: &launchServicesCache
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func isSymlink(_ url: URL) -> Bool {

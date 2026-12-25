@@ -647,7 +647,6 @@
 "ipaflow.log.dylibReplaced" = "Существующий dylib заменён на %@";
 "ipaflow.log.resourceAdded" = "Добавлен ресурс %@";
 "ipaflow.log.resourceReplaced" = "Заменён ресурс %@";
-"ipaflow.log.resourceReplaced" = "Заменён ресурс %@";
 "ipaflow.log.displayNameUpdated" = "Отображаемое имя обновлено";
 "ipaflow.log.shortVersionUpdated" = "Краткая строка версии обновлена";
 "ipaflow.log.buildVersionUpdated" = "Номер сборки обновлён";
@@ -700,7 +699,6 @@
 "ipaflow.finding.resourceMissing" = "Ресурс не найден: %@";
 "ipaflow.finding.resourceConflict" = "Назначение ресурса уже существует: %@";
 "ipaflow.finding.resourceRemovedComponent" = "Назначение ресурса внутри компонента, выбранного для удаления: %@";
-"ipaflow.finding.resourceReplace" = "Ресурс заменит существующее назначение: %@";
 "ipaflow.finding.resourceReplace" = "Ресурс заменит существующее назначение: %@";
 "ipaflow.finding.iconAssetCatalog" = "Это приложение использует современный каталог значков. Эта версия не будет переписывать неполный plist и сообщать ложный успех.";
 "ipaflow.finding.iconUnsupported" = "Принимаются только ресурсы значков PNG и ICNS: %@";
@@ -1804,3 +1802,8 @@
 "rightclick.tpl.dps" = "WPS Presentation";
 "rightclick.tpl.et" = "WPS Spreadsheets";
 "rightclick.tpl.wps" = "WPS Writer";
+
+/* Постоянная служба батареи и энергопитания */
+"battery.daemon.installPrompt" = "MacAssistant требуется один раз установить фоновую службу батареи и энергопитания, чтобы не запрашивать пароль после перезапуска и обычных обновлений.";
+"battery.daemon.uninstalled" = "Фоновая служба батареи удалена, обычная зарядка восстановлена.";
+"battery.daemon.uninstallFailed" = "Не удалось удалить фоновую службу батареи. Повторите попытку.";

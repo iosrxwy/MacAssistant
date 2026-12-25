@@ -1,4 +1,5 @@
 import Cocoa
+import Darwin
 import FinderSync
 import os.log
 import UniformTypeIdentifiers
@@ -62,6 +63,7 @@ private struct PushPayload: Codable {
     let quickFolderIcons: [PushFolderIcon]
     let cutItemCount: Int
     let strings: [String: String]
+    let authToken: String?
 
     static let defaultActionOrder: [String] = [
         "goParent", "ancestorBreadcrumbs", "pinnedFolders",
@@ -92,7 +94,8 @@ private struct PushPayload: Codable {
         pinnedFolders: [PushFolder],
         quickFolderIcons: [PushFolderIcon] = [],
         cutItemCount: Int,
-        strings: [String: String]
+        strings: [String: String],
+        authToken: String? = nil
     ) {
         self.enabled = enabled
         self.layoutMode = layoutMode
@@ -113,13 +116,14 @@ private struct PushPayload: Codable {
         self.quickFolderIcons = quickFolderIcons
         self.cutItemCount = cutItemCount
         self.strings = strings
+        self.authToken = authToken
     }
 
     private enum CodingKeys: String, CodingKey {
         case enabled, layoutMode, monitorScope, showIcons, expandFileTools, showParentName
         case monitoredPaths, enabledActions, topLevelActions, actionOrder, hiddenIconActions
         case templates, terminals, editors, disassemblers, pinnedFolders, quickFolderIcons
-        case cutItemCount, strings
+        case cutItemCount, strings, authToken
     }
 
     init(from decoder: Decoder) throws {
@@ -147,11 +151,47 @@ private struct PushPayload: Codable {
         self.quickFolderIcons = try c.decodeIfPresent([PushFolderIcon].self, forKey: .quickFolderIcons) ?? []
         self.cutItemCount = try c.decodeIfPresent(Int.self, forKey: .cutItemCount) ?? 0
         self.strings = try c.decodeIfPresent([String: String].self, forKey: .strings) ?? [:]
+        self.authToken = try c.decodeIfPresent(String.self, forKey: .authToken)
+    }
+
+    func withoutAuthToken() -> PushPayload {
+        PushPayload(
+            enabled: enabled,
+            layoutMode: layoutMode,
+            monitorScope: monitorScope,
+            showIcons: showIcons,
+            expandFileTools: expandFileTools,
+            showParentName: showParentName,
+            monitoredPaths: monitoredPaths,
+            enabledActions: enabledActions,
+            topLevelActions: topLevelActions,
+            actionOrder: actionOrder,
+            hiddenIconActions: hiddenIconActions,
+            templates: templates,
+            terminals: terminals,
+            editors: editors,
+            disassemblers: disassemblers,
+            pinnedFolders: pinnedFolders,
+            quickFolderIcons: quickFolderIcons,
+            cutItemCount: cutItemCount,
+            strings: strings,
+            authToken: nil
+        )
+    }
+
+    private static func realUserHomeDirectory() -> String {
+        if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir {
+            let path = String(cString: dir)
+            if !path.isEmpty {
+                return path
+            }
+        }
+        return NSHomeDirectory()
     }
 
     static func fallbackDefault() -> PushPayload {
         let isChinese = Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") ?? true
-        let home = NSHomeDirectory()
+        let home = realUserHomeDirectory()
         return PushPayload(
             enabled: true,
             layoutMode: "hybrid",
@@ -385,6 +425,21 @@ private struct ActionRequest: Codable {
     let targetPath: String?
     let itemPaths: [String]
     let argument: String?
+    let authToken: String?
+
+    init(
+        action: String,
+        targetPath: String?,
+        itemPaths: [String],
+        argument: String?,
+        authToken: String? = nil
+    ) {
+        self.action = action
+        self.targetPath = targetPath
+        self.itemPaths = itemPaths
+        self.argument = argument
+        self.authToken = authToken
+    }
 
     func encodeBase64URL() -> String? {
         guard let data = try? JSONEncoder().encode(self) else { return nil }
@@ -2319,7 +2374,14 @@ final class MacAssistantFinderSync: FIFinderSync {
     }
 
     private func dispatchToHost(_ req: ActionRequest, allowColdLaunch: Bool) {
-        guard let encoded = req.encodeBase64URL() else { return }
+        let authenticated = ActionRequest(
+            action: req.action,
+            targetPath: req.targetPath,
+            itemPaths: req.itemPaths,
+            argument: req.argument,
+            authToken: req.authToken ?? currentPayload().authToken
+        )
+        guard let encoded = authenticated.encodeBase64URL() else { return }
 
         let hostRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: ExtensionIPC.hostBundleID).isEmpty
         if hostRunning {
@@ -2365,6 +2427,7 @@ final class MacAssistantFinderSync: FIFinderSync {
         let mountToken = wsCenter.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] note in
             let volumeURL = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL
             self?.applyMonitoredDirectories(addedVolume: volumeURL)
+            self?.requestConfigFromHost()
         }
         let unmountToken = wsCenter.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { [weak self] note in
             let volumeURL = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL
@@ -2392,7 +2455,12 @@ final class MacAssistantFinderSync: FIFinderSync {
         payload = decoded
         stateLock.unlock()
 
-        UserDefaults.standard.set(base64, forKey: ExtensionIPC.cachedPayloadDefaultsKey)
+        if let sanitizedData = try? JSONEncoder().encode(decoded.withoutAuthToken()) {
+            UserDefaults.standard.set(
+                sanitizedData.base64EncodedString(),
+                forKey: ExtensionIPC.cachedPayloadDefaultsKey
+            )
+        }
         applyMonitoredDirectories()
     }
 

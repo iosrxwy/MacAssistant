@@ -658,6 +658,7 @@ public struct FinderSyncPushPayload: Codable, Equatable, Sendable {
     public let quickFolderIcons: [FinderQuickFolderIconOption]
     public let cutItemCount: Int
     public let strings: [String: String]
+    public let authToken: String?
 
     public init(
         enabled: Bool,
@@ -678,7 +679,8 @@ public struct FinderSyncPushPayload: Codable, Equatable, Sendable {
         pinnedFolders: [FinderSyncPushFolder],
         quickFolderIcons: [FinderQuickFolderIconOption] = [],
         cutItemCount: Int,
-        strings: [String: String]
+        strings: [String: String],
+        authToken: String? = nil
     ) {
         self.enabled = enabled
         self.layoutMode = layoutMode
@@ -699,13 +701,14 @@ public struct FinderSyncPushPayload: Codable, Equatable, Sendable {
         self.quickFolderIcons = quickFolderIcons
         self.cutItemCount = cutItemCount
         self.strings = strings
+        self.authToken = authToken
     }
 
     private enum CodingKeys: String, CodingKey {
         case enabled, layoutMode, monitorScope, showIcons, expandFileTools, showParentName
         case monitoredPaths, enabledActions, topLevelActions, actionOrder, hiddenIconActions
         case templates, terminals, editors, disassemblers, pinnedFolders, quickFolderIcons
-        case cutItemCount, strings
+        case cutItemCount, strings, authToken
     }
 
     public init(from decoder: Decoder) throws {
@@ -729,6 +732,7 @@ public struct FinderSyncPushPayload: Codable, Equatable, Sendable {
         self.quickFolderIcons = try c.decodeIfPresent([FinderQuickFolderIconOption].self, forKey: .quickFolderIcons) ?? []
         self.cutItemCount = try c.decodeIfPresent(Int.self, forKey: .cutItemCount) ?? 0
         self.strings = try c.decodeIfPresent([String: String].self, forKey: .strings) ?? [:]
+        self.authToken = try c.decodeIfPresent(String.self, forKey: .authToken)
     }
 
     public func encodeBase64() -> String? {
@@ -747,17 +751,20 @@ public struct FinderSyncActionRequest: Codable, Equatable, Sendable {
     public let targetPath: String?
     public let itemPaths: [String]
     public let argument: String?
+    public let authToken: String?
 
     public init(
         action: String,
         targetPath: String? = nil,
         itemPaths: [String] = [],
-        argument: String? = nil
+        argument: String? = nil,
+        authToken: String? = nil
     ) {
         self.action = action
         self.targetPath = targetPath
         self.itemPaths = itemPaths
         self.argument = argument
+        self.authToken = authToken
     }
 
     public func encodeBase64URL() -> String? {

@@ -72,7 +72,7 @@ struct SystemProxyCard: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .insetSurfaceBackground(RoundedRectangle(cornerRadius: 8, style: .continuous), legacyFill: .primary.opacity(0.05))
                     }
-                } else {
+                } else if !proxy.hasAnyActiveProxy {
                     Text(L("networkview.proxy.none"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -133,6 +133,7 @@ struct HostsManagerCard: View {
     @State private var applying = false
     @State private var feedbackText: String?
     @State private var feedbackOK: Bool?
+    @State private var pendingUnsafeProfile: HostsProfile?
 
     var body: some View {
         Card {
@@ -251,12 +252,32 @@ struct HostsManagerCard: View {
                 }
             )
         }
+        .confirmationDialog(
+            L("networkview.hosts.title"),
+            isPresented: Binding(
+                get: { pendingUnsafeProfile != nil },
+                set: { if !$0 { pendingUnsafeProfile = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let profile = pendingUnsafeProfile {
+                Button(L("networkview.hosts.apply"), role: .destructive) {
+                    pendingUnsafeProfile = nil
+                    apply(profile: profile)
+                }
+            }
+            Button(L("common.cancel"), role: .cancel) {
+                pendingUnsafeProfile = nil
+            }
+        } message: {
+            Text(L("networkview.hosts.editor.localhostWarning"))
+        }
     }
 
     private func profileRow(_ profile: HostsProfile) -> some View {
         let isApplied = storeState.lastAppliedProfileID == profile.id
-            && currentHosts.trimmingCharacters(in: .whitespacesAndNewlines)
-                == profile.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            && HostsProfileService.normalizeHostsContent(currentHosts).trimmingCharacters(in: .whitespacesAndNewlines)
+                == HostsProfileService.normalizeHostsContent(profile.content).trimmingCharacters(in: .whitespacesAndNewlines)
 
         return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
@@ -293,7 +314,7 @@ struct HostsManagerCard: View {
             .disabled(applying)
 
             Button {
-                apply(profile: profile)
+                requestApply(profile: profile)
             } label: {
                 Label(L("networkview.hosts.apply"), systemImage: "checkmark.circle")
             }
@@ -341,25 +362,36 @@ struct HostsManagerCard: View {
         storeState = next
     }
 
+    private func requestApply(profile: HostsProfile) {
+        guard !applying else { return }
+        if HostsProfileService.containsLocalhostMapping(profile.content) {
+            apply(profile: profile)
+        } else {
+            pendingUnsafeProfile = profile
+        }
+    }
+
     private func apply(profile: HostsProfile) {
         guard !applying else { return }
         applying = true
         feedbackText = nil
         feedbackOK = nil
-        Task {
+        Task { @MainActor in
+            defer {
+                storeState = HostsProfileService.loadState()
+                currentHosts = HostsProfileService.readSystemHosts()
+                applying = false
+            }
             do {
                 _ = try await Task.detached(priority: .userInitiated) {
                     try HostsProfileService.applyHostsContent(profile.content, appliedProfileID: profile.id)
                 }.value
-                storeState = HostsProfileService.loadState()
-                currentHosts = HostsProfileService.readSystemHosts()
                 feedbackOK = true
                 feedbackText = L("networkview.hosts.applied", profile.name)
             } catch {
                 feedbackOK = false
                 feedbackText = error.localizedDescription
             }
-            applying = false
         }
     }
 
@@ -368,20 +400,22 @@ struct HostsManagerCard: View {
         applying = true
         feedbackText = nil
         feedbackOK = nil
-        Task {
+        Task { @MainActor in
+            defer {
+                storeState = HostsProfileService.loadState()
+                currentHosts = HostsProfileService.readSystemHosts()
+                applying = false
+            }
             do {
                 _ = try await Task.detached(priority: .userInitiated) {
                     try HostsProfileService.applyHostsContent(backup, appliedProfileID: nil)
                 }.value
-                storeState = HostsProfileService.loadState()
-                currentHosts = HostsProfileService.readSystemHosts()
                 feedbackOK = true
                 feedbackText = L("networkview.hosts.restored")
             } catch {
                 feedbackOK = false
                 feedbackText = error.localizedDescription
             }
-            applying = false
         }
     }
 }

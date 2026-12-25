@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ImageIO
 
 /// 应用内置的可切换图标方案。
 /// `classic` 对应随包构建的默认图标（Resources/AppIcon.png）；其余方案位于 Resources/AppIcons/。
@@ -65,25 +66,16 @@ final class AppIconManager: ObservableObject {
     }
 
     /// 关于页选择器只显示 68pt，缓存 160px 缩略图即可；Dock 图标仍用完整尺寸的 `image(for:)`。
-    /// 避免为了选图标把 6 张 1024px 位图（每张约 4 MB）全部留在内存里。
+    /// 直接通过 ImageIO 从磁盘降采样，避免把未选中的 1024px 位图解码并留在 `cache` 里。
     func thumbnail(for option: AppIconOption) -> NSImage {
         if let cached = thumbnails[option] {
             return cached
         }
-        let full = image(for: option)
-        let side = Self.thumbnailSide
-        let thumbnail = NSImage(size: NSSize(width: side, height: side))
-        thumbnail.lockFocus()
-        NSGraphicsContext.current?.imageInterpolation = .high
-        full.draw(
-            in: NSRect(x: 0, y: 0, width: side, height: side),
-            from: NSRect(origin: .zero, size: full.size),
-            operation: .copy,
-            fraction: 1
-        )
-        thumbnail.unlockFocus()
-        thumbnails[option] = thumbnail
-        return thumbnail
+        if let downsampled = Self.loadThumbnail(for: option) {
+            thumbnails[option] = downsampled
+            return downsampled
+        }
+        return currentImage
     }
 
     /// 在应用启动阶段调用：恢复用户自选图标；若仍为默认图标且以裸 SwiftPM 运行，则补上 Bundle.module 图标。
@@ -119,6 +111,31 @@ final class AppIconManager: ObservableObject {
             return nil
         }
         return image
+    }
+
+    private static func loadThumbnail(for option: AppIconOption) -> NSImage? {
+        guard let url = option.resourceURL,
+              let source = CGImageSourceCreateWithURL(
+                url as CFURL,
+                [kCGImageSourceShouldCache: false] as CFDictionary
+              )
+        else {
+            assertionFailure("AppIcon resource is missing or invalid for \(option.rawValue)")
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: Int(thumbnailSide)
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return NSImage(
+            cgImage: cgImage,
+            size: NSSize(width: cgImage.width, height: cgImage.height)
+        )
     }
 }
 

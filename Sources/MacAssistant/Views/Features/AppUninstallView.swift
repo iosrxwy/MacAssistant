@@ -605,10 +605,16 @@ final class AppUninstallModel: ObservableObject {
         let paths = survey.items.map(\.path).filter { selectedIDs.contains($0) }
         guard !paths.isEmpty else { return }
         isUninstalling = true
-        status = L("appuninstall.status.quitting")
+        isRunning = Self.running(app)
         if isRunning {
+            status = L("appuninstall.status.quitting")
             let stopped = await Self.stop(app)
-            isRunning = !stopped
+            isRunning = !stopped || Self.running(app)
+            if isRunning {
+                isUninstalling = false
+                status = "\(L("appuninstall.status.failed"))（\(L("appuninstall.running"))）"
+                return
+            }
         }
         status = L("appuninstall.status.trashing")
         let result = await Task.detached {
@@ -627,23 +633,35 @@ final class AppUninstallModel: ObservableObject {
         scan(FileSystemHelper.isDirectory(app) ? app : nil, extraApps: extraApps, keepStatus: true)
     }
 
+    private static func matchesAppProcess(_ process: NSRunningApplication, appPath path: String) -> Bool {
+        if let bundlePath = process.bundleURL?.standardizedFileURL.resolvingSymlinksInPath().path,
+           bundlePath == path || bundlePath.hasPrefix(path + "/") {
+            return true
+        }
+        if let execPath = process.executableURL?.standardizedFileURL.resolvingSymlinksInPath().path,
+           execPath == path || execPath.hasPrefix(path + "/") {
+            return true
+        }
+        return false
+    }
+
     private static func running(_ app: URL) -> Bool {
         let path = app.standardizedFileURL.resolvingSymlinksInPath().path
         return NSWorkspace.shared.runningApplications.contains { process in
-            process.bundleURL?.standardizedFileURL.resolvingSymlinksInPath().path == path
+            matchesAppProcess(process, appPath: path)
         }
     }
 
     private static func stop(_ app: URL) async -> Bool {
         let path = app.standardizedFileURL.resolvingSymlinksInPath().path
         let processes = NSWorkspace.shared.runningApplications.filter { process in
-            process.bundleURL?.standardizedFileURL.resolvingSymlinksInPath().path == path
+            matchesAppProcess(process, appPath: path)
         }
         guard !processes.isEmpty else { return true }
         processes.forEach { $0.terminate() }
         if await waitUntilStopped(path, seconds: 2) { return true }
         NSWorkspace.shared.runningApplications
-            .filter { $0.bundleURL?.standardizedFileURL.resolvingSymlinksInPath().path == path }
+            .filter { matchesAppProcess($0, appPath: path) }
             .forEach { $0.forceTerminate() }
         return await waitUntilStopped(path, seconds: 1)
     }
@@ -653,7 +671,7 @@ final class AppUninstallModel: ObservableObject {
         for _ in 0..<max(steps, 1) {
             try? await Task.sleep(nanoseconds: 200_000_000)
             let still = NSWorkspace.shared.runningApplications.contains { process in
-                process.bundleURL?.standardizedFileURL.resolvingSymlinksInPath().path == path
+                matchesAppProcess(process, appPath: path)
             }
             if !still { return true }
         }

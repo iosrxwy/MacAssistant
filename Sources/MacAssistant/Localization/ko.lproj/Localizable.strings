@@ -321,7 +321,6 @@
 "ipaview.resourceDestination" = "앱 안 대상 경로";
 "ipaview.replaceExisting" = "기존 내용 교체";
 "ipaview.removeResource" = "리소스 제거";
-"ipaview.replaceExisting" = "기존 내용 교체";
 
 "ipaview.section.targets" = "3. dylib별 대상 Mach-O";
 "ipaview.targets.note" = "기본 호스트는 메인 실행 파일입니다. 3 → 2 → ProtobufLite는 플러그인 하나의 선택 사항이지 기본값이 아닙니다. 목록에서 고르면 그 호스트가 고정됩니다. WeChat 메인 앱과 공유 확장은 같은 프레임워크를 로드하므로 WeChatShareExtensionNew에 보통 주입하지 않습니다. Watch 앱과 App Clip은 기본 선택되지 않습니다.";
@@ -1110,6 +1109,9 @@
 /* RootView */
 "root.appName" = "Mac Assistant";
 "root.tagline" = "네이티브 시스템·개발 도구상자";
+"root.sidebar.show" = "사이드바 보기";
+"root.sidebar.hide" = "사이드바 가리기";
+"root.sidebar.toggle" = "사이드바 전환";
 "root.accessibility.selected" = "선택됨";
 "root.section.system" = "시스템 도구";
 "root.section.apps" = "앱 관리";
@@ -1200,6 +1202,10 @@
 "about.automaticUpdateCheck.hint" = "켜면 하루에 최대 한 번 확인합니다";
 "about.updatePrivacy" = "GitHub에서 버전 번호만 조회합니다. 아무것도 업로드하지 않으며 자동으로 받거나 설치하지 않습니다.";
 "about.revealDownload" = "Finder에서 보기";
+"update.alert.title" = "새 버전 사용 가능";
+"update.alert.download" = "업데이트 다운로드";
+"update.alert.skip" = "이 버전 건너뛰기";
+"update.alert.later" = "나중에 알림";
 "about.buildKind.notarized" = "공증된 릴리스(Developer ID)";
 "about.buildKind.development" = "개발 빌드(ad-hoc, 공증되지 않음)";
 "about.buildKind.development.hint" = "Apple이 공증하지 않은 ad-hoc 빌드라 첫 실행 때 macOS가 차단할 수 있습니다. 그러면 시스템 설정 → 개인정보 보호 및 보안에서 해당 알림 옆의 ‘확인 없이 열기’를 클릭하세요.";
@@ -2515,3 +2521,18 @@
 "rightclick.qr.saveTitle" = "QR 코드 저장";
 "rightclick.qr.title" = "QR 코드";
 "rightclick.qr.tooLong" = "내용이 너무 길어 QR 코드를 생성할 수 없습니다.";
+
+/* 상주 배터리 서비스 및 로컬 암호화 할당량 캐시 */
+"battery.authPrompt.title" = "배터리 충전 제한 권한 필요";
+"battery.authPrompt.message" = "충전 상한(%d%%)이 켜져 있습니다. 백그라운드 배터리 서비스를 한 번만 승인하면 앱 재시작, 재부팅 및 일반 업데이트 시 비밀번호를 다시 묻지 않습니다.";
+"battery.authPrompt.authorize" = "지금 승인";
+"battery.authPrompt.later" = "나중에";
+"battery.authPrompt.disable" = "충전 제한 끄기";
+"battery.auth.banner.activeLimit" = "충전 상한(%d%%)이 켜져 있지만 백그라운드 배터리 서비스가 아직 승인되지 않았습니다. 한 번 승인하면 재시작 및 업데이트 후 다시 묻지 않습니다.";
+"battery.daemon.active" = "백그라운드 서비스 상주 · 재승인 불필요";
+"battery.daemon.uninstall" = "서비스 제거";
+"battery.daemon.uninstall.title" = "백그라운드 배터리 서비스를 제거할까요?";
+"battery.daemon.uninstall.message" = "상주 백그라운드 서비스를 제거하고 일반 충전으로 복원합니다. 다음에 충전 제한을 켤 때 관리자 비밀번호를 다시 입력해야 합니다.";
+"aiquota.vault.title" = "로컬 암호화 자격 증명 캐시";
+"aiquota.vault.detail" = "한 번 승인한 할당량 자격 증명을 현재 사용자 전용(0600) 암호화 볼트에 캐시하여 재시작 및 앱 업데이트 후 키체인 비밀번호 재입력을 방지합니다.";
+"aiquota.vault.clear" = "캐시 지우기";

@@ -480,7 +480,9 @@ struct AppCloneView: View {
         Task {
             do {
                 let updated = try await Task.detached(priority: .userInitiated) {
-                    try AppCloneService.update(id: record.id)
+                    try FileSystemHelper.withSecurityScopedAccess(to: [record.sourceURL, record.cloneURL]) {
+                        try AppCloneService.update(id: record.id)
+                    }
                 }.value
                 clones = AppCloneService.list()
                 statusText = L("appcloneview.status.updated", updated.displayName)

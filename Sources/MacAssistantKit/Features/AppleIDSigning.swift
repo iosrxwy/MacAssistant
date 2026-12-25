@@ -244,6 +244,7 @@ public enum AppleIDSigningService {
         bundleIDs: [String],
         device: ConnectedDevice,
         rewriteOnConflict: Bool = true,
+        rootBundleID: String? = nil,
         log: inout [String]
     ) throws -> AppleDeveloperServices.ProvisionedIdentity {
         do {
@@ -256,9 +257,15 @@ public enum AppleIDSigningService {
             )
         } catch {
             guard rewriteOnConflict else { throw error }
-            let rewritten = bundleIDs.map {
-                AppleDeveloperServices.teamPrefixedBundleID(original: $0, teamID: token.teamID)
-            }
+            let effectiveRoot = WorkspaceSigningPlanner.resolveMainBundleID(
+                mainBundleID: rootBundleID,
+                requiredBundleIDs: bundleIDs
+            ) ?? bundleIDs.last ?? ""
+            let (_, rewritten) = rewrittenBundleIDsOnConflict(
+                bundleIDs: bundleIDs,
+                rootBundleID: effectiveRoot,
+                teamID: token.teamID
+            )
             log.append(L("appleid.log.rewriteBundleID", rewritten.joined(separator: ", ")))
             return try AppleDeveloperServices.provision(
                 token: token,
@@ -268,6 +275,52 @@ public enum AppleIDSigningService {
                 log: &log
             )
         }
+    }
+
+    static func rewrittenBundleIDsOnConflict(
+        bundleIDs: [String],
+        rootBundleID: String,
+        teamID: String
+    ) -> (rootBundleID: String, bundleIDs: [String]) {
+        let newRoot = AppleDeveloperServices.teamPrefixedBundleID(
+            original: rootBundleID,
+            teamID: teamID
+        )
+        let rewritten = bundleIDs.map { bundleID -> String in
+            if bundleID == rootBundleID || bundleID.hasPrefix(rootBundleID + ".") {
+                return SigningService.transformedBundleID(
+                    bundleID,
+                    rootOriginalID: rootBundleID,
+                    rootBundleID: newRoot
+                )
+            }
+            return AppleDeveloperServices.teamPrefixedBundleID(
+                original: bundleID,
+                teamID: teamID
+            )
+        }
+        return (newRoot, rewritten)
+    }
+
+    static func resolvedProvisionedRootBundleID(
+        requestedRoot: String,
+        teamID: String,
+        profilesByBundleID: [String: URL]
+    ) -> String {
+        if profilesByBundleID[requestedRoot] != nil {
+            return requestedRoot
+        }
+        let rewrittenRoot = AppleDeveloperServices.teamPrefixedBundleID(
+            original: requestedRoot,
+            teamID: teamID
+        )
+        if profilesByBundleID[rewrittenRoot] != nil {
+            return rewrittenRoot
+        }
+        return WorkspaceSigningPlanner.resolveMainBundleID(
+            mainBundleID: nil,
+            requiredBundleIDs: Array(profilesByBundleID.keys)
+        ) ?? requestedRoot
     }
 
     /// 工作台 / 注入计划：登录 → 选团队 → 申请证书 / profile → 手机 IPA 交给 zsign。
@@ -294,31 +347,40 @@ public enum AppleIDSigningService {
                 ?? AppleDeveloperServices.Team(id: recipe.teamID, name: recipe.teamName)
             token = selectTeam(team, token: token)
         }
-        var bundleIDs = try SigningService.profileBundleIDs(in: app)
+        let originalRootBundleID = try SigningService.rootBundleID(of: app)
+        let trimmedOverride = overrideBundleID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveOverride = (trimmedOverride?.isEmpty == false) ? trimmedOverride : nil
+        let targetRootBundleID = effectiveOverride ?? originalRootBundleID
+        var bundleIDs = try SigningService.profileBundleIDs(
+            in: app,
+            overridingRootBundleID: effectiveOverride
+        )
         if bundleIDs.isEmpty {
-            let plist = try IpaService.infoPlist(appBundle: app)
-            if let bundleID = plist["CFBundleIdentifier"] as? String { bundleIDs = [bundleID] }
+            bundleIDs = [targetRootBundleID]
         }
-        if let override = overrideBundleID?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
-            bundleIDs = [override]
-        }
-        guard !bundleIDs.isEmpty else { throw AppleIDSigningError.noIPA }
         let provisioned = try provision(
             token: token,
             bundleIDs: bundleIDs,
             device: recipe.device,
             rewriteOnConflict: recipe.rewriteBundleIDOnConflict,
+            rootBundleID: targetRootBundleID,
             log: &log
         )
-        let usedBundleIDs = Array(provisioned.profilesByBundleID.keys)
-        if usedBundleIDs != bundleIDs, let root = usedBundleIDs.first {
-            try SigningService.rewriteBundleIDGraph(in: app, rootBundleID: root)
+        defer { try? FileManager.default.removeItem(at: provisioned.workDirectory) }
+
+        let finalRootBundleID = resolvedProvisionedRootBundleID(
+            requestedRoot: targetRootBundleID,
+            teamID: token.teamID,
+            profilesByBundleID: provisioned.profilesByBundleID
+        )
+        if finalRootBundleID != originalRootBundleID {
+            try SigningService.rewriteBundleIDGraph(in: app, rootBundleID: finalRootBundleID)
         }
         try SigningService.resignRealDeviceGraph(
             app: app,
             identity: provisioned.identity,
             profilesByBundleID: provisioned.profilesByBundleID,
-            overrideBundleID: usedBundleIDs.first,
+            overrideBundleID: finalRootBundleID,
             entitlementsPolicy: .replaceWithProfile,
             log: &log
         )
@@ -334,9 +396,6 @@ public enum AppleIDSigningService {
         }
 
         log.append(L("appleid.log.start", request.ipaURL.lastPathComponent, request.device.name))
-        if let xtool = try? signWithXTool(request, log: &log) {
-            return xtool
-        }
         var token = try login(
             appleID: appleID,
             password: request.password,
@@ -355,47 +414,49 @@ public enum AppleIDSigningService {
         try IpaService.unzip(request.ipaURL, to: extract)
         try IpaService.validatePayloadStructure(in: extract)
         let app = try IpaService.locateApp(in: extract)
+        let originalRootBundleID = try SigningService.rootBundleID(of: app)
         var bundleIDs = try SigningService.profileBundleIDs(in: app)
         if bundleIDs.isEmpty {
-            let plist = try IpaService.infoPlist(appBundle: app)
-            if let bundleID = plist["CFBundleIdentifier"] as? String { bundleIDs = [bundleID] }
+            bundleIDs = [originalRootBundleID]
         }
-        guard !bundleIDs.isEmpty else { throw AppleIDSigningError.noIPA }
 
         let provisioned = try provision(
             token: token,
             bundleIDs: bundleIDs,
             device: request.device,
             rewriteOnConflict: request.rewriteBundleIDOnConflict,
+            rootBundleID: originalRootBundleID,
             log: &log
         )
-        let usedBundleIDs = Array(provisioned.profilesByBundleID.keys)
-        if Set(usedBundleIDs) != Set(bundleIDs), let root = usedBundleIDs.first {
-            try SigningService.rewriteBundleIDGraph(in: app, rootBundleID: root)
-            bundleIDs = usedBundleIDs
-        } else {
-            bundleIDs = usedBundleIDs.isEmpty ? bundleIDs : usedBundleIDs
-        }
+        defer { try? FileManager.default.removeItem(at: provisioned.workDirectory) }
 
-        let recipe = RealDeviceSigningRecipe(
-            identityID: provisioned.identity.id,
-            identityName: provisioned.identity.name,
+        let finalRootBundleID = resolvedProvisionedRootBundleID(
+            requestedRoot: originalRootBundleID,
+            teamID: token.teamID,
             profilesByBundleID: provisioned.profilesByBundleID
         )
+        if finalRootBundleID != originalRootBundleID {
+            try SigningService.rewriteBundleIDGraph(in: app, rootBundleID: finalRootBundleID)
+        }
+
+        var signLog: [String] = []
+        try SigningService.resignRealDeviceGraph(
+            app: app,
+            identity: provisioned.identity,
+            profilesByBundleID: provisioned.profilesByBundleID,
+            overrideBundleID: finalRootBundleID,
+            entitlementsPolicy: .replaceWithProfile,
+            log: &signLog
+        )
+        log.append(contentsOf: signLog)
+
         let proposed = request.ipaURL
             .deletingPathExtension()
             .appendingPathExtension("id-signed")
             .appendingPathExtension("ipa")
-        let output = FileSystemHelper.uniqueOutputURL(basedOn: proposed)
-        let (signed, signLog) = try SigningService.resignIPARealDeviceGraph(
-            ipaAt: request.ipaURL,
-            recipe: recipe,
-            overrideBundleID: bundleIDs.first,
-            entitlementsPolicy: .replaceWithProfile,
-            output: output
-        )
-        log.append(contentsOf: signLog)
-        try? FileManager.default.removeItem(at: provisioned.workDirectory)
+        let signed = FileSystemHelper.uniqueOutputURL(basedOn: proposed)
+        try SigningService.repackage(extractDir: extract, to: signed)
+        log.append(L("signing.log.repackaged", signed.lastPathComponent))
 
         var installed = false
         if request.installToDevice {
@@ -411,7 +472,7 @@ public enum AppleIDSigningService {
                 AppleIDRenewalJob(
                     appleID: appleID,
                     displayName: request.ipaURL.deletingPathExtension().lastPathComponent,
-                    bundleID: bundleIDs.first ?? "",
+                    bundleID: finalRootBundleID,
                     deviceUDID: request.device.udid,
                     deviceName: request.device.name,
                     ipaPath: request.ipaURL.path,
@@ -491,63 +552,6 @@ public enum AppleIDSigningService {
         let url = URL(fileURLWithPath: job.ipaPath)
         guard FileManager.default.fileExists(atPath: url.path) else { throw AppleIDSigningError.noIPA }
         return (url, {})
-    }
-
-    private static func signWithXTool(
-        _ request: AppleIDSignRequest,
-        log: inout [String]
-    ) throws -> AppleIDSignResult? {
-        guard ExternalTool.xtool.isAvailable else { return nil }
-        log.append(L("appleid.log.usingXTool"))
-        let login = try ExternalTool.xtool.run([
-            "auth", "login",
-            "--username", request.appleID,
-            "--password", request.password
-        ])
-        if !login.succeeded {
-            let output = login.combinedOutput.lowercased()
-            if output.contains("two") || output.contains("2fa") || output.contains("code") {
-                if let code = request.twoFactorCode, !code.isEmpty {
-                    let retry = try ExternalTool.xtool.run([
-                        "auth", "login",
-                        "--username", request.appleID,
-                        "--password", request.password,
-                        "--2fa-code", code
-                    ])
-                    guard retry.succeeded else { throw AppleIDSigningError.xtoolFailed(retry.combinedOutput) }
-                } else {
-                    throw AppleIDSigningError.twoFactorRequired
-                }
-            } else {
-                throw AppleIDSigningError.xtoolFailed(login.combinedOutput)
-            }
-        }
-        let install = try ExternalTool.xtool.run(["install", request.ipaURL.path])
-        guard install.succeeded else { throw AppleIDSigningError.xtoolFailed(install.combinedOutput) }
-        log.append(L("appleid.log.xtoolInstalled"))
-        let expires = Date().addingTimeInterval(AppleDeveloperServices.freeProfileLifetime)
-        let job = request.addRenewal
-            ? AppleIDRenewalStore.upsert(
-                AppleIDRenewalJob(
-                    appleID: request.appleID,
-                    displayName: request.ipaURL.deletingPathExtension().lastPathComponent,
-                    bundleID: "",
-                    deviceUDID: request.device.udid,
-                    deviceName: request.device.name,
-                    ipaPath: request.ipaURL.path,
-                    lastOutputPath: request.ipaURL.path,
-                    expiresAt: expires,
-                    autoRenew: true
-                )
-            )
-            : nil
-        return AppleIDSignResult(
-            outputURL: request.ipaURL,
-            expiresAt: expires,
-            installed: true,
-            job: job,
-            log: log
-        )
     }
 
     private static func shortDate(_ date: Date) -> String {
@@ -682,14 +686,9 @@ public enum AppleIDRenewalStore {
 
     static func save(_ jobs: [AppleIDRenewalJob]) {
         let url = fileURL
-        try? FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(jobs) else { return }
-        try? data.write(to: url, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try? SigningService.writeRestrictedFile(data, to: url)
     }
 }

@@ -39,6 +39,8 @@ struct IpaTransferTab: View {
     @State private var busy = false
     @State private var ok: Bool?
     @State private var log = ""
+    @State private var installPlanTask: Task<Void, Never>?
+    @State private var installPlanGeneration = 0
 
     var body: some View {
         Group {
@@ -97,7 +99,7 @@ struct IpaTransferTab: View {
         .onAppear { refreshDevices() }
         .onChange(of: ipaURL) { _ in refreshInstallPlan() }
         .onChange(of: selectedDeviceID) { _ in refreshInstallPlan() }
-        .onChange(of: manualUDID) { _ in refreshInstallPlan() }
+        .onChange(of: manualUDID) { _ in refreshInstallPlan(debounceNanoseconds: 350_000_000) }
     }
 
     private var introText: String {
@@ -421,15 +423,23 @@ struct IpaTransferTab: View {
         }
     }
 
-    private func refreshInstallPlan() {
+    private func refreshInstallPlan(debounceNanoseconds: UInt64 = 0) {
+        installPlanTask?.cancel()
+        installPlanGeneration += 1
+        let generation = installPlanGeneration
         guard let ipa = ipaURL else {
             installPlan = nil
             comparing = false
             return
         }
-        let device = resolvedDevice
-        comparing = true
-        Task {
+        installPlanTask = Task {
+            if debounceNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: debounceNanoseconds)
+                guard !Task.isCancelled, installPlanGeneration == generation else { return }
+            }
+            let device = resolvedDevice
+            guard ipaURL == ipa else { return }
+            comparing = true
             do {
                 let plan = try await Task.detached {
                     try FileSystemHelper.withSecurityScopedAccess(to: [ipa]) {
@@ -442,16 +452,26 @@ struct IpaTransferTab: View {
                         return AppInstallPlan.make(identity: identity, installed: installed)
                     }
                 }.value
-                guard ipaURL == ipa else { return }
+                guard !Task.isCancelled,
+                      installPlanGeneration == generation,
+                      ipaURL == ipa,
+                      resolvedDevice?.udid == device?.udid
+                else { return }
                 installPlan = plan
                 if plan.relation != .downgrade { replaceConfirmed = false }
             } catch {
-                guard ipaURL == ipa else { return }
+                guard !Task.isCancelled,
+                      installPlanGeneration == generation,
+                      ipaURL == ipa,
+                      resolvedDevice?.udid == device?.udid
+                else { return }
                 installPlan = nil
                 ok = false
                 log = "❌ " + operationError(error, paths: [ipa])
             }
-            comparing = false
+            if installPlanGeneration == generation {
+                comparing = false
+            }
         }
     }
 
@@ -466,6 +486,10 @@ struct IpaTransferTab: View {
                 let listed = try await Task.detached {
                     try ConnectedDeviceService.listInstalledApps(on: device, includeSystem: includeSystemApps)
                 }.value
+                guard resolvedDevice?.udid == device.udid else {
+                    busy = false
+                    return
+                }
                 apps = listed
                 if selectedAppID == nil || listed.contains(where: { $0.bundleIdentifier == selectedAppID }) == false {
                     selectedAppID = listed.first?.bundleIdentifier
@@ -473,6 +497,10 @@ struct IpaTransferTab: View {
                 log = L("ipatransfer.listedApps", listed.count)
                 ok = true
             } catch {
+                guard resolvedDevice?.udid == device.udid else {
+                    busy = false
+                    return
+                }
                 ok = false
                 log = "❌ " + error.localizedDescription
             }

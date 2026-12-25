@@ -79,6 +79,7 @@ final class UpdateCoordinator: ObservableObject {
 
     func runManualCheck() async {
         guard !isChecking, !isDownloading else { return }
+        downloadState = .idle
         manualState = .checking
         let result = await service.runManualCheck()
         manualState = .finished(result.message)
@@ -118,8 +119,12 @@ final class UpdateCoordinator: ObservableObject {
     }
 
     private func download(_ info: UpdateInfo) async {
+        guard !isDownloading else { return }
+        let fallbackReleaseURL = ReleaseDownload.isTrustedReleasePage(info.releaseURL)
+            ? info.releaseURL
+            : ProductLinks.Repository.releasesPage
         guard let remote = info.downloadURL, ReleaseDownload.isTrusted(remote) else {
-            NSWorkspace.shared.open(info.releaseURL)
+            NSWorkspace.shared.open(fallbackReleaseURL)
             return
         }
         downloadState = .downloading
@@ -129,7 +134,7 @@ final class UpdateCoordinator: ObservableObject {
             NSWorkspace.shared.activateFileViewerSelecting([file])
         } catch {
             downloadState = .failed("下载失败，已改为打开 GitHub 发布页。")
-            NSWorkspace.shared.open(info.releaseURL)
+            NSWorkspace.shared.open(fallbackReleaseURL)
         }
     }
 
@@ -140,36 +145,72 @@ final class UpdateCoordinator: ObservableObject {
             || environment["MACASSISTANT_DISABLE_UPDATE_CHECK"] == "1"
     }
 
-    private static func fetchRelease(from url: URL, currentVersion: String) async throws -> URL {
+    nonisolated private static func fetchRelease(from url: URL, currentVersion: String) async throws -> URL {
         var request = URLRequest(url: url)
         request.setValue(UpdateService.userAgent(currentVersion: currentVersion), forHTTPHeaderField: "User-Agent")
         request.timeoutInterval = 120
         let (temporary, response) = try await URLSession.shared.download(for: request)
+        var moved = false
+        defer {
+            if !moved {
+                try? FileManager.default.removeItem(at: temporary)
+            }
+        }
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             throw URLError(.badServerResponse)
         }
-        let destination = uniqueDownloadURL(named: url.lastPathComponent)
-        if FileManager.default.fileExists(atPath: destination.path) {
-            try FileManager.default.removeItem(at: destination)
+        let rawName = (url.lastPathComponent as NSString).lastPathComponent
+        let fileName = (rawName.isEmpty || rawName == "." || rawName == "..") ? "Mac小助手.zip" : rawName
+        if (fileName as NSString).pathExtension.lowercased() == "zip" {
+            _ = try ArchiveSafety.validateZIP(at: temporary)
         }
+        let destination = try moveToUniqueDownloadURL(from: temporary, named: fileName)
+        moved = true
+        return destination
+    }
+
+    nonisolated private static func moveToUniqueDownloadURL(from temporary: URL, named fileName: String) throws -> URL {
+        guard let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        let rawName = (fileName as NSString).lastPathComponent
+        let fallback = (rawName.isEmpty || rawName == "." || rawName == "..") ? "Mac小助手.zip" : rawName
+        let baseURL = downloads.appendingPathComponent(fallback)
+        let stem = baseURL.deletingPathExtension().lastPathComponent
+        let ext = baseURL.pathExtension
+
+        for attempt in 1...1000 {
+            let name = attempt == 1
+                ? fallback
+                : (ext.isEmpty ? "\(stem) \(attempt)" : "\(stem) \(attempt).\(ext)")
+            let destination = downloads.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: destination.path) {
+                continue
+            }
+            do {
+                try FileManager.default.moveItem(at: temporary, to: destination)
+                return destination
+            } catch let error as NSError where isFileExistsError(error) {
+                continue
+            }
+        }
+        let suffix = UUID().uuidString.prefix(8)
+        let uniqueName = ext.isEmpty ? "\(stem)-\(suffix)" : "\(stem)-\(suffix).\(ext)"
+        let destination = downloads.appendingPathComponent(uniqueName)
         try FileManager.default.moveItem(at: temporary, to: destination)
         return destination
     }
 
-    private static func uniqueDownloadURL(named fileName: String) -> URL {
-        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
-        let safeName = (fileName as NSString).lastPathComponent
-        let fallback = safeName.isEmpty ? "Mac小助手.zip" : safeName
-        var url = downloads.appendingPathComponent(fallback)
-        guard FileManager.default.fileExists(atPath: url.path) else { return url }
-        let stem = url.deletingPathExtension().lastPathComponent
-        let ext = url.pathExtension
-        var index = 2
-        repeat {
-            let name = ext.isEmpty ? "\(stem) \(index)" : "\(stem) \(index).\(ext)"
-            url = downloads.appendingPathComponent(name)
-            index += 1
-        } while FileManager.default.fileExists(atPath: url.path)
-        return url
+    nonisolated private static func isFileExistsError(_ error: NSError) -> Bool {
+        if error.domain == NSCocoaErrorDomain && error.code == CocoaError.fileWriteFileExists.rawValue {
+            return true
+        }
+        if error.domain == NSPOSIXErrorDomain && error.code == Int(POSIXError.EEXIST.rawValue) {
+            return true
+        }
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isFileExistsError(underlying)
+        }
+        return false
     }
 }

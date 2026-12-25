@@ -56,7 +56,11 @@ public enum TextSearch {
 
     private static func allowsSubstring(_ token: String) -> Bool {
         token.count >= 3 || token.unicodeScalars.contains { scalar in
-            (0x3400...0x9FFF).contains(scalar.value) || (0x3040...0x30FF).contains(scalar.value)
+            (0x3400...0x9FFF).contains(scalar.value)
+                || (0x3040...0x30FF).contains(scalar.value)
+                || (0xAC00...0xD7AF).contains(scalar.value)
+                || (0x1100...0x11FF).contains(scalar.value)
+                || (0x3130...0x318F).contains(scalar.value)
         }
     }
 

@@ -173,10 +173,21 @@ public enum ExternalTool: String, CaseIterable, Sendable {
 
     /// 解析工具的绝对路径。
     public var path: String? {
-        for candidate in preferredPaths where FileManager.default.isExecutableFile(atPath: candidate) {
+        for candidate in preferredPaths where Self.isUsableExecutable(candidate, for: self) {
             return candidate
         }
-        return Shell.which(commandName)
+        if let resolved = Shell.which(commandName), Self.isUsableExecutable(resolved, for: self) {
+            return resolved
+        }
+        return nil
+    }
+
+    private static func isUsableExecutable(_ candidate: String, for tool: ExternalTool) -> Bool {
+        guard DeveloperToolsProbe.isExecutableNonDirectory(candidate) else { return false }
+        if tool.installStrategy == .xcodeCommandLineTools, candidate.hasPrefix("/usr/bin/") {
+            return DeveloperToolsProbe.hasActiveDeveloperDirectory(for: tool.commandName)
+        }
+        return true
     }
 
     public var isAvailable: Bool { path != nil }
@@ -251,9 +262,83 @@ public struct ToolAvailability: Identifiable, Sendable {
     }
 }
 
+enum DeveloperToolsProbe {
+    private static let lock = NSLock()
+    private static var cachedXcodeSelectPath: String?
+    private static var cachedAt: Date?
+    private static let cacheTTL: TimeInterval = 5
+
+    static func invalidateCache() {
+        lock.lock()
+        cachedXcodeSelectPath = nil
+        cachedAt = nil
+        lock.unlock()
+    }
+
+    static func hasActiveDeveloperDirectory(
+        for commandName: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        if let envDir = environment["DEVELOPER_DIR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !envDir.isEmpty {
+            return isExistingDirectory(envDir)
+        }
+        let cltBinary = "/Library/Developer/CommandLineTools/usr/bin/\(commandName)"
+        if isExecutableNonDirectory(cltBinary) {
+            return true
+        }
+        if let activeDir = resolvedXcodeSelectDirectory() {
+            return isExistingDirectory(activeDir)
+        }
+        return false
+    }
+
+    static func isExecutableNonDirectory(_ path: String) -> Bool {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir),
+              !isDir.boolValue else {
+            return false
+        }
+        return FileManager.default.isExecutableFile(atPath: path)
+    }
+
+    private static func resolvedXcodeSelectDirectory() -> String? {
+        let now = Date()
+        lock.lock()
+        if let cachedAt, now.timeIntervalSince(cachedAt) < cacheTTL {
+            let value = cachedXcodeSelectPath
+            lock.unlock()
+            return value
+        }
+        lock.unlock()
+
+        let resolved: String?
+        if let result = try? Shell.run("/usr/bin/xcode-select", ["-p"]),
+           result.succeeded {
+            let path = result.trimmedOutput
+            resolved = (!path.isEmpty && isExistingDirectory(path)) ? path : nil
+        } else {
+            resolved = nil
+        }
+
+        lock.lock()
+        cachedXcodeSelectPath = resolved
+        cachedAt = Date()
+        lock.unlock()
+        return resolved
+    }
+
+    private static func isExistingDirectory(_ path: String) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+    }
+}
+
 public enum Environment {
     /// 返回全部工具的可用性快照。
     public static func toolAvailabilities() -> [ToolAvailability] {
-        ExternalTool.allCases.map(ToolAvailability.init)
+        DeveloperToolsProbe.invalidateCache()
+        return ExternalTool.allCases.map(ToolAvailability.init)
     }
 }

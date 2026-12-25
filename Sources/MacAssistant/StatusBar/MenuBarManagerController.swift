@@ -47,6 +47,7 @@ final class MenuBarManagerController: NSObject, ObservableObject {
     private var hoverExpandTask: Task<Void, Never>?
     private var delayedRefreshTask: Task<Void, Never>?
     private var resetTask: Task<Void, Never>?
+    private var dividerSyncTask: Task<Void, Never>?
     private var lastExpandTimestamp: Date = .distantPast
     private var lastAutoHealTimestamp: Date = .distantPast
     private var localScrollMonitor: Any?
@@ -74,7 +75,7 @@ final class MenuBarManagerController: NSObject, ObservableObject {
         config = Self.loadConfig()
         super.init()
         accessibilityTrusted = AXIsProcessTrusted()
-        hasNotch = Self.detectNotch()
+        hasNotch = Self.detectNotch(on: NSScreen.main)
         spacingState = MenuBarSpacingService.currentState()
     }
 
@@ -102,6 +103,8 @@ final class MenuBarManagerController: NSObject, ObservableObject {
         delayedRefreshTask = nil
         resetTask?.cancel()
         resetTask = nil
+        dividerSyncTask?.cancel()
+        dividerSyncTask = nil
         hotKey.unregister()
         removeEventMonitors()
         removeWorkspaceObservers()
@@ -193,6 +196,8 @@ final class MenuBarManagerController: NSObject, ObservableObject {
         cancelAutoRehide()
         resetTask?.cancel()
         resetTask = nil
+        dividerSyncTask?.cancel()
+        dividerSyncTask = nil
         teardownStatusItems()
 
         let defaults = UserDefaults.standard
@@ -247,7 +252,7 @@ final class MenuBarManagerController: NSObject, ObservableObject {
 
     func refreshEnvironment() {
         accessibilityTrusted = AXIsProcessTrusted()
-        hasNotch = Self.detectNotch()
+        hasNotch = Self.detectNotch(on: activeScreen)
         spacingState = MenuBarSpacingService.currentState()
         let runningBundleIDs = NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier)
         conflictApps = MenuBarConflictDetector.detect(runningBundleIdentifiers: runningBundleIDs)
@@ -292,7 +297,8 @@ final class MenuBarManagerController: NSObject, ObservableObject {
         let geometry = currentDividerGeometry()
         let excludedFrames = currentOwnControlFrames()
         let toggleRect = screenFrame(of: toggleItem)
-        let screenMaxX = Double((toggleItem?.button?.window?.screen ?? NSScreen.main)?.frame.maxX ?? 0)
+        let screenBounds = activeScreen?.frame
+        let screenTopY = activeMenuBarTopYInQuartz()
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let managerEnabled = config.isEnabled
         let alwaysHiddenEnabled = config.enableAlwaysHiddenSection
@@ -303,7 +309,8 @@ final class MenuBarManagerController: NSObject, ObservableObject {
                 let snapshot = MenuBarAppScanner.scan(
                     excludedFrames: excludedFrames,
                     ownPID: ownPID,
-                    screenMinX: screenMinX
+                    screenMinX: screenMinX,
+                    screenTopY: screenTopY
                 )
                 let classified = MenuBarLayoutClassifier.classify(
                     rawItems: snapshot.rawItems,
@@ -315,7 +322,7 @@ final class MenuBarManagerController: NSObject, ObservableObject {
                 let blocked = Self.detectSystemMenuBarBlocked(
                     managerEnabled: managerEnabled,
                     toggleRect: toggleRect,
-                    screenMaxX: screenMaxX,
+                    screenBounds: screenBounds,
                     rawItems: snapshot.rawItems,
                     ownPID: ownPID
                 )
@@ -339,12 +346,14 @@ final class MenuBarManagerController: NSObject, ObservableObject {
             let currentGeometry = self.currentDividerGeometry()
             if self.config.isEnabled,
                self.revealState == .collapsed,
+               self.dividerSyncTask == nil,
+               self.resetTask == nil,
                (classified.dividersOutOfOrder || currentGeometry.hasGapBetweenHiddenDividerAndToggle),
                Date().timeIntervalSince(self.lastAutoHealTimestamp) > 4.0
             {
                 self.lastAutoHealTimestamp = Date()
                 self.syncHiddenDividerToToggleIfNeeded()
-                self.applyDividerLengths(for: .collapsed)
+                self.applyDividerLengths(for: .collapsed, allowSync: false)
                 self.renderControlIcons(for: .collapsed)
                 self.scheduleDelayedRefresh(milliseconds: 500)
             }
@@ -419,10 +428,15 @@ final class MenuBarManagerController: NSObject, ObservableObject {
                 self.setStatusItem(self.hiddenDividerItem, length: 10, interactive: false)
             }
 
-            // 轮询等待巨型分隔符真正收缩完成（最多约 800ms），避免在收缩前错用 toggleMinX 导致落入夹缝。
+            // 轮询等待巨型分隔符真正收缩完成（最多约 800ms），避免在收缩前错用 toggleMinX 或巨型占位坐标。
             var geometry = self.currentDividerGeometry()
             for _ in 0..<10 {
-                if geometry.hiddenDividerWidth <= 500 {
+                let hiddenReady = (self.hiddenDividerItem == nil && self.dividerSyncTask == nil)
+                    || (geometry.hiddenDividerMinX != nil && geometry.hiddenDividerWidth <= 500)
+                let alwaysReady = !needsAll
+                    || self.alwaysHiddenDividerItem == nil
+                    || (geometry.alwaysHiddenDividerMinX != nil && geometry.alwaysHiddenDividerWidth <= 500)
+                if hiddenReady && alwaysReady {
                     break
                 }
                 try? await Task.sleep(nanoseconds: 80_000_000)
@@ -430,6 +444,9 @@ final class MenuBarManagerController: NSObject, ObservableObject {
             }
             try? await Task.sleep(nanoseconds: 160_000_000)
             geometry = self.currentDividerGeometry()
+
+            let minUsableX = self.activeMenuBarMinX()
+            let maxUsableX = self.activeScreen.map { Double($0.frame.maxX) }
 
             var outcome: MenuBarActionOutcome = .failed
             for extraOffset in [0.0, 28.0] {
@@ -448,7 +465,9 @@ final class MenuBarManagerController: NSObject, ObservableObject {
                         return .itemNotFound
                     }
                     let start = CGPoint(x: found.rect.midX, y: found.rect.midY)
-                    guard start.x > 0 else {
+                    guard Double(start.x) >= minUsableX,
+                          maxUsableX.map({ Double(start.x) <= $0 }) ?? true
+                    else {
                         return .blockedByNotch
                     }
                     let end = CGPoint(x: targetX, y: start.y)
@@ -521,8 +540,14 @@ final class MenuBarManagerController: NSObject, ObservableObject {
                 try? await Task.sleep(nanoseconds: 220_000_000)
             }
 
+            let minValidX = self.activeMenuBarMinX()
+            let maxValidX = self.activeScreen.map { Double($0.frame.maxX) }
             let triggered = await Task.detached(priority: .userInitiated) {
-                MenuBarActionExecutor.triggerMenuBarItem(item)
+                MenuBarActionExecutor.triggerMenuBarItem(
+                    item,
+                    minValidX: minValidX,
+                    maxValidX: maxValidX
+                )
             }.value
 
             if !triggered {
@@ -575,6 +600,8 @@ final class MenuBarManagerController: NSObject, ObservableObject {
                 cancelAutoRehide()
                 resetTask?.cancel()
                 resetTask = nil
+                dividerSyncTask?.cancel()
+                dividerSyncTask = nil
                 hotKey.unregister()
                 removeEventMonitors()
                 teardownStatusItems()
@@ -769,23 +796,29 @@ final class MenuBarManagerController: NSObject, ObservableObject {
         }
     }
 
-    /// 若折叠按钮与隐藏分隔符出现乱序或坐标漂移（例如 macOS 26 下分隔符被甩到最右侧），折叠前同步重建到按钮紧左侧。
+    /// 若折叠按钮与隐藏分隔符出现乱序或坐标漂移（例如 macOS 26 下分隔符被甩到最右侧），
+    /// 异步防抖重建到按钮紧左侧（至少等待 220ms，与 resetDividerPositions 一致，避免 ControlCenter 同周期错位循环）。
     private func syncHiddenDividerToToggleIfNeeded() {
+        guard dividerSyncTask == nil else { return }
+
         let defaults = UserDefaults.standard
         let toggleKey = "NSStatusItem Preferred Position \(Self.toggleAutosaveName)"
         let hiddenKey = "NSStatusItem Preferred Position \(Self.hiddenDividerAutosaveName)"
 
         let toggleRect = screenFrame(of: toggleItem)
         let hiddenRect = screenFrame(of: hiddenDividerItem)
-        let screenMaxX = Double((toggleItem?.button?.window?.screen ?? NSScreen.main)?.frame.maxX ?? 0)
+        let screen = activeScreen
+        let screenMaxX = Double(screen?.frame.maxX ?? 0)
+        let screenMaxY = screen.map { Double($0.frame.maxY) }
 
         var needsRebuild = false
         if let toggleRect, let hiddenRect {
             let hiddenRightEdge = hiddenRect.maxX
+            let offMenuBarY = screenMaxY.map { Double(hiddenRect.maxY) < $0 - 80 } ?? (hiddenRect.maxY <= 0)
             // 1. 分隔符飘到开关右侧或高度异常；2. 分隔符与开关之间存在超过 12pt 空隙（夹进了聚焦搜索等图标）。
             if hiddenRightEdge > toggleRect.minX + 12
                 || (toggleRect.minX - hiddenRightEdge) > 12
-                || hiddenRect.maxY <= 0
+                || offMenuBarY
             {
                 needsRebuild = true
             }
@@ -806,7 +839,7 @@ final class MenuBarManagerController: NSObject, ObservableObject {
             ? defaults.double(forKey: toggleKey)
             : defaultDividerPositions().toggle
         let expectedHiddenPos = MenuBarDividerGeometry.expectedHiddenDividerPreferredPosition(
-            toggleFrameMaxX: toggleRect.map { Double($0.maxX) },
+            toggleFrameMaxX: screen != nil ? toggleRect.map { Double($0.maxX) } : nil,
             screenMaxX: screenMaxX,
             defaultsTogglePos: defaultsTogglePos
         )
@@ -817,10 +850,20 @@ final class MenuBarManagerController: NSObject, ObservableObject {
         }
         defaults.set(expectedHiddenPos, forKey: hiddenKey)
         defaults.set(true, forKey: "NSStatusItem Visible \(Self.hiddenDividerAutosaveName)")
-        createHiddenDividerItem()
+
+        dividerSyncTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.dividerSyncTask = nil
+            guard self.config.isEnabled else { return }
+            self.createHiddenDividerItem()
+            self.applyDividerLengths(allowSync: false)
+            self.renderControlIcons()
+            self.scheduleDelayedRefresh(milliseconds: 300)
+        }
     }
 
-    private func applyDividerLengths(for state: MenuBarRevealState? = nil) {
+    private func applyDividerLengths(for state: MenuBarRevealState? = nil, allowSync: Bool = true) {
         guard config.isEnabled else { return }
         let effectiveState = state ?? revealState
         // 始终保持分隔符 isVisible = true，仅切换 length（1 / 6 / 10_000）：
@@ -830,7 +873,9 @@ final class MenuBarManagerController: NSObject, ObservableObject {
         let expandedHiddenLength: CGFloat = isVisibleDivider ? Self.expandedDividerLength : Self.seamlessExpandedDividerLength
         switch effectiveState {
         case .collapsed:
-            syncHiddenDividerToToggleIfNeeded()
+            if allowSync {
+                syncHiddenDividerToToggleIfNeeded()
+            }
             setStatusItem(hiddenDividerItem, length: Self.collapsedSpacerLength, interactive: false)
             setStatusItem(alwaysHiddenDividerItem, length: Self.collapsedSpacerLength, interactive: false)
         case .expanded:
@@ -1248,8 +1293,28 @@ final class MenuBarManagerController: NSObject, ObservableObject {
 
     // MARK: - 坐标与辅助方法
 
+    private var activeScreen: NSScreen? {
+        toggleItem?.button?.window?.screen ?? NSScreen.main
+    }
+
+    private func activeMenuBarMinX() -> Double {
+        guard let screen = activeScreen else { return 0 }
+        if let rightArea = screen.auxiliaryTopRightArea {
+            return Double(rightArea.minX)
+        }
+        return Double(screen.frame.minX)
+    }
+
+    private func activeMenuBarTopYInQuartz() -> Double {
+        guard let screen = activeScreen else { return 0 }
+        let primaryHeight = Double(
+            (NSScreen.screens.first { $0.frame.origin == .zero } ?? NSScreen.screens.first)?.frame.height ?? 0
+        )
+        return primaryHeight - Double(screen.frame.maxY)
+    }
+
     private func currentDividerGeometry() -> MenuBarDividerGeometry {
-        let screenMinX = Double(NSScreen.main?.frame.minX ?? 0)
+        let screenMinX = activeMenuBarMinX()
         let toggleRect = screenFrame(of: toggleItem)
         let hiddenRect = screenFrame(of: hiddenDividerItem)
         let alwaysRect = screenFrame(of: alwaysHiddenDividerItem)
@@ -1281,23 +1346,29 @@ final class MenuBarManagerController: NSObject, ObservableObject {
     private nonisolated static func detectSystemMenuBarBlocked(
         managerEnabled: Bool,
         toggleRect: CGRect?,
-        screenMaxX: Double,
+        screenBounds: CGRect?,
         rawItems: [RawMenuBarItem],
         ownPID: Int32
     ) -> Bool {
-        guard managerEnabled, let toggleRect, screenMaxX > 0 else { return false }
+        guard managerEnabled, let toggleRect, let screenBounds, screenBounds.width > 0 else { return false }
         let tMinX = Double(toggleRect.minX)
         let tMaxX = Double(toggleRect.maxX)
+        let screenMinX = Double(screenBounds.minX)
+        let screenMaxX = Double(screenBounds.maxX)
+        let screenMaxY = Double(screenBounds.maxY)
 
-        // 1. 按钮被系统停靠到屏幕外或时钟后方
-        if toggleRect.maxY <= 0 || tMinX > screenMaxX - 80 {
+        // 1. 按钮被系统停靠到屏幕外或时钟后方（兼容位于主屏左侧或下方的副屏负坐标）
+        if Double(toggleRect.maxY) < screenMaxY - 80
+            || Double(toggleRect.minY) > screenMaxY + 20
+            || tMinX > screenMaxX - 80
+        {
             return true
         }
 
         // 2. 与其他应用的在屏图标发生明显重叠（正常排布的状态栏图标绝不会互相重叠）
         for item in rawItems {
             guard item.pid != ownPID, item.frameWidth > 4, item.frameWidth < 400 else { continue }
-            guard item.frameX > 60 else { continue }
+            guard item.frameX > screenMinX + 60 else { continue }
             let overlap = min(tMaxX, item.frameX + item.frameWidth) - max(tMinX, item.frameX)
             if overlap >= 6 {
                 return true
@@ -1343,7 +1414,7 @@ final class MenuBarManagerController: NSObject, ObservableObject {
 
     private func pointerIsInMenuBar() -> Bool {
         let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
+        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? activeScreen
         guard let screen else { return false }
         return mouse.y >= screen.frame.maxY - 40
     }
@@ -1377,8 +1448,8 @@ final class MenuBarManagerController: NSObject, ObservableObject {
         statusBannerOK = ok
     }
 
-    private static func detectNotch() -> Bool {
-        guard let screen = NSScreen.main else { return false }
+    private static func detectNotch(on screen: NSScreen?) -> Bool {
+        guard let screen else { return false }
         return screen.auxiliaryTopLeftArea != nil && screen.auxiliaryTopRightArea != nil
     }
 
@@ -1435,11 +1506,15 @@ private final class MenuBarHoverTrackingView: NSView {
 // MARK: - 零权限全局快捷键（⌥⌘B）
 
 private final class MenuBarGlobalHotKey {
+    private static let signature: OSType = 0x4D42_4152 // 'MBAR'
+    private static let hotKeyIDValue: UInt32 = 1
+
     private var hotKeyRef: EventHotKeyRef?
     private var handlerRef: EventHandlerRef?
     private var action: (() -> Void)?
 
-    func register(action: @escaping () -> Void) {
+    @discardableResult
+    func register(action: @escaping () -> Void) -> Bool {
         unregister()
         self.action = action
 
@@ -1450,8 +1525,26 @@ private final class MenuBarGlobalHotKey {
         let selfPointer = Unmanaged.passUnretained(self).toOpaque()
         let status = InstallEventHandler(
             GetApplicationEventTarget(),
-            { _, _, userData in
-                guard let userData else { return noErr }
+            { _, event, userData in
+                guard let event, let userData else {
+                    return OSStatus(eventNotHandledErr)
+                }
+                var pressedID = EventHotKeyID()
+                let err = GetEventParameter(
+                    event,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &pressedID
+                )
+                guard err == noErr,
+                      pressedID.signature == MenuBarGlobalHotKey.signature,
+                      pressedID.id == MenuBarGlobalHotKey.hotKeyIDValue
+                else {
+                    return OSStatus(eventNotHandledErr)
+                }
                 let instance = Unmanaged<MenuBarGlobalHotKey>.fromOpaque(userData).takeUnretainedValue()
                 instance.action?()
                 return noErr
@@ -1461,12 +1554,15 @@ private final class MenuBarGlobalHotKey {
             selfPointer,
             &handlerRef
         )
-        guard status == noErr else { return }
+        guard status == noErr else {
+            self.action = nil
+            return false
+        }
 
         // 'MBAR' signature, ID 1, KeyCode 11 (B), Modifiers: Option + Command
-        let hotKeyID = EventHotKeyID(signature: 0x4D42_4152, id: 1)
+        let hotKeyID = EventHotKeyID(signature: Self.signature, id: Self.hotKeyIDValue)
         let modifiers = UInt32(cmdKey | optionKey)
-        RegisterEventHotKey(
+        let registerStatus = RegisterEventHotKey(
             UInt32(kVK_ANSI_B),
             modifiers,
             hotKeyID,
@@ -1474,6 +1570,11 @@ private final class MenuBarGlobalHotKey {
             0,
             &hotKeyRef
         )
+        guard registerStatus == noErr else {
+            unregister()
+            return false
+        }
+        return true
     }
 
     func unregister() {

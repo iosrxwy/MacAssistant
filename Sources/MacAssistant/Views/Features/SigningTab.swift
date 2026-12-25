@@ -58,6 +58,8 @@ struct SigningTab: View {
     @State private var busy = false
     @State private var ok: Bool?
     @State private var log = ""
+    @State private var selectionTask: Task<Void, Never>?
+    @State private var portalTask: Task<Void, Never>?
 
     var body: some View {
         Group {
@@ -458,10 +460,12 @@ struct SigningTab: View {
     }
 
     private func refreshPortal(_ token: AppleDeveloperServices.LoginToken) {
-        Task {
+        portalTask?.cancel()
+        portalTask = Task {
             let snapshot = await Task.detached {
                 try? AppleIDSigningService.fetchSnapshot(token: token)
             }.value
+            guard !Task.isCancelled else { return }
             portalDevices = snapshot?.devices ?? []
             portalCertificates = snapshot?.certificates ?? []
             portalAppIDs = snapshot?.appIDs ?? []
@@ -575,6 +579,7 @@ struct SigningTab: View {
     }
 
     private func selectIPA(_ url: URL) {
+        selectionTask?.cancel()
         ipaURL = url
         targetSession = nil
         profilesByBundleID = [:]
@@ -582,23 +587,27 @@ struct SigningTab: View {
         bundlesLoading = true
         log = ""
         ok = nil
-        Task {
+        selectionTask = Task {
             do {
                 let session = try await Task.detached {
                     try FileSystemHelper.withSecurityScopedAccess(to: [url]) {
                         try InjectionTargetDiscovery.open(.ipa(url))
                     }
                 }.value
+                guard !Task.isCancelled, ipaURL == url else { return }
                 targetSession = session
                 if let plist = try? IpaService.infoPlist(appBundle: session.appURL) {
                     overrideBundleID = plist["CFBundleIdentifier"] as? String ?? ""
                 }
             } catch {
+                guard !Task.isCancelled, ipaURL == url else { return }
                 bundleLoadError = operationError(error, paths: [url])
                 ok = false
                 log = "❌ " + (bundleLoadError ?? error.localizedDescription)
             }
-            bundlesLoading = false
+            if ipaURL == url {
+                bundlesLoading = false
+            }
         }
     }
 
@@ -666,7 +675,7 @@ struct DeveloperSigningPicker: View {
                     ) { urls in
                         adoptCertificateMaterials(urls)
                     }
-                    TextField(L("signingtab.p12Password"), text: $p12Password)
+                    SecureField(L("signingtab.p12Password"), text: $p12Password)
                         .textFieldStyle(.soft)
                         .frame(maxWidth: 220)
                     Button {

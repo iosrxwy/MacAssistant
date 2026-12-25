@@ -130,7 +130,8 @@ public enum CleanupService {
             packageResolver: packageResolver,
             fullDiskAccessProbe: fullDiskAccessProbe,
             customProjectRoots: preferences.validatedCustomProjectRootURLs(homeDirectory: homeDirectory),
-            minimumArtifactAgeDays: preferences.minimumAgeDays
+            minimumArtifactAgeDays: preferences.minimumAgeDays,
+            ignoredTargetIDs: preferences.ignoredTargetIDs
         )
     }
 
@@ -246,6 +247,7 @@ public enum CleanupService {
         let report = scan(
             definitions: plan.definitions,
             policy: plan.policy,
+            ignoredTargetIDs: plan.ignoredTargetIDs,
             cancellation: cancellation,
             progress: progress
         )
@@ -260,6 +262,7 @@ public enum CleanupService {
     public static func scan(
         definitions: [CleanupTargetDefinition],
         policy: CleanupPathPolicy,
+        ignoredTargetIDs: Set<String> = [],
         cancellation: @Sendable () -> Bool = { false },
         progress: @Sendable (CleanupProgress) -> Void = { _ in }
     ) -> CleanupScanReport {
@@ -335,7 +338,8 @@ public enum CleanupService {
         }
 
         let items = CleanupDiscovery.coalesceSmallDynamicCaches(
-            box.slots.compactMap { $0 }.filter { !CleanupDiscovery.shouldOmitDynamicItem($0) }
+            box.slots.compactMap { $0 }.filter { !CleanupDiscovery.shouldOmitDynamicItem($0) },
+            ignoredTargetIDs: ignoredTargetIDs
         )
         return CleanupScanReport(items: items, cancelled: box.wasCancelled)
     }
@@ -430,10 +434,14 @@ public enum CleanupService {
         runtimeGuard: CleanupRuntimeGuard = .live,
         minimumLogAgeDays: Int = 0,
         referenceDate: Date = Date(),
+        ignoredTargetIDs: Set<String> = [],
         cancellation: @Sendable () -> Bool = { false },
         progress: @Sendable (CleanupProgress) -> Void = { _ in }
     ) -> CleanupExecutionSummary {
-        let selectedItems = report.items.filter { selectedIDs.contains($0.id) }
+        let rawSelectedItems = report.items.filter { selectedIDs.contains($0.id) }
+        // 永久清空废纸篓必须先于普通移入废纸篓执行，防止同批次刚移入废纸篓的文件被立刻永久删除或重复计入。
+        let selectedItems = rawSelectedItems.filter { $0.definition.action == .emptyTrashPermanently }
+            + rawSelectedItems.filter { $0.definition.action != .emptyTrashPermanently }
         var results: [CleanupItemResult] = []
         var wasCancelled = false
         var processedRoots: [CleanupValidatedPath] = []
@@ -474,6 +482,7 @@ public enum CleanupService {
                     runtimeGuard: batchedGuard,
                     minimumLogAgeDays: minimumLogAgeDays,
                     referenceDate: referenceDate,
+                    ignoredTargetIDs: ignoredTargetIDs,
                     cancellation: cancellation,
                     processedRoots: &processedRoots
                 )
@@ -533,6 +542,7 @@ public enum CleanupService {
         var validated: [CleanupValidatedPath] = []
         var childSizes: [String: Int64] = [:]
         var rootSizes: [String: Int64] = [:]
+        var trashSnapshots: [CleanupChildSnapshot] = []
         var errors: [String] = []
         var missingCount = 0
         var rootPermissionCount = 0
@@ -556,6 +566,33 @@ public enum CleanupService {
                     continue
                 }
                 validated.append(root)
+                if definition.action == .emptyTrashPermanently {
+                    if root.isDirectory {
+                        let directChildren = (try? FileManager.default.contentsOfDirectory(
+                            at: root.canonicalURL,
+                            includingPropertiesForKeys: nil,
+                            options: []
+                        )) ?? []
+                        for childURL in directChildren {
+                            if let child = try? policy.validate(childURL),
+                               policy.contains(child, within: root) {
+                                trashSnapshots.append(
+                                    CleanupChildSnapshot(
+                                        canonicalURL: child.canonicalURL,
+                                        identity: child.identity
+                                    )
+                                )
+                            }
+                        }
+                    } else {
+                        trashSnapshots.append(
+                            CleanupChildSnapshot(
+                                canonicalURL: root.canonicalURL,
+                                identity: root.identity
+                            )
+                        )
+                    }
+                }
                 let measured = measure(root: root, homeDirectory: policy.homeDirectory, cancellation: cancellation)
                 total += measured.bytes
                 if root.isDirectory {
@@ -617,7 +654,8 @@ public enum CleanupService {
             definition: definition,
             status: status,
             validatedPaths: validated,
-            childSizes: summaryBreakdown
+            childSizes: summaryBreakdown,
+            scannedChildSnapshots: definition.action == .emptyTrashPermanently ? trashSnapshots : nil
         )
     }
 
@@ -641,7 +679,9 @@ public enum CleanupService {
         var errors: [String] = []
         var permissionHits = 0
         var seenInodes = Set<CleanupFileIdentity>()
-        let homeComponents = homeDirectory.standardizedFileURL.pathComponents
+        let standardizedHome = homeDirectory.standardizedFileURL
+        let homeComponents = standardizedHome.pathComponents
+        let canonicalHomeComponents = standardizedHome.resolvingSymlinksInPath().standardizedFileURL.pathComponents
         let rootPath = root.canonicalURL.path
         let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
         let keys: [URLResourceKey] = [
@@ -670,7 +710,12 @@ public enum CleanupService {
         for case let url as URL in enumerator {
             if cancellation() { return (total, childSizes, errors, true, permissionHits) }
             guard let values = try? url.resourceValues(forKeys: keySet) else {
-                if CleanupDeniedPaths.containsFast(url, homeComponents: homeComponents, resolveSymlinks: true) {
+                if CleanupDeniedPaths.containsFast(
+                    url,
+                    homeComponents: homeComponents,
+                    canonicalHomeComponents: canonicalHomeComponents,
+                    resolveSymlinks: true
+                ) {
                     enumerator.skipDescendants()
                     continue
                 }
@@ -683,7 +728,12 @@ public enum CleanupService {
             }
             // root 已经过 canonical + 非 symlink 校验，枚举器不跟随子符号链接，非 symlink 条目无需逐文件 realpath。
             let resolve = (values.isSymbolicLink == nil)
-            if CleanupDeniedPaths.containsFast(url, homeComponents: homeComponents, resolveSymlinks: resolve) {
+            if CleanupDeniedPaths.containsFast(
+                url,
+                homeComponents: homeComponents,
+                canonicalHomeComponents: canonicalHomeComponents,
+                resolveSymlinks: resolve
+            ) {
                 enumerator.skipDescendants()
                 continue
             }
@@ -721,6 +771,61 @@ public enum CleanupService {
         return Array(errors.prefix(limit)) + [L("cleanup.message.more-read-errors", errors.count - limit)]
     }
 
+    private enum ExecutionRoot {
+        case scanned(CleanupValidatedPath)
+        case fallback(URL)
+
+        var requestedURL: URL {
+            switch self {
+            case let .scanned(validated): return validated.requestedURL
+            case let .fallback(url): return url
+            }
+        }
+    }
+
+    private enum DeniedDescendantCheck {
+        case clean
+        case containsDenied
+        case cancelled
+    }
+
+    private static func checkDeniedDescendants(
+        in directory: URL,
+        homeDirectory: URL,
+        cancellation: @Sendable () -> Bool
+    ) -> DeniedDescendantCheck {
+        let home = homeDirectory.standardizedFileURL
+        let homeComponents = home.pathComponents
+        let canonicalHomeComponents = home.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        let keys: [URLResourceKey] = [.isSymbolicLinkKey]
+        guard let enumerator = FileManager.default.enumerator(
+            at: directory,
+            includingPropertiesForKeys: keys,
+            options: [],
+            errorHandler: { _, _ in true }
+        ) else {
+            return .containsDenied
+        }
+        let keySet = Set(keys)
+        for case let url as URL in enumerator {
+            if cancellation() { return .cancelled }
+            let values = try? url.resourceValues(forKeys: keySet)
+            if values?.isSymbolicLink == true {
+                continue
+            }
+            let resolve = (values?.isSymbolicLink == nil)
+            if CleanupDeniedPaths.containsFast(
+                url,
+                homeComponents: homeComponents,
+                canonicalHomeComponents: canonicalHomeComponents,
+                resolveSymlinks: resolve
+            ) {
+                return .containsDenied
+            }
+        }
+        return .clean
+    }
+
     private static func execute(
         item: CleanupScanItem,
         policy: CleanupPathPolicy,
@@ -729,10 +834,20 @@ public enum CleanupService {
         runtimeGuard: CleanupRuntimeGuard,
         minimumLogAgeDays: Int,
         referenceDate: Date,
+        ignoredTargetIDs: Set<String>,
         cancellation: @Sendable () -> Bool,
         processedRoots: inout [CleanupValidatedPath]
     ) -> CleanupItemResult {
         let definition = item.definition
+        guard !ignoredTargetIDs.contains(item.id) else {
+            return CleanupItemResult(
+                targetID: item.id,
+                targetName: definition.name,
+                outcome: .skipped,
+                processedBytes: 0,
+                messages: []
+            )
+        }
         guard definition.isSelectable else {
             return CleanupItemResult(
                 targetID: item.id,
@@ -751,7 +866,9 @@ public enum CleanupService {
                 messages: [L("cleanup.message.trash-needs-confirmation")]
             )
         }
+        let isCoalescedDynamic = CleanupRuntimeGuard.isCoalescedDynamicCache(definition.id)
         if definition.action == .moveContentsToTrash,
+           !isCoalescedDynamic,
            let reason = runtimeGuard.skipReason(for: definition) {
             return CleanupItemResult(
                 targetID: item.id,
@@ -770,8 +887,18 @@ public enum CleanupService {
         let logCutoffDate: Date? = (definition.id == "logs" && minimumLogAgeDays > 0)
             ? referenceDate.addingTimeInterval(-TimeInterval(minimumLogAgeDays) * 86_400)
             : nil
+        let trashSnapshots: Set<CleanupChildSnapshot>? = (definition.action == .emptyTrashPermanently)
+            ? item.scannedChildSnapshots.map(Set.init)
+            : nil
 
-        for requestedRoot in definition.paths {
+        // 优先复核扫描期锁定的 CleanupValidatedPath（dev/inode + 规范路径），真正发挥 TOCTOU 防护；
+        // 仅当合成测试项未携带 validatedPaths 时回退到 definition.paths。
+        let executionRoots: [ExecutionRoot] = item.validatedPaths.isEmpty
+            ? definition.paths.map { .fallback($0) }
+            : item.validatedPaths.map { .scanned($0) }
+
+        for executionRoot in executionRoots {
+            let requestedRoot = executionRoot.requestedURL
             if cancellation() {
                 return CleanupItemResult(
                     targetID: item.id,
@@ -781,6 +908,13 @@ public enum CleanupService {
                     messages: messages + [L("cleanup.message.cancelled-no-rollback")],
                     trashedItems: trashedItems
                 )
+            }
+
+            if definition.action == .moveContentsToTrash,
+               isCoalescedDynamic,
+               let reason = runtimeGuard.skipReason(forPath: requestedRoot, targetID: definition.id) {
+                messages.append(L("cleanup.message.detail", requestedRoot.lastPathComponent, reason))
+                continue
             }
 
             if processedRoots.contains(where: {
@@ -793,13 +927,21 @@ public enum CleanupService {
             }
 
             do {
-                let root = try policy.validate(requestedRoot)
+                let root: CleanupValidatedPath
+                switch executionRoot {
+                case let .scanned(scannedRoot):
+                    try policy.revalidate(scannedRoot)
+                    root = scannedRoot
+                case let .fallback(url):
+                    let validated = try policy.validate(url)
+                    try policy.revalidate(validated)
+                    root = validated
+                }
                 guard policy.isReadable(root), policy.isWritable(root) else {
                     failures += 1
                     messages.append(L("cleanup.message.no-write-permission", requestedRoot.lastPathComponent))
                     continue
                 }
-                try policy.revalidate(root)
 
                 if processedRoots.contains(where: {
                     $0.canonicalURL == root.canonicalURL || policy.contains(root, within: $0)
@@ -842,6 +984,23 @@ public enum CleanupService {
                             throw CleanupPathError.outsideAllowedRoots
                         }
                         try policy.revalidate(candidate)
+                        if definition.action == .emptyTrashPermanently,
+                           let trashSnapshots {
+                            let currentSnapshot = CleanupChildSnapshot(
+                                canonicalURL: candidate.canonicalURL,
+                                identity: candidate.identity
+                            )
+                            guard trashSnapshots.contains(currentSnapshot) else {
+                                messages.append(
+                                    L(
+                                        "cleanup.message.detail",
+                                        candidateURL.lastPathComponent,
+                                        CleanupPathError.changedSinceScan.localizedDescription
+                                    )
+                                )
+                                continue
+                            }
+                        }
                         if let cutoff = logCutoffDate,
                            isRecentlyModified(candidate.canonicalURL, cutoff: cutoff) {
                             messages.append(
@@ -850,6 +1009,30 @@ public enum CleanupService {
                             continue
                         }
                         if definition.action == .moveContentsToTrash {
+                            if candidate.isDirectory {
+                                switch checkDeniedDescendants(
+                                    in: candidate.canonicalURL,
+                                    homeDirectory: policy.homeDirectory,
+                                    cancellation: cancellation
+                                ) {
+                                case .clean:
+                                    break
+                                case .containsDenied:
+                                    messages.append(
+                                        L("cleanup.message.denied-skipped", candidateURL.lastPathComponent)
+                                    )
+                                    continue
+                                case .cancelled:
+                                    return CleanupItemResult(
+                                        targetID: item.id,
+                                        targetName: definition.name,
+                                        outcome: .cancelled,
+                                        processedBytes: processed,
+                                        messages: messages + [L("cleanup.message.cancelled-no-rollback")],
+                                        trashedItems: trashedItems
+                                    )
+                                }
+                            }
                             // Bool? 在 Swift 5.10 上不能用 true/false/nil 穷尽 switch。
                             if let busy = runtimeGuard.isSQLiteFamilyBusy(candidate.canonicalURL) {
                                 if busy {

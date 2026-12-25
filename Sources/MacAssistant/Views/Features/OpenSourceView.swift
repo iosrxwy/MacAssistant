@@ -30,6 +30,14 @@ struct OpenSourceView: View {
             Credit(id: "ipatool", title: DevDecryptStrings.text("about.thirdParty.ipatool"), url: DevDecryptStrings.ipatoolProject),
             at: 3
         )
+        items.insert(
+            Credit(
+                id: "fairPlay3uFPSync",
+                title: DevDecryptStrings.text("about.thirdParty.fairPlay3uFPSync"),
+                url: DevDecryptStrings.fairPlay3uFPSyncProject
+            ),
+            at: 4
+        )
         #endif
         return items
     }

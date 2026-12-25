@@ -14,10 +14,14 @@ struct RepairView: View {
     @State private var isDropTargeted = false
 
     @State private var removeSignatureFirst = false
+    @State private var confirmValidResign = false
     @State private var showLog = false
     @State private var showAdvancedXattr = false
     @State private var softwareUpdatePolicy = SoftwareUpdatePolicyService.read()
-    @State private var includeSecurityDataUpdates = false
+    @State private var includeSecurityDataUpdates: Bool = {
+        let policy = SoftwareUpdatePolicyService.read()
+        return !policy.configDataInstall || !policy.criticalUpdateInstall
+    }()
 
     private let scenarioColumns = [
         GridItem(.flexible(minimum: 260), spacing: 12),
@@ -51,6 +55,18 @@ struct RepairView: View {
         }
         .onChange(of: task.ok) { ok in
             if ok == false { showLog = true }
+        }
+        .confirmationDialog(
+            L("repairview.confirm.title", L("repairview.resign.title")),
+            isPresented: $confirmValidResign,
+            titleVisibility: .visible
+        ) {
+            Button(L("repairview.confirm.run"), role: .destructive) {
+                runResign()
+            }
+            Button(L("common.cancel"), role: .cancel) {}
+        } message: {
+            Text(L("repairview.confirm.message", L("repairview.resign.detail")))
         }
     }
 
@@ -344,13 +360,17 @@ struct RepairView: View {
                         appPath: selectedApp?.path ?? L("repairview.samplePath"),
                         removeSignatureFirst: removeSignatureFirst
                     ),
-                    disabled: selectedApp == nil || task.running,
+                    disabled: selectedApp == nil || diagnosing || task.running,
                     extraOption: {
                         Toggle(L("repairview.removeSignatureFirst"), isOn: $removeSignatureFirst)
                             .font(.caption)
                     }
                 ) {
-                    runResign()
+                    if diagnosis?.signatureHealth == .valid {
+                        confirmValidResign = true
+                    } else {
+                        runResign()
+                    }
                 }
 
                 let gatekeeperPlan = RepairService.gatekeeperPlan(
@@ -641,7 +661,7 @@ struct RepairView: View {
 
     private var softwareUpdatePreviewPolicy: SoftwareUpdatePolicy {
         softwareUpdatePolicy.suppressesAutomaticMacOSUpdates
-            ? .automatic(includingSecurityData: includeSecurityDataUpdates)
+            ? .reenabled(from: softwareUpdatePolicy, includingSecurityData: includeSecurityDataUpdates)
             : .suppressed(includingSecurityData: includeSecurityDataUpdates)
     }
 
@@ -791,14 +811,16 @@ struct RepairView: View {
     }
 
     private func refreshSoftwareUpdatePolicy() {
-        softwareUpdatePolicy = SoftwareUpdatePolicyService.read()
+        let policy = SoftwareUpdatePolicyService.read()
+        softwareUpdatePolicy = policy
+        includeSecurityDataUpdates = !policy.configDataInstall || !policy.criticalUpdateInstall
     }
 
     private func applySoftwareUpdateDisable(_ disable: Bool) {
         guard !task.running else { return }
         let policy: SoftwareUpdatePolicy = disable
             ? .suppressed(includingSecurityData: includeSecurityDataUpdates)
-            : .automatic(includingSecurityData: includeSecurityDataUpdates)
+            : .reenabled(from: softwareUpdatePolicy, includingSecurityData: includeSecurityDataUpdates)
         task.running = true
         task.ok = nil
         Task {

@@ -35,6 +35,27 @@ public struct SlimOptions: Sendable {
         self.removeRootDebris = removeRootDebris
         self.signMethod = signMethod
     }
+
+    /// 供 UI 构造选项：当仅保留 arm64 开启时显式传入空 `removeArchs`，避免禁用项泄漏生效。
+    public static func make(
+        thinArm64Only: Bool,
+        removeSimArchs: Bool,
+        stripSymbols: Bool = false,
+        gentleStripFrameworksOnly: Bool = false,
+        removeAppDSYM: Bool = true,
+        removeRootDebris: Bool = true,
+        signMethod: SignMethod = .codesignAdhoc
+    ) -> SlimOptions {
+        SlimOptions(
+            thinToArch: thinArm64Only ? "arm64" : nil,
+            removeArchs: (!thinArm64Only && removeSimArchs) ? ["x86_64", "i386"] : [],
+            stripSymbols: stripSymbols,
+            gentleStripFrameworksOnly: gentleStripFrameworksOnly,
+            removeAppDSYM: removeAppDSYM,
+            removeRootDebris: removeRootDebris,
+            signMethod: signMethod
+        )
+    }
 }
 
 public struct SlimResult: Sendable {
@@ -83,6 +104,7 @@ public enum SlimService {
         }
 
         let app = try IpaService.locateApp(in: extractDir)
+        let originalEntitlements: [String: Any]? = try? SigningService.signedEntitlements(at: app)
 
         // D. 删 .app 内嵌 dSYM(动 .app → 需重签)
         if options.removeAppDSYM {
@@ -98,8 +120,11 @@ public enum SlimService {
         for m in machOs {
             let archs = try BinaryService.architectures(fileAt: m)
             guard archs.count > 1 else { continue }
-            if let keep = options.thinToArch, archs.contains(keep) {
-                if try thinInPlace(m, keepArch: keep) { touched = true; log.append(L("slim.log.lipoThin", keep, m.lastPathComponent)) }
+            if let keep = options.thinToArch {
+                if archs.contains(keep), try thinInPlace(m, keepArch: keep) {
+                    touched = true
+                    log.append(L("slim.log.lipoThin", keep, m.lastPathComponent))
+                }
             } else {
                 let toRemove = options.removeArchs.filter { archs.contains($0) && archs.count > 1 }
                 if !toRemove.isEmpty, try removeArchsInPlace(m, remove: toRemove, current: archs) {
@@ -132,10 +157,31 @@ public enum SlimService {
             }
         }
 
-        // 触碰 Mach-O / .app 内文件 → 重签
+        // 触碰 Mach-O / .app 内文件 → 重签（不签名时移除已失效的 _CodeSignature / LC_CODE_SIGNATURE）
         if touched {
             log.append(L("slim.log.resigning", options.signMethod.rawValue))
-            _ = try SigningService.resignJailbreak(app: app, method: options.signMethod, entitlements: nil, log: &log)
+            if options.signMethod == .none {
+                try stripSignatures(in: app)
+            }
+            var entitlementsURL: URL?
+            if options.signMethod != .none,
+               let originalEntitlements,
+               !originalEntitlements.isEmpty {
+                let entFile = work.appendingPathComponent("slim-entitlements.plist")
+                let entData = try PropertyListSerialization.data(
+                    fromPropertyList: originalEntitlements,
+                    format: .xml,
+                    options: 0
+                )
+                try entData.write(to: entFile, options: .atomic)
+                entitlementsURL = entFile
+            }
+            _ = try SigningService.resignJailbreak(
+                app: app,
+                method: options.signMethod,
+                entitlements: entitlementsURL,
+                log: &log
+            )
         } else {
             log.append(L("slim.log.noResignNeeded"))
         }
@@ -202,16 +248,34 @@ public enum SlimService {
         if let perms { try? FileManager.default.setAttributes([.posixPermissions: perms], ofItemAtPath: url.path) }
     }
 
+    static func stripSignatures(in app: URL) throws {
+        for dir in FileSystemHelper.allFiles(
+            in: app,
+            where: { $0.lastPathComponent == "_CodeSignature" && FileSystemHelper.isDirectory($0) }
+        ) {
+            try FileManager.default.removeItem(at: dir)
+        }
+        if ExternalTool.codesign.isAvailable {
+            for machO in FileSystemHelper.allFiles(in: app, where: { MachOIdentifier.isMachO(fileAt: $0) }) {
+                _ = try? BinaryService.removeSignature(fileAt: machO)
+            }
+        }
+    }
+
     static func repackage(extractDir: URL, to output: URL) throws {
         guard !FileManager.default.fileExists(atPath: output.path) else {
             throw SlimError.commandFailed(L("slim.error.outputExists", output.path))
         }
         try IpaService.validatePayloadStructure(in: extractDir)
         let topItems = try FileManager.default.contentsOfDirectory(atPath: extractDir.path)
+        try IpaService.validateZipTopLevelItems(topItems)
         let temporaryOutput = output.deletingLastPathComponent()
             .appendingPathComponent(".slim-\(UUID().uuidString).ipa")
         defer { try? FileManager.default.removeItem(at: temporaryOutput) } // 失败时不暴露半成品。
-        let r = try ExternalTool.zip.run(["-qry", "-X", temporaryOutput.path] + topItems, currentDirectory: extractDir)
+        let r = try ExternalTool.zip.run(
+            ["-qry", "-X", temporaryOutput.path, "-nw", "--"] + topItems,
+            currentDirectory: extractDir
+        )
         guard r.succeeded else { throw SlimError.commandFailed(r.combinedOutput) }
         _ = try ArchiveSafety.validateZIP(at: temporaryOutput)
         try FileManager.default.moveItem(at: temporaryOutput, to: output)

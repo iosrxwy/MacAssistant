@@ -96,7 +96,7 @@ public struct AppUninstallSurvey: Sendable, Equatable {
     }
 
     public func isDefaultSelected(_ item: AppUninstallItem) -> Bool {
-        !isSharedData(item)
+        !isSharedData(item) && item.match != .applicationName
     }
 
     public var defaultSelectedIDs: Set<String> {
@@ -248,11 +248,20 @@ public enum AppUninstallService {
     // MARK: - Protection
 
     private static func protection(original: URL, resolved: URL, bundleID: String?) -> AppUninstallBlock? {
-        guard original.pathExtension.lowercased() == "app" || resolved.pathExtension.lowercased() == "app" else {
+        guard FileSystemHelper.isDirectory(resolved) else {
+            if original.pathExtension.lowercased() != "app" && resolved.pathExtension.lowercased() != "app" {
+                return .notAnApp
+            }
+            return .missing
+        }
+        guard resolved.pathExtension.lowercased() == "app" else {
             return .notAnApp
         }
-        guard FileSystemHelper.isDirectory(resolved) || FileSystemHelper.isDirectory(original) else {
-            return .missing
+        let infoPlist = resolved.appendingPathComponent("Contents/Info.plist")
+        var infoIsDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: infoPlist.path, isDirectory: &infoIsDir),
+              !infoIsDir.boolValue else {
+            return .notAnApp
         }
         if isSystemLocation(resolved) || isSystemLocation(original) {
             return .systemLocation
@@ -282,19 +291,30 @@ public enum AppUninstallService {
     private struct Identity {
         let appPath: String
         let bundleID: String?
+        let vendorSegment: String?
         let strictNames: [String]
         let looseNames: [String]
 
         init(app: URL, bundleID: String?) {
             appPath = app.path
             self.bundleID = bundleID
+            if let bundleID {
+                let parts = bundleID.split(separator: ".").map(String.init)
+                if parts.count >= 3 {
+                    let candidate = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                    vendorSegment = candidate.count >= 2 ? candidate : nil
+                } else {
+                    vendorSegment = nil
+                }
+            } else {
+                vendorSegment = nil
+            }
             let folder = app.deletingPathExtension().lastPathComponent
             let plist = (try? IpaService.infoPlist(appBundle: app)) ?? [:]
             let raw = [
                 folder,
                 plist["CFBundleName"] as? String,
-                plist["CFBundleDisplayName"] as? String,
-                plist["CFBundleExecutable"] as? String
+                plist["CFBundleDisplayName"] as? String
             ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             strictNames = Array(Set(raw.filter { isSafeName($0, loose: false) }))
             looseNames = Array(Set(raw.filter { isSafeName($0, loose: true) }))
@@ -332,14 +352,15 @@ public enum AppUninstallService {
     private static let genericNames: Set<String> = [
         "notes", "mail", "safari", "chrome", "firefox", "finder", "preview", "photos",
         "music", "podcasts", "books", "maps", "messages", "calendar", "contacts",
-        "reminders", "terminal", "settings", "utilities", "code"
+        "reminders", "terminal", "settings", "utilities", "code",
+        "electron", "runner", "launcher", "helper", "main", "client", "server",
+        "nwjs", "logs", "sync", "files", "core", "data", "app", "agent", "daemon", "updater"
     ]
 
     private static func isSafeName(_ name: String, loose: Bool) -> Bool {
         guard !name.isEmpty, !name.contains("/"), name != ".", name != ".." else { return false }
         let key = name.lowercased()
-        if vendorNames.contains(key) { return false }
-        if !loose && genericNames.contains(key) { return false }
+        if vendorNames.contains(key) || genericNames.contains(key) { return false }
         let ascii = name.unicodeScalars.allSatisfy { $0.isASCII }
         if ascii {
             return name.count >= (loose ? 4 : 5)
@@ -383,7 +404,10 @@ public enum AppUninstallService {
                 found.append(item)
                 continue
             }
-            guard spec.allowNested, FileSystemHelper.isDirectory(entry) else { continue }
+            guard spec.allowNested,
+                  let vendor = identity.vendorSegment,
+                  nameEquals(entry.lastPathComponent, vendor),
+                  FileSystemHelper.isDirectory(entry) else { continue }
             guard case let .entries(children) = listChildren(entry) else { continue }
             for child in children where !isSymlink(child) {
                 if let item = match(child, spec: spec, identity: identity, nested: true) {

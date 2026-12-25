@@ -505,12 +505,15 @@ public enum DebService {
     ) throws {
         guard source != target else { return }
         let files = FileSystemHelper.allFiles(in: root) { MachOIdentifier.isMachO(fileAt: $0) }
+        var modifiedFiles: [URL] = []
         for file in files {
+            var modified = false
             let analyzed = try? DylibService.analyze(fileAt: file)
             if let installName = analyzed?.installName,
                let converted = convertedMachOPath(installName, from: source, to: target),
                converted != installName {
                 try DylibService.setInstallID(converted, fileAt: file)
+                modified = true
             }
             // `otool -L` includes LC_ID_DYLIB as its first entry.  Use the analyzed
             // dependency list so an install name is not treated as a dependency.
@@ -521,7 +524,43 @@ public enum DebService {
                     to: target
                 ), converted != dependency.path else { continue }
                 try DylibService.changeDependency(from: dependency.path, to: converted, fileAt: file)
+                modified = true
             }
+            if modified {
+                modifiedFiles.append(file)
+            }
+        }
+        for file in modifiedFiles {
+            try resignConvertedMachO(file)
+        }
+    }
+
+    private static func resignConvertedMachO(_ file: URL) throws {
+        if ExternalTool.ldid.isAvailable {
+            let ldid = try BinaryService.ldidSign(fileAt: file)
+            if ldid.succeeded { return }
+            if !ExternalTool.codesign.isAvailable {
+                throw DebError.commandFailed(ldid.combinedOutput)
+            }
+        }
+        guard ExternalTool.codesign.isAvailable else { return }
+        let preserved = try BinaryService.adhocSign(fileAt: file, preserveEntitlements: true)
+        if preserved.succeeded { return }
+        let fallback = try BinaryService.adhocSign(fileAt: file)
+        guard fallback.succeeded else {
+            throw DebError.commandFailed(fallback.combinedOutput)
+        }
+    }
+
+    private static func validateRoothideArchitectures(in root: URL) throws {
+        let machOs = FileSystemHelper.allFiles(in: root) { MachOIdentifier.isMachO(fileAt: $0) }
+        let missing = machOs.filter {
+            MachOInspector.facts(fileAt: $0)?.archs.contains("arm64e") != true
+        }
+        guard missing.isEmpty else {
+            throw DebValidationError(
+                messages: missing.map { L("deb.validation.roothideNeedsArm64e", $0.lastPathComponent) }
+            )
         }
     }
 
@@ -614,6 +653,9 @@ public enum DebService {
         }
         let workspace = try DebEditableWorkspaceService.create(from: source)
         defer { try? FileManager.default.removeItem(at: workspace.root) }
+        if targetLayout == .roothide {
+            try validateRoothideArchitectures(in: workspace.stage)
+        }
         try relocatePayload(in: workspace.stage, from: sourceLayout, to: targetLayout)
         try updateControlArchitecture(
             at: workspace.stage.appendingPathComponent("DEBIAN/control"),
@@ -693,12 +735,11 @@ public enum DebService {
             guard field.succeeded else {
                 throw DebError.commandFailed(field.combinedOutput)
             }
-            let contents = try ExternalTool.dpkgDeb.run(["-c", url.path])
+            let contents = try runWithCLocale(.dpkgDeb, ["-c", url.path])
             guard contents.succeeded else {
                 throw DebError.commandFailed(contents.combinedOutput)
             }
-            let entries = parseDpkgContents(contents.stdout)
-            _ = try ArchiveSafety.validateEntries(entries.map { ($0.path, $0.size ?? 0, $0.link) })
+            let entries = try validateDebEntries(contents.stdout)
             return DebInfo(control: parseControl(field.stdout),
                            entries: entries,
                            usedDpkg: true)
@@ -723,10 +764,9 @@ public enum DebService {
 
         var entries: [DebEntry] = []
         if let dataTar = members.first(where: { $0.lastPathComponent.hasPrefix("data.tar") }) {
-            let list = try ExternalTool.tar.run(["-tvf", dataTar.path])
+            let list = try runWithCLocale(.tar, ["-tvf", dataTar.path])
             guard list.succeeded else { throw DebError.commandFailed(list.combinedOutput) }
-            entries = parseTarVerbose(list.stdout)
-            _ = try ArchiveSafety.validateEntries(entries.map { ($0.path, $0.size ?? 0, $0.link) })
+            entries = try validateTarEntries(list.stdout)
         }
         return DebInfo(control: control, entries: entries, usedDpkg: false)
     }
@@ -752,10 +792,9 @@ public enum DebService {
         defer { try? FileManager.default.removeItem(at: staging) } // 失败时清理半成品。
 
         if ExternalTool.dpkgDeb.isAvailable {
-            let listing = try ExternalTool.dpkgDeb.run(["-c", url.path])
+            let listing = try runWithCLocale(.dpkgDeb, ["-c", url.path])
             guard listing.succeeded else { throw DebError.commandFailed(listing.combinedOutput) }
-            let entries = parseDpkgContents(listing.stdout)
-            _ = try ArchiveSafety.validateEntries(entries.map { ($0.path, $0.size ?? 0, $0.link) })
+            _ = try validateDebEntries(listing.stdout)
             if !dataOnly {
                 // dpkg-deb -c 仅列出 data.tar；-R 会一并解出 control.tar，需先对控制归档做同样的安全校验。
                 let ctrlTmp = try FileSystemHelper.makeTemporaryDirectory(prefix: "deb-ctrl-check")
@@ -1000,12 +1039,33 @@ public enum DebService {
         return try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
     }
 
+    private static func runWithCLocale(_ tool: ExternalTool, _ arguments: [String]) throws -> CommandResult {
+        guard let path = tool.path else { throw ShellError.executableNotFound(tool.commandName) }
+        var environment = ProcessInfo.processInfo.environment
+        environment["LC_ALL"] = "C"
+        environment["LANG"] = "C"
+        return try Shell.run(path, arguments, environment: environment)
+    }
+
     private static func validateTarArchive(_ url: URL) throws {
-        let listing = try ExternalTool.tar.run(["-tvf", url.path])
+        let listing = try runWithCLocale(.tar, ["-tvf", url.path])
         guard listing.succeeded else { throw DebError.commandFailed(listing.combinedOutput) }
-        let entries = parseTarVerbose(listing.stdout)
-        guard !entries.isEmpty else { throw DebError.commandFailed(L("deb.error.tarEmptyOrUnparsable")) }
+        let entries = try validateTarEntries(listing.stdout)
+        guard !entries.isEmpty else { throw ArchiveSafetyError.malformed(L("deb.error.tarEmptyOrUnparsable")) }
+    }
+
+    /// 严格解析并校验 `dpkg-deb -c` 输出；任一非空行无法解析、包含设备/FIFO/特殊节点或缺少数值大小时抛出 `ArchiveSafetyError.malformed`。
+    static func validateDebEntries(_ text: String) throws -> [DebEntry] {
+        let entries = try parseArchiveListing(text)
         _ = try ArchiveSafety.validateEntries(entries.map { ($0.path, $0.size ?? 0, $0.link) })
+        return entries
+    }
+
+    /// 严格解析并校验 `tar -tvf` 输出；任一非空行无法解析、包含设备/FIFO/特殊节点或缺少数值大小时抛出 `ArchiveSafetyError.malformed`。
+    static func validateTarEntries(_ text: String) throws -> [DebEntry] {
+        let entries = try parseArchiveListing(text)
+        _ = try ArchiveSafety.validateEntries(entries.map { ($0.path, $0.size ?? 0, $0.link) })
+        return entries
     }
 
     private static func repackWithArTar(directory: URL, to output: URL) throws -> URL {
@@ -1063,54 +1123,108 @@ public enum DebService {
         return DebControl(fields: fields, rawText: text)
     }
 
-    /// 解析 `dpkg-deb -c` 输出。
-    static func parseDpkgContents(_ text: String) -> [DebEntry] {
-        text.split(separator: "\n").compactMap { line -> DebEntry? in
-            let parts = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
-            guard parts.count >= 6 else { return nil }
-            let mode = parts[0]
-            let size = Int64(parts[2])
-            let pathParts = parts[5...].joined(separator: " ")
-            var path = pathParts
-            var link: String?
-            if let range = pathParts.range(of: " -> ") {
-                path = String(pathParts[..<range.lowerBound])
-                link = String(pathParts[range.upperBound...])
-            } else if let range = pathParts.range(of: " link to ") {
-                path = String(pathParts[..<range.lowerBound])
-                link = String(pathParts[range.upperBound...])
-            } else if let first = mode.first, first == "l" || first == "h" {
-                link = pathParts
-            }
-            return DebEntry(path: path, size: size, isDirectory: mode.first == "d", link: link, mode: mode)
+    private static let listingModeRegex = try! NSRegularExpression(
+        pattern: #"^([a-zA-Z-][r-][w-][xsStT-][r-][w-][xsStT-][r-][w-][xsStT-][@+.]?)[ \t]+(.+)$"#
+    )
+    private static let listingAnchorRegex = try! NSRegularExpression(
+        pattern: #"(?<=[ \t])(\d+)[ \t]+(?:\d{4}-\d{2}-\d{2}[ \t]+\d{2}:\d{2}(?::\d{2})?|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\d{1,2}月)[ \t]+\d{1,2}[ \t]+(?:\d{2}:\d{2}|\d{4})|\d{1,2}[ \t]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ \t]+(?:\d{2}:\d{2}|\d{4}))[ \t]"#
+    )
+    private static let deviceMajorSuffixRegex = try! NSRegularExpression(
+        pattern: #"(?:^|[ \t])\d+,$"#
+    )
+
+    /// 严格解析 `tar -tvf` / `dpkg-deb -c` 列表文本。
+    ///
+    /// 通过锚定日期时间字段（ISO `YYYY-MM-DD HH:MM` 或 BSD `Mon DD HH:MM` / `Mon DD YYYY`）
+    /// 提取大小与路径，避免含空格的 `uname`/`gname` 造成列偏移而绕过 `ArchiveSafety`。
+    /// 任一非空行无法解析、使用特殊文件类型（`c`/`b`/`p`/`s` 等）或缺少合法数值大小时抛出
+    /// `ArchiveSafetyError.malformed`，绝不静默丢弃。
+    static func parseArchiveListing(_ text: String) throws -> [DebEntry] {
+        var entries: [DebEntry] = []
+        for rawSlice in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = rawSlice.hasSuffix("\r") ? String(rawSlice.dropLast()) : String(rawSlice)
+            guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+            entries.append(try parseArchiveListingLine(line))
         }
+        return entries
     }
 
-    /// 解析 `tar -tvf` 输出。
-    static func parseTarVerbose(_ text: String) -> [DebEntry] {
-        text.split(separator: "\n").compactMap { line -> DebEntry? in
-            let parts = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
-            guard parts.count >= 6 else { return nil }
-            let mode = parts[0]
-            let isBSD = Int(parts[1]) != nil
-            let sizeIndex = isBSD ? 4 : 2
-            let pathIndex = isBSD ? 8 : 5
-            guard parts.indices.contains(sizeIndex), parts.indices.contains(pathIndex),
-                  let size = Int64(parts[sizeIndex]) else { return nil }
-            let pathParts = parts[pathIndex...].joined(separator: " ")
-            var path = pathParts
-            var link: String?
-            if let range = pathParts.range(of: " -> ") {
-                path = String(pathParts[..<range.lowerBound])
-                link = String(pathParts[range.upperBound...])
-            } else if let range = pathParts.range(of: " link to ") {
-                path = String(pathParts[..<range.lowerBound])
-                link = String(pathParts[range.upperBound...])
-            } else if let first = mode.first, first == "l" || first == "h" {
-                link = pathParts
-            }
-            return DebEntry(path: path, size: size, isDirectory: mode.first == "d", link: link, mode: mode)
+    private static func parseArchiveListingLine(_ line: String) throws -> DebEntry {
+        let nsLine = line as NSString
+        let fullRange = NSRange(location: 0, length: nsLine.length)
+        guard let modeMatch = listingModeRegex.firstMatch(in: line, range: fullRange),
+              modeMatch.numberOfRanges >= 3 else {
+            throw ArchiveSafetyError.malformed(L("deb.error.tarEmptyOrUnparsable"))
         }
+        let mode = nsLine.substring(with: modeMatch.range(at: 1))
+        let remainder = nsLine.substring(with: modeMatch.range(at: 2))
+        guard let fileType = mode.first,
+              fileType == "-" || fileType == "d" || fileType == "l" || fileType == "h" else {
+            throw ArchiveSafetyError.malformed(mode)
+        }
+
+        let nsRemainder = remainder as NSString
+        let remRange = NSRange(location: 0, length: nsRemainder.length)
+        let matches = listingAnchorRegex.matches(in: remainder, range: remRange)
+        guard matches.count == 1, let anchor = matches.first, anchor.numberOfRanges >= 2 else {
+            throw ArchiveSafetyError.malformed(L("deb.error.tarEmptyOrUnparsable"))
+        }
+
+        let ownerPrefix = nsRemainder.substring(to: anchor.range.location)
+            .trimmingCharacters(in: .whitespaces)
+        guard !ownerPrefix.isEmpty else {
+            throw ArchiveSafetyError.malformed(L("deb.error.tarEmptyOrUnparsable"))
+        }
+        let ownerRange = NSRange(location: 0, length: (ownerPrefix as NSString).length)
+        if deviceMajorSuffixRegex.firstMatch(in: ownerPrefix, range: ownerRange) != nil {
+            throw ArchiveSafetyError.malformed(L("deb.error.tarEmptyOrUnparsable"))
+        }
+        let ownerTokens = ownerPrefix.split(whereSeparator: \.isWhitespace)
+        let hasValidOwnerColumns = ownerPrefix.contains("/")
+            || (ownerTokens.count >= 3 && Int(ownerTokens[0]) != nil)
+        guard hasValidOwnerColumns else {
+            throw ArchiveSafetyError.malformed(L("deb.error.tarEmptyOrUnparsable"))
+        }
+
+        let sizeText = nsRemainder.substring(with: anchor.range(at: 1))
+        guard let size = Int64(sizeText), size >= 0 else {
+            throw ArchiveSafetyError.malformed(L("deb.error.tarEmptyOrUnparsable"))
+        }
+
+        let pathStart = anchor.range.location + anchor.range.length
+        guard pathStart < nsRemainder.length else {
+            throw ArchiveSafetyError.malformed(L("deb.error.tarEmptyOrUnparsable"))
+        }
+        let pathParts = nsRemainder.substring(from: pathStart)
+        guard !pathParts.isEmpty else {
+            throw ArchiveSafetyError.malformed(L("deb.error.tarEmptyOrUnparsable"))
+        }
+
+        var path = pathParts
+        var link: String?
+        if let range = pathParts.range(of: " -> ") {
+            path = String(pathParts[..<range.lowerBound])
+            link = String(pathParts[range.upperBound...])
+        } else if let range = pathParts.range(of: " link to ") {
+            path = String(pathParts[..<range.lowerBound])
+            link = String(pathParts[range.upperBound...])
+        } else if fileType == "l" || fileType == "h" {
+            link = pathParts
+        }
+        guard !path.isEmpty else {
+            throw ArchiveSafetyError.malformed(L("deb.error.tarEmptyOrUnparsable"))
+        }
+        return DebEntry(path: path, size: size, isDirectory: fileType == "d", link: link, mode: mode)
+    }
+
+    /// 解析 `dpkg-deb -c` 输出（兼容只读检查调用方；安全校验路径请使用 `validateDebEntries`）。
+    static func parseDpkgContents(_ text: String) -> [DebEntry] {
+        (try? parseArchiveListing(text)) ?? []
+    }
+
+    /// 解析 `tar -tvf` 输出（兼容只读检查调用方；安全校验路径请使用 `validateTarEntries`）。
+    static func parseTarVerbose(_ text: String) -> [DebEntry] {
+        (try? parseArchiveListing(text)) ?? []
     }
 }
 

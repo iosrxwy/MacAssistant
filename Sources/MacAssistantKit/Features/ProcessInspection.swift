@@ -404,7 +404,9 @@ public enum ProcessInspectionService {
         guard SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess,
               let requirement
         else { return false }
-        let flags = SecCSFlags(rawValue: 1 << 29)
+        // kSecCSBasicValidateOnly: 仅校验签名证书链与 requirement，避免逐字节哈希数 GB 的 bundle 资源。
+        // 1 << 29 = kSecCSNoNetworkAccess。
+        let flags = SecCSFlags(rawValue: UInt32(kSecCSBasicValidateOnly) | (1 << 29))
         return SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess
     }
 

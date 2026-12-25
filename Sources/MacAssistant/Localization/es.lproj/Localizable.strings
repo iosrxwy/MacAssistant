@@ -321,7 +321,6 @@
 "ipaview.resourceDestination" = "Ruta de destino dentro de la app";
 "ipaview.replaceExisting" = "Reemplazar el contenido existente";
 "ipaview.removeResource" = "Quitar recurso";
-"ipaview.replaceExisting" = "Reemplazar el contenido existente";
 
 "ipaview.section.targets" = "3. Mach-O de destino para cada dylib";
 "ipaview.targets.note" = "El host por defecto es el ejecutable principal. 3 → 2 → ProtobufLite es una opción para un solo plugin, no el valor por defecto. Elegir uno en la lista fija ese host. La app principal de WeChat y la extensión de compartir cargan el mismo framework, así que normalmente no inyectas WeChatShareExtensionNew. Las apps Watch y App Clips nunca se seleccionan por defecto.";
@@ -1110,6 +1109,9 @@
 /* RootView */
 "root.appName" = "Mac Assistant";
 "root.tagline" = "Kit nativo de sistema y desarrollo";
+"root.sidebar.show" = "Mostrar barra lateral";
+"root.sidebar.hide" = "Ocultar barra lateral";
+"root.sidebar.toggle" = "Mostrar u ocultar barra lateral";
 "root.accessibility.selected" = "Seleccionado";
 "root.section.system" = "Sistema";
 "root.section.apps" = "Aplicaciones";
@@ -1200,6 +1202,10 @@
 "about.automaticUpdateCheck.hint" = "Si está activado, comprueba como máximo una vez al día";
 "about.updatePrivacy" = "Solo consulta a GitHub el número de versión; no se sube nada y no se descarga ni instala nada automáticamente.";
 "about.revealDownload" = "Mostrar en el Finder";
+"update.alert.title" = "Nueva versión disponible";
+"update.alert.download" = "Descargar actualización";
+"update.alert.skip" = "Omitir esta versión";
+"update.alert.later" = "Recordar más tarde";
 "about.buildKind.notarized" = "Versión notariada (Developer ID)";
 "about.buildKind.development" = "Compilación de desarrollo (ad hoc, no notariada)";
 "about.buildKind.development.hint" = "Es una compilación ad hoc que Apple no ha notariado, así que macOS puede bloquearla en el primer arranque. Si ocurre, abre Ajustes del sistema → Privacidad y seguridad y haz clic en «Abrir de todos modos» junto al aviso.";
@@ -2515,3 +2521,18 @@
 "rightclick.qr.saveTitle" = "Guardar código QR";
 "rightclick.qr.title" = "Código QR";
 "rightclick.qr.tooLong" = "El texto es demasiado largo para un código QR.";
+
+/* Servicio persistente de batería y caché local de cuotas */
+"battery.authPrompt.title" = "El límite de carga requiere autorización";
+"battery.authPrompt.message" = "El límite de carga (%d%%) está activado. Autoriza una vez el servicio en segundo plano para evitar volver a pedir la contraseña tras reinicios o actualizaciones.";
+"battery.authPrompt.authorize" = "Autorizar ahora";
+"battery.authPrompt.later" = "Más tarde";
+"battery.authPrompt.disable" = "Desactivar límite";
+"battery.auth.banner.activeLimit" = "El límite de carga (%d%%) está activado, pero el servicio en segundo plano aún no está autorizado. Autorízalo una vez para no repetir la contraseña.";
+"battery.daemon.active" = "Servicio activo · Sin reautorización";
+"battery.daemon.uninstall" = "Desinstalar servicio";
+"battery.daemon.uninstall.title" = "¿Desinstalar el servicio de batería?";
+"battery.daemon.uninstall.message" = "Se eliminará el servicio en segundo plano y se restaurará la carga normal. La próxima vez que actives el límite se pedirá la contraseña de administrador.";
+"aiquota.vault.title" = "Caché local cifrada de credenciales";
+"aiquota.vault.detail" = "Las credenciales de cuota autorizadas se guardan cifradas localmente (0600, solo tu usuario) para no volver a pedir la contraseña del Llavero tras reinicios o actualizaciones.";
+"aiquota.vault.clear" = "Borrar caché";

@@ -31,10 +31,11 @@ enum MenuBarAppScanner {
     static func scan(
         excludedFrames: [CGRect],
         ownPID: Int32,
-        screenMinX: Double
+        screenMinX: Double,
+        screenTopY: Double = 0
     ) -> MenuBarScanSnapshot {
         let trusted = AXIsProcessTrusted()
-        let fallback = countFallbackWindows(screenMinX: screenMinX)
+        let fallback = countFallbackWindows(screenMinX: screenMinX, screenTopY: screenTopY)
 
         guard trusted else {
             return MenuBarScanSnapshot(
@@ -149,7 +150,7 @@ enum MenuBarAppScanner {
     }
 
     /// 无辅助功能权限时的轻量兜底：通过 CGWindowList 统计状态栏层的可见与隐藏窗口数量。
-    private static func countFallbackWindows(screenMinX: Double) -> (visible: Int, hidden: Int) {
+    private static func countFallbackWindows(screenMinX: Double, screenTopY: Double) -> (visible: Int, hidden: Int) {
         guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
             return (0, 0)
         }
@@ -166,8 +167,8 @@ enum MenuBarAppScanner {
             else {
                 continue
             }
-            // 只看顶部菜单栏高度范围内的正常图标（排除大面板和巨型占位符）
-            guard y <= 10, h >= 14, h <= 48, w >= 4, w < 400 else { continue }
+            // 只看当前屏幕顶部菜单栏高度范围内的正常图标（支持副屏位于主屏上方或下方）
+            guard y >= screenTopY - 10, y <= screenTopY + 10, h >= 14, h <= 48, w >= 4, w < 400 else { continue }
             let name = window[kCGWindowName as String] as? String ?? ""
             if name.hasPrefix(MenuBarLayoutClassifier.ownControlMarkerPrefix) { continue }
             if x + w <= screenMinX + 1 {
@@ -276,16 +277,43 @@ enum MenuBarActionExecutor {
         guard let source = CGEventSource(stateID: .hidSystemState) else { return false }
 
         let savedCursor = CGEvent(source: nil)?.location
+        var commandPressed = false
+        var mousePressed = false
+        var lastPoint = start
+
+        CGAssociateMouseAndMouseCursorPosition(0)
+        defer {
+            if mousePressed {
+                if let mouseUp = CGEvent(
+                    mouseEventSource: source,
+                    mouseType: .leftMouseUp,
+                    mouseCursorPosition: lastPoint,
+                    mouseButton: .left
+                ) {
+                    mouseUp.flags = commandPressed ? .maskCommand : []
+                    mouseUp.post(tap: .cghidEventTap)
+                }
+                usleep(30_000)
+            }
+            if commandPressed {
+                releaseCommand(source: source)
+                usleep(20_000)
+            }
+            restoreCursor(savedCursor)
+            CGAssociateMouseAndMouseCursorPosition(1)
+        }
 
         // 1. 移动到源图标中心
         CGWarpMouseCursorPosition(start)
         usleep(25_000)
 
         // 2. 按下 Command 键
-        if let cmdDown = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: true) {
-            cmdDown.flags = .maskCommand
-            cmdDown.post(tap: .cghidEventTap)
+        guard let cmdDown = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: true) else {
+            return false
         }
+        cmdDown.flags = .maskCommand
+        cmdDown.post(tap: .cghidEventTap)
+        commandPressed = true
         usleep(25_000)
 
         // 3. ⌘ + 左键按下
@@ -295,12 +323,11 @@ enum MenuBarActionExecutor {
             mouseCursorPosition: start,
             mouseButton: .left
         ) else {
-            releaseCommand(source: source)
-            restoreCursor(savedCursor)
             return false
         }
         mouseDown.flags = .maskCommand
         mouseDown.post(tap: .cghidEventTap)
+        mousePressed = true
         usleep(55_000)
 
         // 4. 分步平滑拖动，确保 WindowServer 完整追踪到跨分隔符的移动
@@ -311,6 +338,7 @@ enum MenuBarActionExecutor {
                 x: start.x + (end.x - start.x) * t,
                 y: start.y + (end.y - start.y) * t
             )
+            lastPoint = point
             if let drag = CGEvent(
                 mouseEventSource: source,
                 mouseType: .leftMouseDragged,
@@ -324,25 +352,15 @@ enum MenuBarActionExecutor {
         }
         usleep(35_000)
 
-        // 5. 松开左键与 Command
-        if let mouseUp = CGEvent(
-            mouseEventSource: source,
-            mouseType: .leftMouseUp,
-            mouseCursorPosition: end,
-            mouseButton: .left
-        ) {
-            mouseUp.flags = .maskCommand
-            mouseUp.post(tap: .cghidEventTap)
-        }
-        usleep(30_000)
-        releaseCommand(source: source)
-        usleep(20_000)
-        restoreCursor(savedCursor)
         return true
     }
 
     /// 触发菜单栏图标：优先走 AXPress（最干净不抢鼠标），不支持的 App 回退为合成单击。
-    static func triggerMenuBarItem(_ item: MenuBarItemDescriptor) -> Bool {
+    static func triggerMenuBarItem(
+        _ item: MenuBarItemDescriptor,
+        minValidX: Double = 0,
+        maxValidX: Double? = nil
+    ) -> Bool {
         guard AXIsProcessTrusted() else { return false }
         guard let found = MenuBarAppScanner.findElement(for: item) else { return false }
 
@@ -353,9 +371,16 @@ enum MenuBarActionExecutor {
         // 回退：合成一次中心点单击（并恢复鼠标）
         guard let source = CGEventSource(stateID: .hidSystemState) else { return false }
         let center = CGPoint(x: found.rect.midX, y: found.rect.midY)
-        guard center.x > 0 else { return false }
+        guard Double(center.x) >= minValidX,
+              maxValidX.map({ Double(center.x) <= $0 }) ?? true
+        else { return false }
 
         let savedCursor = CGEvent(source: nil)?.location
+        CGAssociateMouseAndMouseCursorPosition(0)
+        defer {
+            restoreCursor(savedCursor)
+            CGAssociateMouseAndMouseCursorPosition(1)
+        }
         CGWarpMouseCursorPosition(center)
         usleep(20_000)
 
@@ -374,11 +399,9 @@ enum MenuBarActionExecutor {
             usleep(30_000)
             up.post(tap: .cghidEventTap)
             usleep(20_000)
-            restoreCursor(savedCursor)
             return true
         }
 
-        restoreCursor(savedCursor)
         return false
     }
 

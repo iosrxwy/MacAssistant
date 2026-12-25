@@ -48,7 +48,7 @@ public enum MacAppCloneService {
             throw MacAppCloneError.invalidApp
         }
         let name = options.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !name.contains("/"), !name.contains("\\") else {
+        guard AppCloneService.isValidCloneName(name) else {
             throw MacAppCloneError.invalidDisplayName
         }
         let bundleID = options.bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -77,6 +77,7 @@ public enum MacAppCloneService {
             .appendingPathComponent(".\(proposed.lastPathComponent).\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: temporary) }
         try FileManager.default.copyItem(at: source, to: temporary)
+        AppCloneService.makeTreeWritable(temporary)
         if options.prep.stripNestedBundles {
             AppCloneBundlePreparer.removeNestedBundles(in: temporary)
         }
@@ -94,10 +95,24 @@ public enum MacAppCloneService {
             AppCloneBundlePreparer.stripLocalizedDisplayNames(in: temporary)
         }
         var log: [String] = []
+        let entWorkDir = try FileSystemHelper.makeTemporaryDirectory(prefix: "macappclone-ent")
+        defer { try? FileManager.default.removeItem(at: entWorkDir) }
+        var entitlementsFile: URL?
+        if options.signMethod == .codesignAdhoc,
+           let original = try? SigningService.signedEntitlements(at: source) {
+            var filtered = AppCloneService.filteredEntitlements(original)
+            filtered.removeValue(forKey: "application-identifier")
+            if !filtered.isEmpty {
+                let file = entWorkDir.appendingPathComponent("entitlements.plist")
+                let data = try PropertyListSerialization.data(fromPropertyList: filtered, format: .xml, options: 0)
+                try data.write(to: file, options: .atomic)
+                entitlementsFile = file
+            }
+        }
         _ = try SigningService.resignJailbreak(
             app: temporary,
             method: options.signMethod,
-            entitlements: nil,
+            entitlements: entitlementsFile,
             log: &log
         )
         try FileManager.default.moveItem(at: temporary, to: proposed)

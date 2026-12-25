@@ -296,13 +296,15 @@ public enum SystemInfoService {
     // MARK: - CPU
 
     public static func cpuTicks() -> CPUTickSample? {
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
         var info = host_cpu_load_info()
         var count = mach_msg_type_number_t(
             MemoryLayout<host_cpu_load_info_data_t>.stride / MemoryLayout<integer_t>.stride
         )
         let status = withUnsafeMutablePointer(to: &info) { pointer in
             pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
-                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, rebound, &count)
+                host_statistics(host, HOST_CPU_LOAD_INFO, rebound, &count)
             }
         }
         guard status == KERN_SUCCESS else { return nil }
@@ -315,8 +317,12 @@ public enum SystemInfoService {
     }
 
     public static func cpuFraction(previous: CPUTickSample, current: CPUTickSample) -> Double? {
-        let busy = wrappingDelta32(previous.busy, current.busy)
-        let total = wrappingDelta32(previous.total, current.total)
+        let userDelta = wrappingDelta32(previous.user, current.user)
+        let systemDelta = wrappingDelta32(previous.system, current.system)
+        let idleDelta = wrappingDelta32(previous.idle, current.idle)
+        let niceDelta = wrappingDelta32(previous.nice, current.nice)
+        let busy = userDelta &+ systemDelta &+ niceDelta
+        let total = busy &+ idleDelta
         guard total > 0 else { return nil }
         return min(1, Double(busy) / Double(total))
     }

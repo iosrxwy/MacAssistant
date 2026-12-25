@@ -116,9 +116,28 @@ public enum ArchiveSafety {
             cursor -= 1
         }
         guard let eocd else { throw ArchiveSafetyError.malformed(L("archive.malformed.noCentralDirectory")) }
-        let entries = Int(readU16(data, eocd + 10))
-        let centralSize = Int(readU32(data, eocd + 12))
-        let centralOffset = Int(readU32(data, eocd + 16))
+        let commentLength = Int(readU16(data, eocd + 20))
+        guard eocd + 22 + commentLength == data.count else {
+            throw ArchiveSafetyError.malformed(L("archive.malformed.missingEndRecord"))
+        }
+        let disk = readU16(data, eocd + 4)
+        let centralDisk = readU16(data, eocd + 6)
+        let entriesOnDiskRaw = readU16(data, eocd + 8)
+        let entriesRaw = readU16(data, eocd + 10)
+        let centralSizeRaw = readU32(data, eocd + 12)
+        let centralOffsetRaw = readU32(data, eocd + 16)
+        guard disk == 0,
+              centralDisk == 0,
+              entriesOnDiskRaw == entriesRaw,
+              entriesRaw != 0xFFFF,
+              centralSizeRaw != 0xFFFF_FFFF,
+              centralOffsetRaw != 0xFFFF_FFFF
+        else {
+            throw ArchiveSafetyError.malformed(L("archive.malformed.centralDirectoryOutOfRange"))
+        }
+        let entries = Int(entriesRaw)
+        let centralSize = Int(centralSizeRaw)
+        let centralOffset = Int(centralOffsetRaw)
         guard entries <= limits.maxEntries else { throw ArchiveSafetyError.entryLimit(entries) }
         guard centralOffset <= data.count,
               centralSize <= data.count - centralOffset,
@@ -127,33 +146,59 @@ public enum ArchiveSafety {
             throw ArchiveSafetyError.malformed(L("archive.malformed.centralDirectoryOutOfRange"))
         }
 
+        let centralEnd = centralOffset + centralSize
         var pointer = centralOffset
         var total: UInt64 = 0
         for _ in 0..<entries {
-            guard pointer <= data.count - 46, readU32(data, pointer) == 0x0201_4b50 else {
+            guard pointer <= centralEnd - 46, readU32(data, pointer) == 0x0201_4b50 else {
                 throw ArchiveSafetyError.malformed(L("archive.malformed.centralEntryTruncated"))
             }
-            let flags = readU16(data, pointer + 8)
-            guard flags & 0x1 == 0 else { throw ArchiveSafetyError.malformed(L("archive.malformed.encryptedZIP")) }
-            let compressedSize = UInt64(readU32(data, pointer + 20))
-            let uncompressedSize = UInt64(readU32(data, pointer + 24))
+            let cdFlags = readU16(data, pointer + 8)
+            guard cdFlags & 0x1 == 0 else { throw ArchiveSafetyError.malformed(L("archive.malformed.encryptedZIP")) }
+            let cdMethod = readU16(data, pointer + 10)
+            let compressedSizeRaw = readU32(data, pointer + 20)
+            let uncompressedSizeRaw = readU32(data, pointer + 24)
             let nameLength = Int(readU16(data, pointer + 28))
             let extraLength = Int(readU16(data, pointer + 30))
-            let commentLength = Int(readU16(data, pointer + 32))
+            let entryCommentLength = Int(readU16(data, pointer + 32))
+            let diskNumberStart = readU16(data, pointer + 34)
             let externalAttributes = readU32(data, pointer + 38)
-            let localOffset = Int(readU32(data, pointer + 42))
-            let recordLength = 46 + nameLength + extraLength + commentLength
-            guard nameLength > 0, recordLength <= data.count - pointer else {
+            let localOffsetRaw = readU32(data, pointer + 42)
+            guard compressedSizeRaw != 0xFFFF_FFFF,
+                  uncompressedSizeRaw != 0xFFFF_FFFF,
+                  localOffsetRaw != 0xFFFF_FFFF,
+                  diskNumberStart == 0
+            else {
+                throw ArchiveSafetyError.malformed(L("archive.malformed.localEntryOutOfRange"))
+            }
+            let compressedSize = UInt64(compressedSizeRaw)
+            let uncompressedSize = UInt64(uncompressedSizeRaw)
+            let localOffset = Int(localOffsetRaw)
+            let recordLength = 46 + nameLength + extraLength + entryCommentLength
+            guard nameLength > 0, recordLength <= centralEnd - pointer else {
                 throw ArchiveSafetyError.malformed(L("archive.malformed.nameOrExtraOutOfRange"))
             }
-            let nameData = data.subdata(in: (pointer + 46)..<(pointer + 46 + nameLength))
+            let nameData = slice(data, offset: pointer + 46, length: nameLength)
             guard let name = String(data: nameData, encoding: .utf8) else {
                 throw ArchiveSafetyError.malformed(L("archive.malformed.nameNotUTF8"))
             }
             try validatePath(name)
-            let unixType = (externalAttributes >> 16) & 0o170000
+            try validateExtraFields(
+                in: data,
+                offset: pointer + 46 + nameLength,
+                length: extraLength,
+                expectedName: name
+            )
+            let unixMode = (externalAttributes >> 16) & 0xFFFF
+            let unixType = unixMode & 0o170000
             if unixType == 0o120000 {
                 throw ArchiveSafetyError.symbolicLink(name)
+            }
+            guard unixType == 0 || unixType == 0o100000 || unixType == 0o040000 else {
+                throw ArchiveSafetyError.malformed("Unsupported file type: \(name)")
+            }
+            guard (unixMode & 0o6000) == 0 else {
+                throw ArchiveSafetyError.malformed("Setuid/setgid permissions not allowed: \(name)")
             }
             guard uncompressedSize <= limits.maxSingleFileBytes else {
                 throw ArchiveSafetyError.singleFileLimit(path: name, size: uncompressedSize)
@@ -164,17 +209,95 @@ public enum ArchiveSafety {
             total += uncompressedSize
             guard total <= limits.maxTotalBytes else { throw ArchiveSafetyError.totalSizeLimit(total) }
             guard compressedSize <= limits.maxArchiveBytes,
-                  localOffset <= data.count - 30,
+                  centralOffset >= 30,
+                  localOffset <= centralOffset - 30,
                   readU32(data, localOffset) == 0x0403_4b50
             else {
                 throw ArchiveSafetyError.malformed(L("archive.malformed.localEntryOutOfRange"))
             }
+            let lfhFlags = readU16(data, localOffset + 6)
+            guard lfhFlags & 0x1 == 0 else {
+                throw ArchiveSafetyError.malformed(L("archive.malformed.encryptedZIP"))
+            }
+            let lfhMethod = readU16(data, localOffset + 8)
+            guard lfhMethod == cdMethod else {
+                throw ArchiveSafetyError.malformed(L("archive.malformed.localEntryOutOfRange"))
+            }
+            let lfhCompressedSizeRaw = readU32(data, localOffset + 18)
+            let lfhUncompressedSizeRaw = readU32(data, localOffset + 22)
+            guard lfhCompressedSizeRaw != 0xFFFF_FFFF, lfhUncompressedSizeRaw != 0xFFFF_FFFF else {
+                throw ArchiveSafetyError.malformed(L("archive.malformed.localEntryOutOfRange"))
+            }
+            if (lfhFlags & 0x8) == 0 {
+                guard UInt64(lfhCompressedSizeRaw) == compressedSize,
+                      UInt64(lfhUncompressedSizeRaw) == uncompressedSize
+                else {
+                    throw ArchiveSafetyError.malformed(L("archive.malformed.localEntryOutOfRange"))
+                }
+            }
+            let lfhNameLength = Int(readU16(data, localOffset + 26))
+            let lfhExtraLength = Int(readU16(data, localOffset + 28))
+            let lfhHeaderSize = 30 + lfhNameLength + lfhExtraLength
+            guard lfhHeaderSize <= centralOffset - localOffset else {
+                throw ArchiveSafetyError.malformed(L("archive.malformed.localEntryOutOfRange"))
+            }
+            let lfhNameData = slice(data, offset: localOffset + 30, length: lfhNameLength)
+            guard lfhNameData == nameData else {
+                throw ArchiveSafetyError.malformed(L("archive.malformed.localEntryOutOfRange"))
+            }
+            try validateExtraFields(
+                in: data,
+                offset: localOffset + 30 + lfhNameLength,
+                length: lfhExtraLength,
+                expectedName: name
+            )
+            let availablePayload = UInt64(centralOffset - localOffset - lfhHeaderSize)
+            guard compressedSize <= availablePayload else {
+                throw ArchiveSafetyError.malformed(L("archive.malformed.localEntryOutOfRange"))
+            }
             pointer += recordLength
         }
-        guard pointer == centralOffset + centralSize else {
+        guard pointer == centralEnd else {
             throw ArchiveSafetyError.malformed(L("archive.malformed.centralDirectorySizeMismatch"))
         }
         return ArchiveValidationReport(entryCount: entries, totalUncompressedBytes: total)
+    }
+
+    private static func validateExtraFields(
+        in data: Data,
+        offset: Int,
+        length: Int,
+        expectedName: String
+    ) throws {
+        guard length > 0 else { return }
+        let end = offset + length
+        var cursor = offset
+        while cursor < end {
+            guard cursor <= end - 4 else {
+                throw ArchiveSafetyError.malformed(L("archive.malformed.nameOrExtraOutOfRange"))
+            }
+            let headerID = readU16(data, cursor)
+            let dataSize = Int(readU16(data, cursor + 2))
+            let blockStart = cursor + 4
+            guard dataSize <= end - blockStart else {
+                throw ArchiveSafetyError.malformed(L("archive.malformed.nameOrExtraOutOfRange"))
+            }
+            if headerID == 0x7075 {
+                // Info-ZIP Unicode Path Extra Field: 1 byte version + 4 bytes NameCRC32 + UTF-8 name.
+                guard dataSize >= 5 else {
+                    throw ArchiveSafetyError.malformed(L("archive.malformed.nameOrExtraOutOfRange"))
+                }
+                let unicodeData = slice(data, offset: blockStart + 5, length: dataSize - 5)
+                guard let unicodeName = String(data: unicodeData, encoding: .utf8) else {
+                    throw ArchiveSafetyError.malformed(L("archive.malformed.nameNotUTF8"))
+                }
+                try validatePath(unicodeName)
+                guard unicodeName == expectedName else {
+                    throw ArchiveSafetyError.malformed(L("archive.malformed.nameOrExtraOutOfRange"))
+                }
+            }
+            cursor = blockStart + dataSize
+        }
     }
 
     public static func validateZIP(
@@ -188,14 +311,21 @@ public enum ArchiveSafety {
         return try validateZIP(Data(contentsOf: url, options: .mappedIfSafe), limits: limits)
     }
 
+    private static func slice(_ data: Data, offset: Int, length: Int) -> Data {
+        let start = data.startIndex + offset
+        return data.subdata(in: start..<(start + length))
+    }
+
     private static func readU16(_ data: Data, _ offset: Int) -> UInt16 {
-        UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+        let base = data.startIndex + offset
+        return UInt16(data[base]) | (UInt16(data[base + 1]) << 8)
     }
 
     private static func readU32(_ data: Data, _ offset: Int) -> UInt32 {
-        UInt32(data[offset])
-            | (UInt32(data[offset + 1]) << 8)
-            | (UInt32(data[offset + 2]) << 16)
-            | (UInt32(data[offset + 3]) << 24)
+        let base = data.startIndex + offset
+        return UInt32(data[base])
+            | (UInt32(data[base + 1]) << 8)
+            | (UInt32(data[base + 2]) << 16)
+            | (UInt32(data[base + 3]) << 24)
     }
 }

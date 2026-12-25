@@ -301,6 +301,26 @@ public final class IpaWorkbenchController: ObservableObject {
 
     // MARK: - 派生决策(全部委托纯函数)
 
+    /// 当前目标的主 App Bundle ID（优先用户覆写，其次 Info.plist / 身份，最后从 requiredProfileBundleIDs 推导）。
+    public var effectiveMainBundleID: String? {
+        if let override = recipe.metadata.bundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            return override
+        }
+        if let id = sourceAppMetadata?.bundleID.trimmingCharacters(in: .whitespacesAndNewlines),
+           !id.isEmpty {
+            return id
+        }
+        if let id = targetIdentity?.mainBundleID.trimmingCharacters(in: .whitespacesAndNewlines),
+           !id.isEmpty {
+            return id
+        }
+        return WorkspaceSigningPlanner.resolveMainBundleID(
+            mainBundleID: nil,
+            requiredBundleIDs: requiredProfileBundleIDs
+        )
+    }
+
     /// 当前签名三态。选「不签名」时一律未签名，不因半成品 Apple ID / p12 卡住。
     public var signingDecision: WorkspaceSigningDecision {
         WorkspaceSigningPlanner.decide(
@@ -311,7 +331,8 @@ public final class IpaWorkbenchController: ObservableObject {
             extraProfiles: provisioningProfiles,
             certificateURL: pendingCertificateURL,
             certificatePassword: developerCertificatePassword,
-            method: recipe.sideloadSigning
+            method: recipe.sideloadSigning,
+            mainBundleID: effectiveMainBundleID
         )
     }
 
@@ -397,13 +418,14 @@ public final class IpaWorkbenchController: ObservableObject {
             input: snapshot.injectionInput,
             orderedDylibs: ordered,
             frameworks: frameworks,
+            bundles: bundles,
             recipe: recipe,
             signing: resolvedSigningMode
         )
         return try WorkspacePlanAssembler.makePlan(inputs)
     }
 
-    /// 计划执行需要授予安全作用域访问的全部 URL(原始输入 + 各资源)。
+    /// 计划执行需要授予安全作用域访问的全部 URL(原始输入 + 各资源 + 证书/描述文件)。
     public var accessURLs: [URL] {
         var urls = snapshot.map { [$0.originalURL, $0.snapshotURL] } ?? []
         if let original = snapshot?.originalURL {
@@ -412,6 +434,10 @@ public final class IpaWorkbenchController: ObservableObject {
         urls += plugins.map(\.dylibURL)
         urls += frameworks
         urls += bundles
+        if let pendingCertificateURL {
+            urls.append(pendingCertificateURL)
+        }
+        urls += provisioningProfiles
         urls += Array(profilesByBundleID.values)
         return urls
     }
@@ -429,11 +455,21 @@ public final class IpaWorkbenchController: ObservableObject {
     // MARK: - 结果录入(工作项 3、6)
 
     /// 执行成功后录入结果:推导产物三态,并生成默认脱敏的审计报告。
+    /// 调用方可在执行开始时冻结 `(plan, signingDecision, snapshot, plugins)` 传入，
+    /// 避免后台执行期间 UI 状态变动污染审计与产物三态。
     public func recordExecution(
         _ result: IpaInjectionExecutionResult,
-        toolVersion: String
+        toolVersion: String,
+        plan: InjectionPlan? = nil,
+        signingDecision: WorkspaceSigningDecision? = nil,
+        snapshot: ImmutableSourceSnapshot? = nil,
+        plugins: [WorkbenchPlugin]? = nil,
+        requiredBundleIDs: [String]? = nil
     ) {
-        let decision = signingDecision
+        let decision = signingDecision ?? self.signingDecision
+        let recordedSnapshot = snapshot ?? self.snapshot
+        let recordedPlugins = plugins ?? self.plugins
+        let recordedBundleIDs = requiredBundleIDs ?? self.requiredProfileBundleIDs
         artifactState = decision.artifactState(outputURL: result.outputURL)
         executionResult = result
         // 执行内部会重跑预检,取其结果让预检卡在执行后仍反映真实 findings。
@@ -441,17 +477,23 @@ public final class IpaWorkbenchController: ObservableObject {
         phase = .handoff
 
         var pluginHashes: [String: String] = [:]
-        for plugin in plugins {
+        for plugin in recordedPlugins {
             pluginHashes[plugin.displayName] = (try? DylibService.sha256(fileAt: plugin.dylibURL)) ?? ""
+        }
+        if pluginHashes.isEmpty, let plan {
+            for item in plan.items {
+                pluginHashes[item.dylibURL.lastPathComponent] =
+                    (try? DylibService.sha256(fileAt: item.dylibURL)) ?? ""
+            }
         }
         audit = WorkspaceAuditReport(
             toolVersion: toolVersion,
-            inputName: snapshot?.originalURL.lastPathComponent ?? "",
-            inputSHA256: snapshot?.sha256 ?? "",
+            inputName: recordedSnapshot?.originalURL.lastPathComponent ?? plan?.input.url.lastPathComponent ?? "",
+            inputSHA256: recordedSnapshot?.sha256 ?? "",
             outputName: result.outputURL.lastPathComponent,
             outputSHA256: nil,
             pluginHashes: pluginHashes,
-            targetProfileBundleIDs: requiredProfileBundleIDs,
+            targetProfileBundleIDs: recordedBundleIDs,
             finalInjectedDylibPosition: WorkspacePlanAssembler.finalDylibPosition(from: result),
             findings: result.preflight.findings,
             changedPaths: result.diff.changedPaths,

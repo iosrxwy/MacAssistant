@@ -60,9 +60,23 @@ struct SyntaxCodeEditor: NSViewRepresentable {
         context.coordinator.parent = self
         guard let editor = scroll.documentView as? NSTextView else { return }
         if editor.string != text {
-            let selection = editor.selectedRanges
+            let maxLength = (text as NSString).length
+            var clampedRanges: [NSValue] = []
+            var lastEnd = -1
+            for value in editor.selectedRanges {
+                let range = value.rangeValue
+                let location = min(max(range.location, 0), maxLength)
+                let length = min(max(range.length, 0), maxLength - location)
+                let clamped = NSRange(location: location, length: length)
+                if clampedRanges.isEmpty || clamped.location > lastEnd {
+                    clampedRanges.append(NSValue(range: clamped))
+                    lastEnd = clamped.location + clamped.length
+                }
+            }
             editor.string = text
-            editor.selectedRanges = selection
+            if !clampedRanges.isEmpty {
+                editor.selectedRanges = clampedRanges
+            }
         }
         context.coordinator.highlight()
     }
@@ -71,6 +85,8 @@ struct SyntaxCodeEditor: NSViewRepresentable {
         var parent: SyntaxCodeEditor
         weak var editor: NSTextView?
         private var highlighting = false
+        private var lastHighlightedText: String?
+        private var lastHighlightedLanguage: CodeSyntaxLanguage?
 
         init(_ parent: SyntaxCodeEditor) { self.parent = parent }
 
@@ -81,16 +97,20 @@ struct SyntaxCodeEditor: NSViewRepresentable {
         }
 
         func highlight() {
-            guard let editor, let storage = editor.textStorage else { return }
+            guard let editor, !editor.hasMarkedText(), let storage = editor.textStorage else { return }
+            let source = editor.string
+            let language = parent.language
+            if lastHighlightedText == source && lastHighlightedLanguage == language {
+                return
+            }
             highlighting = true
             defer { highlighting = false }
-            let source = editor.string
             let full = NSRange(location: 0, length: (source as NSString).length)
             let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
             storage.beginEditing()
             storage.setAttributes([.font: font, .foregroundColor: NSColor.labelColor], range: full)
 
-            switch parent.language {
+            switch language {
             case .logos:
                 apply(Self.logosKeywords, color: .systemBlue, storage: storage, source: source)
                 apply(Self.logosDirectives, color: .systemPurple, storage: storage, source: source)
@@ -110,6 +130,8 @@ struct SyntaxCodeEditor: NSViewRepresentable {
             apply(Self.numberLiterals, color: .systemOrange, storage: storage, source: source)
             storage.endEditing()
             editor.typingAttributes = [.font: font, .foregroundColor: NSColor.labelColor]
+            lastHighlightedText = source
+            lastHighlightedLanguage = language
         }
 
         private static let logosKeywords = try? NSRegularExpression(

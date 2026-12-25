@@ -279,6 +279,11 @@ struct DuoStatusDetail: View {
     @State private var awakeHovering = false
     @State private var bluetoothExpanded = false
     @State private var bluetoothHovering = false
+    @State private var appActive = NSApp.isActive
+
+    private var pagePollingActive: Bool {
+        placement == .page && appActive
+    }
 
     var body: some View {
         Group {
@@ -317,17 +322,29 @@ struct DuoStatusDetail: View {
         .tint(Color.appAccent)
         .id(language)
         .onAppear {
-            actions.refreshForDisplay(onBattery: model.status.powerSource == .battery)
-            bluetooth.refresh()
-            if placement == .popover {
+            appActive = NSApp.isActive
+            if placement == .page {
+                model.refresh(force: true)
+                actions.refreshForDisplay(onBattery: model.status.powerSource == .battery)
+            } else {
                 quota.refresh(interactive: false)
             }
         }
-        .task(id: placement) {
-            guard placement == .page else { return }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            appActive = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            appActive = false
+        }
+        .task(id: pagePollingActive) {
+            guard pagePollingActive else { return }
+            bluetooth.refresh()
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 guard !Task.isCancelled else { break }
+                guard NSApp.isActive,
+                      NSApp.windows.contains(where: { $0.isVisible && !$0.isMiniaturized && $0.level == .normal })
+                else { continue }
                 bluetooth.refresh()
             }
         }
@@ -1110,7 +1127,7 @@ struct DuoStatusDetail: View {
             actionRow(
                 symbol: "rectangle.portrait.and.arrow.right",
                 title: L("duo.shortcut.logout"),
-                subtitle: L("duo.shortcut.logout.detail"),
+                subtitle: actions.sessionFailed ? L("duo.shortcut.session.failed") : L("duo.shortcut.logout.detail"),
                 button: L("duo.shortcut.logout.run"),
                 identifier: "duo.shortcut.logout"
             ) { confirmSession(L("duo.shortcut.logout"), L("duo.shortcut.logout.confirm")) { actions.logOutNow() } }
@@ -1121,7 +1138,7 @@ struct DuoStatusDetail: View {
                 subtitle: actions.trashFailed ? L("duo.shortcut.trash.failed") : nil,
                 button: L("duo.shortcut.trash.run"),
                 identifier: "duo.shortcut.trash"
-            ) { actions.emptyTrash() }
+            ) { confirmSession(L("duo.shortcut.trash"), L("duo.shortcut.trash.detail")) { actions.emptyTrash() } }
         case .derived:
             actionRow(
                 symbol: "hammer",
@@ -1364,6 +1381,7 @@ struct DuoStatusDetail: View {
         alert.alertStyle = .warning
         alert.addButton(withTitle: L("duo.shortcut.session.confirm"))
         alert.addButton(withTitle: L("duo.shortcut.session.cancel"))
+        NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         run()
     }

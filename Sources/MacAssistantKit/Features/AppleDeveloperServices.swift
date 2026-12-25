@@ -634,7 +634,13 @@ public enum AppleDeveloperServices {
                 }
                 let profileData = try fetchProvisioningProfile(for: appID, token: token)
                 let profileURL = work.appendingPathComponent("\(safeFileName(bundleID)).mobileprovision")
-                try profileData.write(to: profileURL, options: .atomic)
+                guard FileManager.default.createFile(
+                    atPath: profileURL.path,
+                    contents: profileData,
+                    attributes: [.posixPermissions: 0o600]
+                ) else {
+                    throw AppleIDSigningError.profileFailed
+                }
                 let info = try SigningService.readProfile(at: profileURL)
                 if let expiration = info.expirationDate, expiration < earliestExpiry {
                     earliestExpiry = expiration
@@ -711,7 +717,13 @@ public enum AppleDeveloperServices {
         let machine = Host.current().localizedName ?? "MacAssistant"
         try generateCSR(keyURL: keyURL, csrURL: csrURL)
         let certificate = try addCertificate(machineName: machine, csrURL: csrURL, token: token)
-        try certificate.content.write(to: certURL)
+        guard FileManager.default.createFile(
+            atPath: certURL.path,
+            contents: certificate.content,
+            attributes: [.posixPermissions: 0o600]
+        ) else {
+            throw AppleIDSigningError.certificateFailed
+        }
         try exportP12(keyURL: keyURL, certURL: certURL, p12URL: p12URL, password: p12Password)
         let identity = try SigningService.importDeveloperCertificate(p12At: p12URL, password: p12Password)
         DevelopmentCertificateStore.save(
@@ -764,6 +776,18 @@ public enum AppleDeveloperServices {
         guard FileManager.default.isExecutableFile(atPath: openssl) else {
             throw SigningError.toolMissing("openssl")
         }
+        guard FileManager.default.createFile(
+            atPath: keyURL.path,
+            contents: nil,
+            attributes: [.posixPermissions: 0o600]
+        ),
+              FileManager.default.createFile(
+            atPath: csrURL.path,
+            contents: nil,
+            attributes: [.posixPermissions: 0o600]
+        ) else {
+            throw AppleIDSigningError.certificateFailed
+        }
         let result = try Shell.run(openssl, [
             "req", "-new", "-newkey", "rsa:2048", "-nodes",
             "-keyout", keyURL.path,
@@ -781,6 +805,13 @@ public enum AppleDeveloperServices {
 
     static func exportP12(keyURL: URL, certURL: URL, p12URL: URL, password: String) throws {
         let openssl = "/usr/bin/openssl"
+        guard FileManager.default.createFile(
+            atPath: p12URL.path,
+            contents: nil,
+            attributes: [.posixPermissions: 0o600]
+        ) else {
+            throw AppleIDSigningError.certificateFailed
+        }
         var arguments = [
             "pkcs12", "-export",
             "-inkey", keyURL.path,

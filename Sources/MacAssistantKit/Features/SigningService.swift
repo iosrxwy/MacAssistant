@@ -119,38 +119,120 @@ public enum SigningService {
         p12At url: URL,
         password: String
     ) throws -> SigningIdentity {
-        let before = Set(identities().map(\.id))
-        let result = try ExternalTool.security.run([
-            "import", url.path,
-            "-P", password,
-            "-T", ExternalTool.codesign.path ?? "/usr/bin/codesign",
-            "-T", ExternalTool.security.path ?? "/usr/bin/security"
-        ])
-        try requireSuccess(result, step: L("signing.step.importP12"))
-        let imported = identities().first { !before.contains($0.id) } ?? identities().first
-        guard let imported else { throw SigningError.noIdentitySelected }
+        let p12Data = try Data(contentsOf: url)
+        var options: [String: Any] = [
+            kSecImportExportPassphrase as String: password
+        ]
+        var rawItems: CFArray?
+        var status = SecPKCS12Import(p12Data as CFData, options as CFDictionary, &rawItems)
+        if status == errSecDuplicateItem {
+            if #available(macOS 15.0, *) {
+                options[kSecImportToMemoryOnly as String] = true
+                status = SecPKCS12Import(p12Data as CFData, options as CFDictionary, &rawItems)
+            }
+        }
+        guard status == errSecSuccess else {
+            let reason = (SecCopyErrorMessageString(status, nil) as String?) ?? "OSStatus \(status)"
+            throw SigningError.commandFailed(
+                L("signing.error.stepFailed", L("signing.step.importP12"), Int32(status), reason)
+            )
+        }
+        let items = (rawItems as? [[String: Any]]) ?? []
+        guard let extracted = extractPKCS12Identity(from: items) else {
+            throw SigningError.noIdentitySelected
+        }
+
+        if (try? keychainIdentity(for: extracted.sha1)) == nil {
+            let addStatus = SecItemAdd([kSecValueRef as String: extracted.identity] as CFDictionary, nil)
+            if addStatus != errSecSuccess && addStatus != errSecDuplicateItem {
+                let certStatus = SecItemAdd([kSecValueRef as String: extracted.certificate] as CFDictionary, nil)
+                if certStatus != errSecSuccess && certStatus != errSecDuplicateItem {
+                    let reason = (SecCopyErrorMessageString(addStatus, nil) as String?) ?? "OSStatus \(addStatus)"
+                    throw SigningError.commandFailed(
+                        L("signing.error.stepFailed", L("signing.step.importP12"), Int32(addStatus), reason)
+                    )
+                }
+            }
+        }
+
+        let matched = identities().first {
+            $0.id.caseInsensitiveCompare(extracted.sha1) == .orderedSame
+        }
+        let imported = matched ?? SigningIdentity(
+            id: extracted.sha1,
+            name: extracted.name.isEmpty ? extracted.sha1 : extracted.name,
+            expiration: extracted.expiration
+        )
 
         let stored = certificateStorageURL()
-        try FileManager.default.createDirectory(
-            at: stored.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
         if url.standardizedFileURL.path != stored.standardizedFileURL.path {
-            if FileManager.default.fileExists(atPath: stored.path) {
-                try FileManager.default.removeItem(at: stored)
-            }
-            try FileManager.default.copyItem(at: url, to: stored)
+            try writeRestrictedFile(p12Data, to: stored)
+        } else {
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stored.path)
         }
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stored.path)
         try saveKeychainValue(Data(password.utf8), for: passwordService)
         try saveKeychainValue(Data(imported.id.utf8), for: identityService)
         let enriched = SigningIdentity(
             id: imported.id,
             name: imported.name,
-            expiration: certificateExpiration(for: imported.id)
+            expiration: imported.expiration ?? certificateExpiration(for: imported.id) ?? extracted.expiration
         )
         _ = try? SigningCertificateLibrary.remember(identity: enriched, p12At: url, password: password)
         return enriched
+    }
+
+    static func certificateSHA1(_ certificate: SecCertificate) -> String {
+        Insecure.SHA1.hash(data: SecCertificateCopyData(certificate) as Data)
+            .map { String(format: "%02X", $0) }
+            .joined()
+    }
+
+    static func extractPKCS12Identity(
+        from items: [[String: Any]]
+    ) -> (identity: SecIdentity, certificate: SecCertificate, sha1: String, name: String, expiration: Date?)? {
+        for item in items {
+            guard let raw = item[kSecImportItemIdentity as String] else { continue }
+            let cfObject = raw as CFTypeRef
+            guard CFGetTypeID(cfObject) == SecIdentityGetTypeID() else { continue }
+            let secIdentity = cfObject as! SecIdentity
+            var certificate: SecCertificate?
+            guard SecIdentityCopyCertificate(secIdentity, &certificate) == errSecSuccess,
+                  let certificate
+            else { continue }
+            let sha1 = certificateSHA1(certificate)
+            let name = (SecCertificateCopySubjectSummary(certificate) as String?) ?? ""
+            let expiration = notAfter(of: certificate)
+            return (secIdentity, certificate, sha1, name, expiration)
+        }
+        return nil
+    }
+
+    static func writeRestrictedFile(_ data: Data, to url: URL) throws {
+        let dir = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let temp = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        guard FileManager.default.createFile(
+            atPath: temp.path,
+            contents: data,
+            attributes: [.posixPermissions: 0o600]
+        ) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        do {
+            if FileManager.default.fileExists(atPath: url.path) {
+                _ = try FileManager.default.replaceItemAt(url, withItemAt: temp)
+            } else {
+                try FileManager.default.moveItem(at: temp, to: url)
+            }
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch {
+            try? FileManager.default.removeItem(at: temp)
+            throw error
+        }
     }
 
     public static func exportDeveloperCertificate(
@@ -184,12 +266,7 @@ public enum SigningService {
         guard status == errSecSuccess, let exported else {
             throw SigningError.commandFailed("SecItemExport: \(status)")
         }
-        try FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try Data(exported as Data).write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try writeRestrictedFile(Data(exported as Data), to: url)
     }
 
     static func parseIdentities(_ output: String) -> [SigningIdentity] {
@@ -435,9 +512,7 @@ public enum SigningService {
             guard SecIdentityCopyCertificate(item, &certificate) == errSecSuccess,
                   let certificate
             else { continue }
-            let digest = Insecure.SHA1.hash(data: SecCertificateCopyData(certificate) as Data)
-                .map { String(format: "%02X", $0) }
-                .joined()
+            let digest = certificateSHA1(certificate)
             if digest.caseInsensitiveCompare(sha1) == .orderedSame { return item }
         }
         return nil
@@ -445,12 +520,25 @@ public enum SigningService {
 
     // MARK: 描述文件
 
+    static func embeddedProfileURL(for bundle: URL) -> URL {
+        let contentsDir = bundle.appendingPathComponent("Contents", isDirectory: true)
+        let isMacOSLayout = FileSystemHelper.isDirectory(contentsDir.appendingPathComponent("MacOS", isDirectory: true))
+            || FileManager.default.fileExists(atPath: contentsDir.appendingPathComponent("Info.plist").path)
+        return isMacOSLayout
+            ? contentsDir.appendingPathComponent("embedded.provisionprofile")
+            : bundle.appendingPathComponent("embedded.mobileprovision")
+    }
+
     public static func embeddedProfile(inApp app: URL) throws -> ProfileInfo {
-        let url = app.appendingPathComponent("embedded.mobileprovision")
-        guard FileManager.default.fileExists(atPath: url.path) else {
+        let preferred = embeddedProfileURL(for: app)
+        if FileManager.default.fileExists(atPath: preferred.path) {
+            return try readProfile(at: preferred)
+        }
+        let fallback = app.appendingPathComponent("embedded.mobileprovision")
+        guard FileManager.default.fileExists(atPath: fallback.path) else {
             throw SigningError.missingEmbeddedProfile
         }
-        return try readProfile(at: url)
+        return try readProfile(at: fallback)
     }
 
     public static func readProfile(at url: URL) throws -> ProfileInfo {
@@ -698,17 +786,13 @@ public enum SigningService {
         for dir in FileSystemHelper.allFiles(in: app, where: { $0.lastPathComponent == "_CodeSignature" && FileSystemHelper.isDirectory($0) }) {
             try FileManager.default.removeItem(at: dir)
         }
-        let contentsRoot = FileSystemHelper.isDirectory(app.appendingPathComponent("Contents"))
-            ? app.appendingPathComponent("Contents")
-            : app
-        let rootSignature = contentsRoot.appendingPathComponent("_CodeSignature")
+        let embedded = embeddedProfileURL(for: app)
+        let rootSignature = embedded.deletingLastPathComponent().appendingPathComponent("_CodeSignature")
         if FileManager.default.fileExists(atPath: rootSignature.path) {
             try FileManager.default.removeItem(at: rootSignature)
         }
 
         // 装描述文件
-        let embeddedName = contentsRoot == app ? "embedded.mobileprovision" : "embedded.provisionprofile"
-        let embedded = contentsRoot.appendingPathComponent(embeddedName)
         if FileManager.default.fileExists(atPath: embedded.path) {
             try FileManager.default.removeItem(at: embedded)
         }
@@ -749,6 +833,24 @@ public enum SigningService {
         let verify = try ExternalTool.codesign.run(["--verify", "--strict", "--verbose=4", app.path])
         try requireSuccess(verify, step: L("signing.step.finalVerify"))
         log.append(L("signing.log.strictVerifyPassed"))
+    }
+
+    /// 读取主 App 自身（而非嵌套扩展）的 Bundle ID。
+    public static func rootBundleID(
+        of app: URL,
+        overridingRootBundleID: String? = nil
+    ) throws -> String {
+        let override = overridingRootBundleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !override.isEmpty { return override }
+        let plist = try IpaService.infoPlist(appBundle: app)
+        let bundleID = (plist["CFBundleIdentifier"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !bundleID.isEmpty else {
+            throw SigningError.profileParse(
+                L("signing.profileParse.missingBundleIdentifier", app.lastPathComponent)
+            )
+        }
+        return bundleID
     }
 
     public static func profileBundleIDs(
@@ -873,7 +975,7 @@ public enum SigningService {
         var entitlementsByPath: [String: URL] = [:]
         for bundle in bundles {
             guard let mapping = profilesByPath[bundle.standardizedFileURL.path] else { continue }
-            let embedded = bundle.appendingPathComponent("embedded.mobileprovision")
+            let embedded = embeddedProfileURL(for: bundle)
             if FileManager.default.fileExists(atPath: embedded.path) {
                 try FileManager.default.removeItem(at: embedded)
             }
@@ -1047,7 +1149,7 @@ public enum SigningService {
 
     // MARK: IPA 级封装(解包 → 逐层重签 → 重打包)
 
-    private static func repackage(extractDir: URL, to output: URL) throws {
+    static func repackage(extractDir: URL, to output: URL) throws {
         guard !FileManager.default.fileExists(atPath: output.path) else {
             throw SigningError.commandFailed(L("signing.error.outputExists", output.path))
         }
@@ -1056,7 +1158,11 @@ public enum SigningService {
             .appendingPathComponent(".sign-\(UUID().uuidString).ipa")
         defer { try? FileManager.default.removeItem(at: temporaryOutput) } // 失败时删除未发布归档。
         let topItems = try FileManager.default.contentsOfDirectory(atPath: extractDir.path)
-        let r = try ExternalTool.zip.run(["-qry", "-X", temporaryOutput.path] + topItems, currentDirectory: extractDir)
+        try IpaService.validateZipTopLevelItems(topItems)
+        let r = try ExternalTool.zip.run(
+            ["-qry", "-X", temporaryOutput.path, "-nw", "--"] + topItems,
+            currentDirectory: extractDir
+        )
         guard r.succeeded else { throw SigningError.commandFailed(r.combinedOutput) }
         _ = try ArchiveSafety.validateZIP(at: temporaryOutput)
         try FileManager.default.moveItem(at: temporaryOutput, to: output)
@@ -1134,10 +1240,11 @@ public enum SigningService {
         p12Password: String? = nil,
         log: inout [String]
     ) throws {
+        let effectiveBundleID = try? rootBundleID(of: app, overridingRootBundleID: overrideBundleID)
         let materials = try prepareZsignMaterials(
             identity: identity,
             profilesByBundleID: profilesByBundleID,
-            overrideBundleID: overrideBundleID,
+            effectiveBundleID: effectiveBundleID,
             extraProfiles: extraProfiles,
             p12URL: p12URL,
             p12Password: p12Password
@@ -1164,10 +1271,13 @@ public enum SigningService {
         p12Password: String? = nil,
         log: inout [String]
     ) throws {
+        let trimmedOverride = overrideBundleID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveBundleID = (trimmedOverride?.isEmpty == false ? trimmedOverride : nil)
+            ?? ipaMainBundleID(ipaAt: ipa)
         let materials = try prepareZsignMaterials(
             identity: identity,
             profilesByBundleID: profilesByBundleID,
-            overrideBundleID: overrideBundleID,
+            effectiveBundleID: effectiveBundleID,
             extraProfiles: extraProfiles,
             p12URL: p12URL,
             p12Password: p12Password
@@ -1184,6 +1294,46 @@ public enum SigningService {
         )
     }
 
+    private static func ipaMainBundleID(ipaAt ipa: URL) -> String? {
+        guard ExternalTool.unzip.isAvailable else { return nil }
+        guard let list = try? ExternalTool.unzip.run(["-Z1", ipa.path]), list.succeeded else {
+            return nil
+        }
+        let candidates = list.stdout
+            .split(whereSeparator: \.isNewline)
+            .map(String.init)
+            .filter { entry in
+                let parts = entry.split(separator: "/")
+                return parts.count == 3
+                    && parts[0] == "Payload"
+                    && parts[1].lowercased().hasSuffix(".app")
+                    && parts[2] == "Info.plist"
+            }
+        guard candidates.count == 1,
+              let plistEntry = candidates.first,
+              (try? ArchiveSafety.validatePath(plistEntry)) != nil,
+              let tempDir = try? FileSystemHelper.makeTemporaryDirectory(prefix: "ipa-bundleid")
+        else { return nil }
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        guard let extract = try? ExternalTool.unzip.run(
+            ["-qq", "-o", ipa.path, plistEntry, "-d", tempDir.path]
+        ), extract.succeeded else {
+            return nil
+        }
+        let plistURL = tempDir.appendingPathComponent(plistEntry).standardizedFileURL
+        let rootPrefix = tempDir.standardizedFileURL.path + "/"
+        guard plistURL.path.hasPrefix(rootPrefix),
+              (try? plistURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true,
+              let data = try? Data(contentsOf: plistURL),
+              let obj = try? PropertyListSerialization.propertyList(from: data, format: nil),
+              let dict = obj as? [String: Any],
+              let bundleID = (dict["CFBundleIdentifier"] as? String)?
+                  .trimmingCharacters(in: .whitespacesAndNewlines),
+              !bundleID.isEmpty
+        else { return nil }
+        return bundleID
+    }
+
     private struct ZsignMaterials {
         var p12URL: URL
         var p12Password: String
@@ -1198,7 +1348,7 @@ public enum SigningService {
     private static func prepareZsignMaterials(
         identity: SigningIdentity,
         profilesByBundleID: [String: URL],
-        overrideBundleID: String?,
+        effectiveBundleID: String?,
         extraProfiles: [URL],
         p12URL: URL? = nil,
         p12Password: String? = nil
@@ -1208,14 +1358,14 @@ public enum SigningService {
         }
         let provision = IpaZsignSigner.primaryProvision(
             profilesByBundleID: profilesByBundleID,
-            preferring: overrideBundleID,
+            preferring: effectiveBundleID,
             extraProfiles: extraProfiles
         )
         guard let provision else {
             throw SigningError.missingProfileMappings(["mobileprovision"])
         }
         let profile = try readProfile(at: provision)
-        try validateZsignProfile(profile, identityName: identity.name)
+        try validateZsignProfile(profile, identityName: identity.name, bundleID: effectiveBundleID)
         let work = try FileSystemHelper.makeTemporaryDirectory(prefix: "ipa-zsign-cred")
         do {
             if let p12URL, FileManager.default.fileExists(atPath: p12URL.path) {
@@ -1240,8 +1390,13 @@ public enum SigningService {
         }
     }
 
-    /// zsign 用描述文件覆盖 entitlements，只预检过期和 Team，不要求原包能力 ⊆ profile。
-    public static func validateZsignProfile(_ profile: ProfileInfo, identityName: String, now: Date = Date()) throws {
+    /// zsign 用描述文件覆盖 entitlements，预检过期、Team 与主 Bundle ID，不要求原包能力 ⊆ profile。
+    public static func validateZsignProfile(
+        _ profile: ProfileInfo,
+        identityName: String,
+        bundleID: String? = nil,
+        now: Date = Date()
+    ) throws {
         guard let expiration = profile.expirationDate, expiration >= now else {
             throw SigningError.profileExpired
         }
@@ -1251,6 +1406,15 @@ public enum SigningService {
         let identityTeam = teamID(fromIdentityName: identityName) ?? ""
         if !identityTeam.isEmpty, identityTeam != expectedTeam {
             throw SigningError.teamMismatch(expected: expectedTeam, actual: identityTeam)
+        }
+        if let trimmedBundleID = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedBundleID.isEmpty {
+            guard let appID = profile.appID, appID.contains(".") else {
+                throw SigningError.profileParse(L("signing.profileParse.missingApplicationIdentifier"))
+            }
+            guard profileAppID(appID, matches: trimmedBundleID) else {
+                throw SigningError.bundleIDMismatch(profile: appID, bundleID: trimmedBundleID)
+            }
         }
     }
 

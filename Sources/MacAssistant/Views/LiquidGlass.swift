@@ -347,26 +347,6 @@ extension TextFieldStyle where Self == SoftTextFieldStyle {
     static var soft: SoftTextFieldStyle { SoftTextFieldStyle() }
 }
 
-enum NativeFieldChrome {
-    static func stripBezel(_ field: NSTextField) {
-        if field is NSSearchField { return }
-        if field.isBezeled { field.isBezeled = false }
-        if field.isBordered { field.isBordered = false }
-        if field.drawsBackground { field.drawsBackground = false }
-        if field.backgroundColor != .clear { field.backgroundColor = .clear }
-        if field.focusRingType != .none { field.focusRingType = .none }
-        if let cell = field.cell as? NSTextFieldCell {
-            if cell.drawsBackground { cell.drawsBackground = false }
-            cell.backgroundColor = .clear
-            cell.isBezeled = false
-            cell.isBordered = false
-        }
-        if field.wantsLayer {
-            field.layer?.backgroundColor = CGColor.clear
-        }
-    }
-}
-
 /// 与 `SoftTextFieldStyle` 完全同源的输入底板，供组合搜索框（图标 + 输入框 + 清除键）复用。
 struct SoftFieldSurface<Content: View>: View {
     var cornerRadius: CGFloat = 8
@@ -465,13 +445,9 @@ private struct FeatureSurfaceBackground: ViewModifier {
     @ViewBuilder
     private var backdrop: some View {
         if scene.isDecorative {
-            WindowAlignedBackdrop(
-                recipe: scene.recipe(dark: colorScheme == .dark || scene.prefersDarkAppearance),
-                animated: sceneMotion && !reduceMotion && !reduceTransparency,
-                reduceTransparency: reduceTransparency,
-                showsVeil: false
-            )
-            .ignoresSafeArea()
+            // RootView 已在整窗底层铺设唯一一张全窗装饰画布，这里透明透出即可，
+            // 避免侧栏展开/收起时双画布异步对齐导致的抖动与接缝。
+            Color.clear
         } else if usesLiquidGlass(reduceTransparency: reduceTransparency) {
             // 给玻璃一个中性采样底，避免浅色壁纸把整页染成高饱和青蓝色。
             Color(nsColor: .windowBackgroundColor).opacity(0.62)

@@ -102,6 +102,12 @@ private struct TheosProjectMaker: View {
     @State private var hookSourceName = ""
     @State private var includeFridaTrace = true
     @State private var analyzingHooks = false
+    @State private var pendingUnsavedAction: PendingUnsavedAction?
+
+    private enum PendingUnsavedAction {
+        case switchFile(URL?)
+        case openProject(URL)
+    }
 
     var body: some View {
         Card {
@@ -114,7 +120,7 @@ private struct TheosProjectMaker: View {
                     }
                     Spacer()
                     FilePickerButton(title: "选择项目", systemImage: "folder", chooseDirectory: true) {
-                        openProject($0)
+                        requestOpenProject($0)
                     }
                     FilePickerButton(title: "新建项目", systemImage: "folder.badge.plus", chooseDirectory: true) {
                         chooseNewProjectDirectory($0)
@@ -124,7 +130,7 @@ private struct TheosProjectMaker: View {
                         .softActionButtonStyle(.prominent)
                 }
                 PathBadge(url: projectURL, placeholder: "尚未选择包含 Makefile 的 Theos 项目") { urls in
-                    if let url = urls.first { openProject(url) }
+                    if let url = urls.first { requestOpenProject(url) }
                 }
                 HStack {
                     Toggle("构建前 clean", isOn: $cleanBuild).toggleStyle(.checkbox)
@@ -235,16 +241,26 @@ private struct TheosProjectMaker: View {
             Card {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Picker("源码文件", selection: $selectedFile) {
+                        Picker("源码文件", selection: Binding(
+                            get: { selectedFile },
+                            set: { nextFile in
+                                guard nextFile != selectedFile else { return }
+                                if dirty {
+                                    pendingUnsavedAction = .switchFile(nextFile)
+                                } else {
+                                    selectedFile = nextFile
+                                    load(nextFile)
+                                }
+                            }
+                        )) {
                             Text("选择文件").tag(URL?.none)
                             ForEach(files, id: \.path) { file in
                                 Text(relative(file, to: projectURL)).tag(Optional(file))
                             }
                         }
-                        .onChange(of: selectedFile) { file in load(file) }
                         Spacer()
                         if dirty { Text("未保存").font(.caption).foregroundStyle(.orange) }
-                        Button("保存") { save() }.disabled(selectedFile == nil || !dirty)
+                        Button("保存") { _ = save() }.disabled(selectedFile == nil || !dirty)
                     }
                     SyntaxCodeEditor(text: Binding(
                         get: { sourceText },
@@ -258,6 +274,28 @@ private struct TheosProjectMaker: View {
                     )
                     .disabled(selectedFile == nil || busy)
                 }
+            }
+            .confirmationDialog(
+                "当前文件有未保存的更改",
+                isPresented: Binding(
+                    get: { pendingUnsavedAction != nil },
+                    set: { if !$0 { pendingUnsavedAction = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("保存并切换") {
+                    if save() {
+                        performPendingUnsavedAction()
+                    }
+                }
+                Button("放弃更改", role: .destructive) {
+                    performPendingUnsavedAction()
+                }
+                Button("取消", role: .cancel) {
+                    pendingUnsavedAction = nil
+                }
+            } message: {
+                Text("切换前是否保存当前正在编辑的文件？")
             }
         }
 
@@ -280,6 +318,26 @@ private struct TheosProjectMaker: View {
         newProjectDirectory = url
         if projectName == "MyTweak", !url.lastPathComponent.isEmpty {
             projectName = url.lastPathComponent
+        }
+    }
+
+    private func requestOpenProject(_ url: URL) {
+        if dirty && projectURL != nil {
+            pendingUnsavedAction = .openProject(url)
+        } else {
+            openProject(url)
+        }
+    }
+
+    private func performPendingUnsavedAction() {
+        guard let action = pendingUnsavedAction else { return }
+        pendingUnsavedAction = nil
+        switch action {
+        case let .switchFile(file):
+            selectedFile = file
+            load(file)
+        case let .openProject(url):
+            openProject(url)
         }
     }
 
@@ -366,14 +424,17 @@ private struct TheosProjectMaker: View {
         }
     }
 
-    private func save() {
-        guard let selectedFile, let projectURL else { return }
+    @discardableResult
+    private func save() -> Bool {
+        guard let selectedFile, let projectURL else { return false }
         do {
             try TheosProjectService.save(sourceText, to: selectedFile, in: projectURL)
             dirty = false
+            return true
         } catch {
             ok = false
             log = error.localizedDescription
+            return false
         }
     }
 
@@ -564,6 +625,7 @@ private struct DebConverter: View {
 
     private func selectSource(_ url: URL) {
         sourceURL = url
+        outputURL = nil
         log = ""
         ok = nil
 
@@ -589,7 +651,9 @@ private struct DebConverter: View {
                 guard self.sourceURL == url else { return }
                 self.sourceLayout = detected
                 self.targetLayout = suggestedTarget
-                self.outputURL = suggestedOut
+                if self.outputURL == nil {
+                    self.outputURL = suggestedOut
+                }
             }
         }
     }
@@ -661,6 +725,11 @@ private struct DebPackageWizard: View {
     @State private var busy = false
     @State private var ok: Bool?
     @State private var log = ""
+    @State private var formWidth: CGFloat = 600
+
+    private var formColumns: Int {
+        formWidth >= 540 ? 2 : 1
+    }
 
     var body: some View {
         Group {
@@ -703,43 +772,15 @@ private struct DebPackageWizard: View {
     private var summaryCard: some View {
         Card {
             VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .center, spacing: 20) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("预计内容体积")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text(estimatedSizeText)
-                            .font(.system(size: 34, weight: .semibold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(plan == nil ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.primary))
-                        Text(selectionSummary)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 20) {
+                        summaryIdentity
+                        Spacer(minLength: 0)
+                        summaryActions(alignment: .trailing)
                     }
-
-                    Spacer(minLength: 0)
-
-                    VStack(alignment: .trailing, spacing: 8) {
-                        Button {
-                            build()
-                        } label: {
-                            Label(busy ? "正在打包…" : "构建 DEB", systemImage: "shippingbox.fill")
-                                .frame(minWidth: 84)
-                        }
-                        .controlSize(.large)
-                        .glassActionButtonStyle(prominent: true)
-                        .disabled(busy || outputURL == nil || !hasPayload)
-                        .accessibilityIdentifier("deb.build")
-                        .accessibilityHint("完成后用 dpkg-deb --info 与 --contents 校验")
-
-                        Button {
-                            updatePreview()
-                        } label: {
-                            Label("生成预览", systemImage: "eye")
-                        }
-                        .disabled(busy || !hasPayload)
-                        .accessibilityIdentifier("deb.preview")
-                        .accessibilityHint("只在本地规划目录与 control，不写出文件")
+                    VStack(alignment: .leading, spacing: 12) {
+                        summaryIdentity
+                        summaryActions(alignment: .leading)
                     }
                 }
 
@@ -771,6 +812,47 @@ private struct DebPackageWizard: View {
         }
     }
 
+    private var summaryIdentity: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("预计内容体积")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(estimatedSizeText)
+                .font(.system(size: 34, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(plan == nil ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.primary))
+            Text(selectionSummary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+        }
+    }
+
+    private func summaryActions(alignment: HorizontalAlignment) -> some View {
+        VStack(alignment: alignment, spacing: 8) {
+            Button {
+                build()
+            } label: {
+                Label(busy ? "正在打包…" : "构建 DEB", systemImage: "shippingbox.fill")
+                    .frame(minWidth: 84)
+            }
+            .controlSize(.large)
+            .glassActionButtonStyle(prominent: true)
+            .disabled(busy || outputURL == nil || !hasPayload)
+            .accessibilityIdentifier("deb.build")
+            .accessibilityHint("完成后用 dpkg-deb --info 与 --contents 校验")
+
+            Button {
+                updatePreview()
+            } label: {
+                Label("生成预览", systemImage: "eye")
+            }
+            .disabled(busy || !hasPayload)
+            .accessibilityIdentifier("deb.preview")
+            .accessibilityHint("只在本地规划目录与 control，不写出文件")
+        }
+    }
+
     private var estimatedSizeText: String {
         guard let plan else { return "—" }
         return FileSystemHelper.humanReadableSize(plan.estimatedSize)
@@ -799,48 +881,9 @@ private struct DebPackageWizard: View {
     private var inputCard: some View {
         Card(padding: 0) {
             VStack(spacing: 0) {
-                HStack(spacing: 14) {
-                    Text("输入文件")
-                        .font(.callout.weight(.semibold))
-                    Spacer(minLength: 12)
-                    MultiFilePickerButton(
-                        title: "dylib",
-                        systemImage: "plus.rectangle.on.folder",
-                        types: [.dylibFile]
-                    ) { urls in
-                        dylibs = unique(dylibs + urls.filter { $0.pathExtension.lowercased() == "dylib" })
-                        invalidatePlan()
-                    }
-                    .help("可一次选择多个 .dylib")
-                    MultiFilePickerButton(
-                        title: "filter plist",
-                        systemImage: "line.3.horizontal.decrease.circle",
-                        types: [.propertyList, .xml]
-                    ) { urls in
-                        for url in urls {
-                            companionPlists[url.deletingPathExtension().lastPathComponent] = url
-                        }
-                        invalidatePlan()
-                    }
-                    .help("与 dylib 同名的 filter plist 会自动配对")
-                    MultiFilePickerButton(
-                        title: "资源",
-                        systemImage: "shippingbox",
-                        types: [.item]
-                    ) { urls in
-                        resources = unique(resources + urls)
-                        invalidatePlan()
-                    }
-                    .help("bundle、framework 或任意随包资源")
-                    MultiFilePickerButton(
-                        title: "Framework",
-                        systemImage: "shippingbox",
-                        types: [.item]
-                    ) { urls in
-                        resources = unique(resources + urls.filter { $0.pathExtension.lowercased() == "framework" })
-                        invalidatePlan()
-                    }
-                    .help("将 Framework 放入 Library/Frameworks")
+                ViewThatFits(in: .horizontal) {
+                    inputFileHeader(axis: .horizontal)
+                    inputFileHeader(axis: .vertical)
                 }
                 .buttonStyle(.borderless)
                 .font(.callout)
@@ -882,6 +925,7 @@ private struct DebPackageWizard: View {
                 ) {
                     dylibs.removeAll { $0 == url }
                     companionPlists.removeValue(forKey: url.deletingPathExtension().lastPathComponent)
+                    pruneDependencySuggestions()
                     invalidatePlan()
                 }
             }
@@ -980,71 +1024,17 @@ private struct DebPackageWizard: View {
                 Text("包信息")
                     .font(.callout.weight(.semibold))
 
-                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 9) {
-                    GridRow(alignment: .firstTextBaseline) {
-                        formLabel("Package ID")
-                        TextField("com.example.tweak", text: $packageID)
-                        formLabel("Version")
-                        TextField("1.0.0", text: $version)
-                    }
-                    GridRow(alignment: .firstTextBaseline) {
-                        formLabel("Name")
-                        TextField("显示名称", text: $name)
-                        formLabel("Section")
-                        TextField("Tweaks", text: $section)
-                    }
-                    GridRow(alignment: .firstTextBaseline) {
-                        formLabel("Maintainer")
-                        TextField("Name <email@example.com>", text: $maintainer)
-                        formLabel("Author")
-                        TextField("可选", text: $author)
-                    }
-                    GridRow(alignment: .firstTextBaseline) {
-                        formLabel("Depends")
-                        TextField("逗号分隔，可选", text: $depends)
-                            .gridCellColumns(3)
-                    }
-                    GridRow(alignment: .top) {
-                        formLabel("Description", topAligned: true)
-                        BoxedTextEditor(text: $packageDescription, minHeight: 54)
-                            .gridCellColumns(3)
-                    }
-                }
-                .textFieldStyle(.soft)
+                metadataGrid(columns: formColumns)
+                    .textFieldStyle(.soft)
 
                 Divider()
 
                 Text("安装布局")
                     .font(.callout.weight(.semibold))
 
-                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 9) {
-                    GridRow(alignment: .firstTextBaseline) {
-                        formLabel("布局")
-                        Picker("布局", selection: $layout) {
-                            ForEach(DebPackageLayout.allCases, id: \.self) {
-                                Text($0.label).tag($0)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        formLabel("Architecture")
-                        Picker("Architecture", selection: $architecture) {
-                            ForEach(DebService.supportedArchitectures, id: \.self) { Text($0).tag($0) }
-                        }
-                        .labelsHidden()
-                    }
-                    GridRow(alignment: .firstTextBaseline) {
-                        formLabel("转换来源")
-                        Picker("转换来源", selection: $sourceLayout) {
-                            Text("自动识别").tag(DebPackageLayout?.none)
-                            ForEach(DebPackageLayout.allCases, id: \.self) {
-                                Text($0.label).tag(Optional($0))
-                            }
-                        }
-                        .labelsHidden()
-                        formLabel("目标架构")
-                        Text(architecture).font(.system(.callout, design: .monospaced))
-                    }
+                ViewThatFits(in: .horizontal) {
+                    layoutGrid(compact: false)
+                    layoutGrid(compact: true)
                 }
                 .onChange(of: layout) { newLayout in
                     architecture = newLayout.defaultArchitecture
@@ -1052,6 +1042,16 @@ private struct DebPackageWizard: View {
                 }
 
                 installPathHint
+            }
+        }
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(key: DebFormWidthKey.self, value: proxy.size.width)
+            }
+        )
+        .onPreferenceChange(DebFormWidthKey.self) { width in
+            if width > 0, abs(width - formWidth) > 1 {
+                formWidth = width
             }
         }
     }
@@ -1064,10 +1064,14 @@ private struct DebPackageWizard: View {
             Text(layout.dynamicLibrariesPath)
                 .font(.system(.caption, design: .monospaced))
                 .textSelection(.enabled)
+                .lineLimit(1)
+                .truncationMode(.middle)
             Spacer(minLength: 12)
             Text("安装后映射为 \(layout.pathHint)")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1080,6 +1084,240 @@ private struct DebPackageWizard: View {
             .foregroundStyle(.secondary)
             .frame(width: DebLayout.labelWidth, alignment: .trailing)
             .padding(.top, topAligned ? 5 : 0)
+    }
+
+    private func flexibleField(_ placeholder: String, text: Binding<String>) -> some View {
+        TextField(placeholder, text: text)
+            .frame(minWidth: 72, maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private func inputFileHeader(axis: Axis) -> some View {
+        let buttons = Group {
+            MultiFilePickerButton(
+                title: "dylib",
+                systemImage: "plus.rectangle.on.folder",
+                types: [.dylibFile]
+            ) { urls in
+                dylibs = unique(dylibs + urls.filter { $0.pathExtension.lowercased() == "dylib" })
+                invalidatePlan()
+            }
+            .help("可一次选择多个 .dylib")
+            MultiFilePickerButton(
+                title: "filter plist",
+                systemImage: "line.3.horizontal.decrease.circle",
+                types: [.propertyList, .xml]
+            ) { urls in
+                for url in urls {
+                    companionPlists[url.deletingPathExtension().lastPathComponent] = url
+                }
+                invalidatePlan()
+            }
+            .help("与 dylib 同名的 filter plist 会自动配对")
+            MultiFilePickerButton(
+                title: "资源",
+                systemImage: "shippingbox",
+                types: [.item]
+            ) { urls in
+                resources = unique(resources + urls)
+                invalidatePlan()
+            }
+            .help("bundle、framework 或任意随包资源")
+            MultiFilePickerButton(
+                title: "Framework",
+                systemImage: "shippingbox",
+                types: [.item]
+            ) { urls in
+                resources = unique(resources + urls.filter { $0.pathExtension.lowercased() == "framework" })
+                invalidatePlan()
+            }
+            .help("将 Framework 放入 Library/Frameworks")
+        }
+
+        if axis == .horizontal {
+            HStack(spacing: 14) {
+                Text("输入文件")
+                    .font(.callout.weight(.semibold))
+                Spacer(minLength: 12)
+                buttons
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("输入文件")
+                    .font(.callout.weight(.semibold))
+                HStack(spacing: 14) {
+                    buttons
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func metadataGrid(columns: Int) -> some View {
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 9) {
+            if columns == 2 {
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("Package ID")
+                    flexibleField("com.example.tweak", text: $packageID)
+                    formLabel("Version")
+                    flexibleField("1.0.0", text: $version)
+                }
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("Name")
+                    flexibleField("显示名称", text: $name)
+                    formLabel("Section")
+                    flexibleField("Tweaks", text: $section)
+                }
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("Maintainer")
+                    flexibleField("Name <email@example.com>", text: $maintainer)
+                    formLabel("Author")
+                    flexibleField("可选", text: $author)
+                }
+            } else {
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("Package ID")
+                    flexibleField("com.example.tweak", text: $packageID)
+                }
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("Version")
+                    flexibleField("1.0.0", text: $version)
+                }
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("Name")
+                    flexibleField("显示名称", text: $name)
+                }
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("Section")
+                    flexibleField("Tweaks", text: $section)
+                }
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("Maintainer")
+                    flexibleField("Name <email@example.com>", text: $maintainer)
+                }
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("Author")
+                    flexibleField("可选", text: $author)
+                }
+            }
+            GridRow(alignment: .firstTextBaseline) {
+                formLabel("Depends")
+                flexibleField("逗号分隔，可选", text: $depends)
+                    .gridCellColumns(columns == 2 ? 3 : 1)
+            }
+            GridRow(alignment: .top) {
+                formLabel("Description", topAligned: true)
+                BoxedTextEditor(text: $packageDescription, minHeight: 54)
+                    .gridCellColumns(columns == 2 ? 3 : 1)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func layoutGrid(compact: Bool) -> some View {
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 9) {
+            if compact {
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("布局")
+                    Picker("布局", selection: $layout) {
+                        ForEach(DebPackageLayout.allCases, id: \.self) {
+                            Text($0.label).tag($0)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("Architecture")
+                    Picker("Architecture", selection: $architecture) {
+                        ForEach(DebService.supportedArchitectures, id: \.self) { Text($0).tag($0) }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("转换来源")
+                    Picker("转换来源", selection: $sourceLayout) {
+                        Text("自动识别").tag(DebPackageLayout?.none)
+                        ForEach(DebPackageLayout.allCases, id: \.self) {
+                            Text($0.label).tag(Optional($0))
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("目标架构")
+                    Text(architecture).font(.system(.callout, design: .monospaced))
+                }
+            } else {
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("布局")
+                    Picker("布局", selection: $layout) {
+                        ForEach(DebPackageLayout.allCases, id: \.self) {
+                            Text($0.label).tag($0)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    formLabel("Architecture")
+                    Picker("Architecture", selection: $architecture) {
+                        ForEach(DebService.supportedArchitectures, id: \.self) { Text($0).tag($0) }
+                    }
+                    .labelsHidden()
+                }
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("转换来源")
+                    Picker("转换来源", selection: $sourceLayout) {
+                        Text("自动识别").tag(DebPackageLayout?.none)
+                        ForEach(DebPackageLayout.allCases, id: \.self) {
+                            Text($0.label).tag(Optional($0))
+                        }
+                    }
+                    .labelsHidden()
+                    formLabel("目标架构")
+                    Text(architecture).font(.system(.callout, design: .monospaced))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func filterGrid(columns: Int) -> some View {
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 9) {
+            if columns == 2 {
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("Bundles")
+                    flexibleField("com.apple.springboard", text: $filterBundles)
+                    formLabel("Executables")
+                    flexibleField("SpringBoard", text: $filterExecutables)
+                }
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("Classes")
+                    flexibleField("SBIconController", text: $filterClasses)
+                    formLabel("CF Version")
+                    flexibleField("如 1854.0, 3000.0", text: $filterCFVersions)
+                }
+            } else {
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("Bundles")
+                    flexibleField("com.apple.springboard", text: $filterBundles)
+                }
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("Executables")
+                    flexibleField("SpringBoard", text: $filterExecutables)
+                }
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("Classes")
+                    flexibleField("SBIconController", text: $filterClasses)
+                }
+                GridRow(alignment: .firstTextBaseline) {
+                    formLabel("CF Version")
+                    flexibleField("如 1854.0, 3000.0", text: $filterCFVersions)
+                }
+            }
+        }
     }
 
     // MARK: Tweak Filter
@@ -1102,22 +1340,9 @@ private struct DebPackageWizard: View {
                         .help("为缺少同名 plist 的 dylib 自动生成 filter")
                 }
 
-                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 9) {
-                    GridRow(alignment: .firstTextBaseline) {
-                        formLabel("Bundles")
-                        TextField("com.apple.springboard", text: $filterBundles)
-                        formLabel("Executables")
-                        TextField("SpringBoard", text: $filterExecutables)
-                    }
-                    GridRow(alignment: .firstTextBaseline) {
-                        formLabel("Classes")
-                        TextField("SBIconController", text: $filterClasses)
-                        formLabel("CF Version")
-                        TextField("如 1854.0, 3000.0", text: $filterCFVersions)
-                    }
-                }
-                .textFieldStyle(.soft)
-                .disabled(!autoFilter)
+                filterGrid(columns: formColumns)
+                    .textFieldStyle(.soft)
+                    .disabled(!autoFilter)
             }
         }
     }
@@ -1398,6 +1623,25 @@ private struct DebPackageWizard: View {
         plan = nil
     }
 
+    private func pruneDependencySuggestions() {
+        let hadSuggestions = !dependencySuggestions.isEmpty || !confirmedDependencyInstallNames.isEmpty
+        guard hadSuggestions else { return }
+        let previouslyConfirmed = confirmedDependencyInstallNames
+        dependencySuggestions = []
+        confirmedDependencyInstallNames = []
+        let remaining = dylibs
+        guard !remaining.isEmpty else { return }
+        Task {
+            guard let refreshed = try? await Task.detached(priority: .userInitiated, operation: {
+                try DebDependencyAdvisor.suggestions(for: remaining)
+            }).value else { return }
+            guard self.dylibs == remaining else { return }
+            dependencySuggestions = refreshed
+            let validInstallNames = Set(refreshed.map(\.installName))
+            confirmedDependencyInstallNames = previouslyConfirmed.intersection(validInstallNames)
+        }
+    }
+
     private func analyzeDependencySuggestions() {
         let selectedDylibs = dylibs
         busy = true
@@ -1407,6 +1651,10 @@ private struct DebPackageWizard: View {
                 let value = try await Task.detached {
                     try DebDependencyAdvisor.suggestions(for: selectedDylibs)
                 }.value
+                guard self.dylibs == selectedDylibs else {
+                    busy = false
+                    return
+                }
                 dependencySuggestions = value
                 confirmedDependencyInstallNames = []
                 ok = true
@@ -1483,6 +1731,11 @@ private struct DebInspector: View {
     @State private var busy = false
     @State private var ok: Bool?
     @State private var log = ""
+    @State private var formWidth: CGFloat = 600
+
+    private var formColumns: Int {
+        formWidth >= 540 ? 2 : 1
+    }
 
     var body: some View {
         Group {
@@ -1966,6 +2219,14 @@ private struct DebInspector: View {
 }
 
 // MARK: - 列表构件
+
+private struct DebFormWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
+}
 
 /// DEB 页的统一度量：标签列宽、行内缩进与分隔线缩进。
 private enum DebLayout {

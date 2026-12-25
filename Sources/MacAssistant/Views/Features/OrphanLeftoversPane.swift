@@ -94,7 +94,7 @@ final class OrphanLeftoversModel: ObservableObject {
 
     func moveSelectedToTrash() {
         let items = selectedItems
-        guard !items.isEmpty, !cleaning else { return }
+        guard !items.isEmpty, !scanning, !cleaning else { return }
         cleaning = true
         errorMessage = nil
         statusMessage = nil

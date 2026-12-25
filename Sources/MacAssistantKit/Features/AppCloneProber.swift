@@ -65,24 +65,97 @@ public enum AppCloneProber {
         )
     }
 
+    private static let electronBundleIDs: Set<String> = [
+        "com.microsoft.vscode",
+        "com.microsoft.vscodeinsiders",
+        "com.vscodium",
+        "com.tinyspeck.slackmacgap",
+        "com.hnc.discord",
+        "com.hnc.discordptb",
+        "com.hnc.discordcanary",
+        "com.electron.lark",
+        "com.electron.lark.iron",
+        "com.bytedance.lark",
+        "notion.id",
+        "com.notion.id",
+        "com.todesktop.230313mzl4w4u92"
+    ]
+
+    private static let electronSegments: Set<String> = [
+        "electron", "vscode", "vscodeinsiders", "slack", "slackmacgap", "discord", "lark", "notion"
+    ]
+
+    private static let chromiumBundleIDs: Set<String> = [
+        "company.thebrowser.browser",
+        "company.thebrowser.dia",
+        "com.google.chrome",
+        "com.google.chrome.beta",
+        "com.google.chrome.canary",
+        "com.google.chrome.dev",
+        "org.chromium.chromium",
+        "com.microsoft.edgemac",
+        "com.microsoft.edgemac.beta",
+        "com.microsoft.edgemac.canary",
+        "com.microsoft.edgemac.dev",
+        "com.microsoft.edge",
+        "com.brave.browser",
+        "com.brave.browser.beta",
+        "com.brave.browser.nightly",
+        "com.vivaldi.vivaldi",
+        "com.operasoftware.opera"
+    ]
+
+    private static let chromiumSegments: Set<String> = [
+        "chrome", "chromium", "edgemac", "brave", "vivaldi"
+    ]
+
+    private static let firefoxBundleIDs: Set<String> = [
+        "org.mozilla.firefox",
+        "org.mozilla.firefoxdeveloperedition",
+        "org.mozilla.nightly",
+        "org.torproject.torbrowser",
+        "org.mozilla.librewolf",
+        "app.zen-browser.zen"
+    ]
+
+    private static let firefoxSegments: Set<String> = [
+        "firefox", "firefoxdeveloperedition", "torbrowser", "librewolf"
+    ]
+
     public static func detectKind(bundleID: String, frameworks: [String], app: URL) -> AppCloneKind {
-        let id = bundleID.lowercased()
+        let id = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let segments = Set(id.split(separator: ".").map(String.init))
         let names = frameworks.map { $0.lowercased() }
+
         if names.contains(where: { $0.contains("electron") })
-            || ["electron", "vscode", "slack", "discord", "lark", "notion"].contains(where: { id.contains($0) }) {
+            || matchesBundleID(id, exactOrPrefix: electronBundleIDs)
+            || !segments.isDisjoint(with: electronSegments) {
             return .electron
         }
-        if names.contains(where: { $0.contains("chromium") || $0.contains("google chrome") })
-            || ["chrome", "chromium", "microsoft.edge", "arc", "brave"].contains(where: { id.contains($0) }) {
+        if names.contains(where: {
+            $0.contains("chromium")
+                || $0.contains("google chrome")
+                || $0.contains("brave browser")
+                || $0.contains("microsoft edge")
+        })
+            || matchesBundleID(id, exactOrPrefix: chromiumBundleIDs)
+            || !segments.isDisjoint(with: chromiumSegments) {
             return .chromium
         }
-        if names.contains(where: { $0.contains("xul") }) || id.contains("firefox") || id.contains("torbrowser") {
+        if names.contains(where: { $0.contains("xul") })
+            || matchesBundleID(id, exactOrPrefix: firefoxBundleIDs)
+            || !segments.isDisjoint(with: firefoxSegments) {
             return .firefox
         }
         if FileManager.default.fileExists(atPath: app.appendingPathComponent("Contents/Info.plist").path) {
             return .cocoa
         }
         return .generic
+    }
+
+    private static func matchesBundleID(_ id: String, exactOrPrefix candidates: Set<String>) -> Bool {
+        if candidates.contains(id) { return true }
+        return candidates.contains { id.hasPrefix($0 + ".") }
     }
 
     public static func detectFrameworks(in app: URL) -> [String] {

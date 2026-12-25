@@ -30,8 +30,10 @@ final class FinderRightClickController: ObservableObject {
     private var backspaceMonitor = FinderBackspaceNavigator()
     private var hudPresenter = FinderActionHUDPresenter()
     private var isInstalled = false
+    private let sessionAuthToken: String
 
     private init() {
+        self.sessionAuthToken = FinderRightClickService.generateSessionAuthToken()
         self.config = FinderRightClickService.loadConfig()
         self.installedApps = FinderRightClickService.detectInstalledApps(
             customApps: config.customApps,
@@ -58,6 +60,8 @@ final class FinderRightClickController: ObservableObject {
     }
 
     func prepareForTermination() {
+        cutPaths.removeAll()
+        pushConfigToExtension(cutItemCount: 0)
         backspaceMonitor.stop()
         for token in distributedObservers {
             DistributedNotificationCenter.default().removeObserver(token)
@@ -331,10 +335,15 @@ final class FinderRightClickController: ObservableObject {
     }
 
     func pushConfigToExtension() {
+        pushConfigToExtension(cutItemCount: cutPaths.count)
+    }
+
+    private func pushConfigToExtension(cutItemCount: Int) {
         let payload = FinderRightClickService.makePushPayload(
             config: config,
             installedApps: installedApps,
-            cutItemCount: cutPaths.count
+            cutItemCount: cutItemCount,
+            authToken: sessionAuthToken
         )
         guard let encoded = payload.encodeBase64() else { return }
         DistributedNotificationCenter.default().postNotificationName(
@@ -353,7 +362,8 @@ final class FinderRightClickController: ObservableObject {
               url.host?.lowercased() == FinderRightClickIPC.urlActionHost,
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let encoded = components.queryItems?.first(where: { $0.name == "p" })?.value,
-              let request = FinderSyncActionRequest.decodeBase64URL(encoded)
+              let request = FinderSyncActionRequest.decodeBase64URL(encoded),
+              FinderRightClickService.isAuthorizedRequest(request, expectedToken: sessionAuthToken)
         else {
             return false
         }
@@ -383,7 +393,10 @@ final class FinderRightClickController: ObservableObject {
                   let request = FinderSyncActionRequest.decodeBase64URL(encoded)
             else { return }
             Task { @MainActor in
-                self?.handleActionRequest(request)
+                guard let self,
+                      FinderRightClickService.isAuthorizedRequest(request, expectedToken: self.sessionAuthToken)
+                else { return }
+                self.handleActionRequest(request)
             }
         }
 
@@ -414,6 +427,9 @@ final class FinderRightClickController: ObservableObject {
     }
 
     func handleActionRequest(_ request: FinderSyncActionRequest) {
+        guard FinderRightClickService.isAuthorizedRequest(request, expectedToken: sessionAuthToken) else {
+            return
+        }
         switch request.action {
         case "newCustomFilePrompt":
             presentCustomNewFilePrompt(targetPath: request.targetPath)
@@ -441,7 +457,8 @@ final class FinderRightClickController: ObservableObject {
                 action: isCopy ? "copyTo" : "sendTo",
                 targetPath: request.targetPath,
                 itemPaths: request.itemPaths,
-                argument: dest.path
+                argument: dest.path,
+                authToken: sessionAuthToken
             )
             handleActionRequest(forwarded)
             return
@@ -513,12 +530,14 @@ final class FinderRightClickController: ObservableObject {
 
         let currentConfig = config
         let currentCut = cutPaths
+        let currentInstalledApps = installedApps
 
         Task.detached(priority: .userInitiated) {
             let result = FinderRightClickService.execute(
                 request: request,
                 config: currentConfig,
-                cutPaths: currentCut
+                cutPaths: currentCut,
+                installedApps: currentInstalledApps
             )
             await MainActor.run {
                 self.applyExecutionResult(result)
@@ -589,7 +608,8 @@ final class FinderRightClickController: ObservableObject {
             action: "newCustomFile",
             targetPath: dirPath,
             itemPaths: [],
-            argument: entered
+            argument: entered,
+            authToken: sessionAuthToken
         )
         handleActionRequest(createReq)
     }

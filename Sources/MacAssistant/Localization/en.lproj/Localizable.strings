@@ -321,7 +321,6 @@
 "ipaview.resourceDestination" = "Destination path inside the app";
 "ipaview.replaceExisting" = "Replace existing content";
 "ipaview.removeResource" = "Remove resource";
-"ipaview.replaceExisting" = "Replace existing content";
 
 "ipaview.section.targets" = "3. Target Mach-O for each dylib";
 "ipaview.targets.note" = "The default host is the main executable. 3 → 2 → ProtobufLite is an optional choice for a single plugin, not the default. Picking one in the list pins that host. WeChat’s main app and share extension both load the same framework, so you usually do not inject WeChatShareExtensionNew. Watch apps and App Clips are never selected by default.";
@@ -1110,6 +1109,9 @@
 /* RootView */
 "root.appName" = "Mac Assistant";
 "root.tagline" = "Native system & developer toolkit";
+"root.sidebar.show" = "Show Sidebar";
+"root.sidebar.hide" = "Hide Sidebar";
+"root.sidebar.toggle" = "Toggle Sidebar";
 "root.accessibility.selected" = "Selected";
 "root.section.system" = "System Tools";
 "root.section.apps" = "App Management";
@@ -1200,6 +1202,10 @@
 "about.automaticUpdateCheck.hint" = "When on, checks at most once a day";
 "about.updatePrivacy" = "Only queries GitHub for the version number; nothing is uploaded, and nothing is downloaded or installed automatically.";
 "about.revealDownload" = "Show in Finder";
+"update.alert.title" = "New Version Available";
+"update.alert.download" = "Download Update";
+"update.alert.skip" = "Skip This Version";
+"update.alert.later" = "Remind Me Later";
 "about.buildKind.notarized" = "Notarized release (Developer ID)";
 "about.buildKind.development" = "Development build (ad-hoc, not notarized)";
 "about.buildKind.development.hint" = "This is an ad-hoc build that Apple has not notarized, so macOS may block it on first launch. If that happens, open System Settings → Privacy & Security and click “Open Anyway” next to the prompt.";
@@ -2516,3 +2522,18 @@
 "rightclick.qr.saveTitle" = "Save QR Code";
 "rightclick.qr.title" = "QR Code";
 "rightclick.qr.tooLong" = "This text is too long to encode as a QR code.";
+
+/* Persistent Battery Service & AI Quota Local Vault */
+"battery.authPrompt.title" = "Battery Charge Limit Needs Authorization";
+"battery.authPrompt.message" = "Charge limit (%d%%) is enabled. Authorize once to install the background battery service so restarts, reboots, and routine updates won't prompt for your password again.";
+"battery.authPrompt.authorize" = "Authorize Now";
+"battery.authPrompt.later" = "Later";
+"battery.authPrompt.disable" = "Turn Off Limit";
+"battery.auth.banner.activeLimit" = "Charge limit (%d%%) is enabled, but the background battery service is not authorized yet. Authorize once to skip future password prompts across restarts and routine updates.";
+"battery.daemon.active" = "Background Service Active · No Re-Auth";
+"battery.daemon.uninstall" = "Uninstall Service";
+"battery.daemon.uninstall.title" = "Uninstall Background Battery Service?";
+"battery.daemon.uninstall.message" = "This removes the persistent background helper and restores normal charging. You will be asked for your administrator password the next time you enable a charge limit.";
+"aiquota.vault.title" = "Encrypted Local Credential Cache";
+"aiquota.vault.detail" = "Quota credentials authorized once are cached in an encrypted user-only (0600) local vault so restarts and app updates won't ask for your Keychain password again.";
+"aiquota.vault.clear" = "Clear Cache";

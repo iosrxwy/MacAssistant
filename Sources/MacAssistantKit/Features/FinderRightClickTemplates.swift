@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// 负责右键「新建文件」的内置模板、有效 OOXML（docx/xlsx/pptx）纯 Swift 生成器与自定义模板管理。
@@ -112,6 +113,12 @@ public enum FinderRightClickTemplates {
         return result
     }
 
+    /// 使用 `lstat` 判断路径是否存在（含失效符号链接），避免将其误判为不存在而被覆盖或跳过。
+    internal static func entryExists(atPath path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0
+    }
+
     /// 自动避开重名，生成 `未命名.ext`、`未命名 2.ext`、`未命名 3.ext`…
     public static func nextAvailableURL(
         in directory: URL,
@@ -132,7 +139,7 @@ public enum FinderRightClickTemplates {
 
         for idx in 1...9999 {
             let candidate = makeURL(index: idx)
-            if !fileManager.fileExists(atPath: candidate.path) {
+            if !entryExists(atPath: candidate.path) && !fileManager.fileExists(atPath: candidate.path) {
                 return candidate
             }
         }
@@ -185,9 +192,20 @@ public enum FinderRightClickTemplates {
         fileManager: FileManager = .default
     ) throws -> URL {
         let sanitized = rawFilename
+            .replacingOccurrences(of: "\0", with: "")
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if sanitized == "." || sanitized == ".." {
+            throw CocoaError(
+                .fileWriteInvalidFileName,
+                userInfo: [NSLocalizedDescriptionKey: L("rightclick.exec.invalidPath")]
+            )
+        }
         let finalName = sanitized.isEmpty ? "\(L("rightclick.newfile.untitled")).txt" : sanitized
 
         let tempURL = URL(fileURLWithPath: finalName)

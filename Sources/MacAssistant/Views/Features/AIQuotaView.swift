@@ -369,6 +369,24 @@ struct AIQuotaView: View {
                 toggle(L("aiquota.dockDetail"), L("aiquota.dockDetail.detail"), $quota.dockDetailEnabled)
                 Divider().opacity(0.4)
                 toggle(L("aiquota.dockAlways"), L("aiquota.dockAlways.detail"), $quota.dockAlwaysEnabled)
+                if quota.hasCachedCredentials {
+                    Divider().opacity(0.4)
+                    HStack(alignment: .center, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L("aiquota.vault.title"))
+                            Text(L("aiquota.vault.detail"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Button(L("aiquota.vault.clear")) {
+                            quota.clearCachedCredentials()
+                        }
+                        .softActionButtonStyle(.secondary)
+                        .controlSize(.small)
+                    }
+                }
             }
         }
     }

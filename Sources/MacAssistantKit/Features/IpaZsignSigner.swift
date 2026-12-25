@@ -32,7 +32,7 @@ public enum IpaZsignSigner {
         preferring bundleID: String? = nil,
         extraProfiles: [URL] = []
     ) -> URL? {
-        if let bundleID, let url = profilesByBundleID[bundleID] { return url }
+        if let bundleID = trimmed(bundleID), let url = profilesByBundleID[bundleID] { return url }
         if let url = profilesByBundleID.values.first { return url }
         return extraProfiles.first
     }

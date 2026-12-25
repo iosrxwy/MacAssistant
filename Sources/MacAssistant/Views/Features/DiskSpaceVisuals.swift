@@ -178,15 +178,15 @@ enum SquarifiedTreemapLayout {
                     rect = CGRect(
                         x: remaining.minX,
                         y: remaining.minY + offset,
-                        width: min(thickness, remaining.width),
-                        height: min(length, remaining.height - offset)
+                        width: max(0, min(thickness, remaining.width)),
+                        height: max(0, min(length, remaining.height - offset))
                     )
                 } else {
                     rect = CGRect(
                         x: remaining.minX + offset,
                         y: remaining.minY,
-                        width: min(length, remaining.width - offset),
-                        height: min(thickness, remaining.height)
+                        width: max(0, min(length, remaining.width - offset)),
+                        height: max(0, min(thickness, remaining.height))
                     )
                 }
                 offset += length
@@ -254,7 +254,14 @@ struct DiskTreemapView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             GeometryReader { geo in
-                let placed = layoutLevel1(in: CGRect(origin: .zero, size: geo.size))
+                let outerPadding: CGFloat = 3
+                let layoutBounds = CGRect(
+                    x: 0,
+                    y: 0,
+                    width: max(0, geo.size.width - outerPadding * 2),
+                    height: max(0, geo.size.height - outerPadding * 2)
+                )
+                let placed = layoutLevel1(in: layoutBounds)
                 ZStack(alignment: .topLeading) {
                     // 拼盘底托
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -273,7 +280,7 @@ struct DiskTreemapView: View {
                             .offset(x: item.rect.minX + gap / 2, y: item.rect.minY + gap / 2)
                     }
                 }
-                .padding(3)
+                .padding(outerPadding)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .id(currentNode.id)
@@ -281,6 +288,9 @@ struct DiskTreemapView: View {
 
             // 底部实时预览条（含路径层级 + 大小 + 快捷动作）
             inspectorFooterBar
+        }
+        .onChange(of: currentNode.id) { _ in
+            hoveredBlock = nil
         }
     }
 
@@ -940,6 +950,9 @@ struct DiskBubbleMapView: View {
                 glassFill: AnyShapeStyle(Color.primary.opacity(0.05))
             )
         }
+        .onChange(of: currentNode.id) { _ in
+            localHoveredBubble = nil
+        }
     }
 
     private var activeBubble: DiskBubbleItem? {
@@ -1457,7 +1470,7 @@ struct DiskSunburstView: View {
                     .allowsHitTesting(false)
                 }
 
-                centerHub(diameter: innerR * 1.88)
+                centerHub(diameter: Self.centerHubDiameter(for: innerR))
                     .position(center)
                     .allowsHitTesting(false)
             }
@@ -1465,6 +1478,14 @@ struct DiskSunburstView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .id(currentNode.id)
         .transition(.opacity.combined(with: .scale(scale: 0.96)))
+        .onChange(of: currentNode.id) { _ in
+            localHoveredSlice = nil
+            isHoveringCenter = false
+        }
+    }
+
+    private static func centerHubDiameter(for innerR: CGFloat) -> CGFloat {
+        max(108, min(176, innerR * 1.88))
     }
 
     @ViewBuilder
@@ -1681,14 +1702,15 @@ struct DiskSunburstView: View {
         let dx = pt.x - center.x
         let dy = pt.y - center.y
         let r = hypot(dx, dy)
-        if r < innerR { return (true, nil) }
+        let centerRadius = max(innerR, Self.centerHubDiameter(for: innerR) / 2)
+        if r < centerRadius { return (true, nil) }
         var deg = atan2(dy, dx) * 180.0 / .pi + 90.0
         if deg < 0 { deg += 360.0 }
 
-        if r <= midR + 6 {
+        if r < midR + 4 {
             return (false, built.inner.first { deg >= $0.startAngle && deg <= $0.endAngle })
         }
-        if r <= outerR + 6 {
+        if r <= outerR + 5 {
             return (false, built.outer.first { deg >= $0.startAngle && deg <= $0.endAngle })
         }
         return (false, nil)
