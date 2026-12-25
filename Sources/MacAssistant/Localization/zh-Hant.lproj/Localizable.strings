@@ -2381,6 +2381,9 @@
 "rightclick.actions.title" = "右鍵功能清單";
 "rightclick.actions.subtitle" = "依需求開關、排序，並可逐項自由選擇「平鋪」或「收納至 Mac小助手子選單」";
 "rightclick.actions.pinHint" = "點擊切換該項在一級右鍵平鋪，或收納至 Mac小助手子選單";
+"rightclick.actions.iconShow" = "顯示此項選單圖示";
+"rightclick.actions.iconHide" = "隱藏此項選單圖示";
+"rightclick.actions.iconDisabledByGlobal" = "已全域關閉選單圖示，請先開啟上方「選單項目顯示圖示」";
 "rightclick.actions.topLevel" = "平鋪";
 "rightclick.actions.inSubmenu" = "收納";
 "rightclick.templates.title" = "新建檔案範本庫";

@@ -417,9 +417,12 @@ enum DesktopIconPresetLayout {
 }
 
 private enum DesktopIconPresetRenderer {
+    private static let nativeFolderBoundsLock = NSLock()
+    private static var cachedNativeFolderNormalizedBounds: CGRect?
+
     static func render(_ preset: DesktopIconPreset, pixelSize: Int) -> NSImage {
         if let directory = artworkDirectory(for: preset.group),
-           let artwork = renderArtwork(named: preset.key, directory: directory, pixelSize: pixelSize) {
+           let artwork = renderArtwork(named: preset.key, directory: directory, group: preset.group, pixelSize: pixelSize) {
             return artwork
         }
         let folder = rasterizeFolder(pixelSize: pixelSize)
@@ -444,13 +447,116 @@ private enum DesktopIconPresetRenderer {
         }
     }
 
-    private static func renderArtwork(named name: String, directory: String, pixelSize: Int) -> NSImage? {
+    private static func renderArtwork(
+        named name: String,
+        directory: String,
+        group: DesktopIconPresetGroup,
+        pixelSize: Int
+    ) -> NSImage? {
         let url = Bundle.module.url(forResource: name, withExtension: "png", subdirectory: directory)
             ?? Bundle.module.url(forResource: name, withExtension: "png")
         guard let url, let source = NSImage(contentsOf: url), source.isValid else { return nil }
         let canvas = makeCanvas(pixelSize: pixelSize)
-        draw(source, in: canvas, pixelSize: pixelSize)
+        let drawRect = normalizedArtworkDrawRect(for: source, group: group, pixelSize: pixelSize)
+        draw(source, in: canvas, destRect: drawRect, pixelSize: pixelSize)
         return image(from: canvas, pixelSize: pixelSize)
+    }
+
+    /// 测量素材实心外接框并按系统原生图标尺寸对齐，避免内置透明留白让桌面图标比原生文件夹小一圈。
+    private static func normalizedArtworkDrawRect(
+        for source: NSImage,
+        group: DesktopIconPresetGroup,
+        pixelSize: Int
+    ) -> NSRect {
+        let canvasSize = CGFloat(pixelSize)
+        let fallback = NSRect(x: 0, y: 0, width: canvasSize, height: canvasSize)
+
+        let sourceSize = DesktopIconService.pixelSize(of: source)
+        let probeSize = max(64, min(Int(max(sourceSize.width, sourceSize.height)), 512))
+        let probeRep = makeCanvas(pixelSize: probeSize)
+        draw(source, in: probeRep, pixelSize: probeSize)
+        guard let artNorm = normalizedOpaqueBounds(in: probeRep, alphaThreshold: 12),
+              artNorm.width > 0.05,
+              artNorm.height > 0.05
+        else {
+            return fallback
+        }
+
+        let targetNorm: CGRect
+        switch group {
+        case .ai, .costume:
+            targetNorm = nativeFolderNormalizedBounds()
+        case .cute:
+            // 原生 macOS 应用/物体图标视觉占比约 84%~88%，居中留出柔和阴影余量
+            targetNorm = CGRect(x: 0.07, y: 0.07, width: 0.86, height: 0.86)
+        case .color, .type, .software:
+            return fallback
+        }
+
+        let scale = min(targetNorm.width / artNorm.width, targetNorm.height / artNorm.height)
+        let fittedW = artNorm.width * scale
+        let fittedH = artNorm.height * scale
+        let fittedMinX = targetNorm.midX - fittedW / 2
+        let fittedMinY = targetNorm.midY - fittedH / 2
+
+        let fullMinX = fittedMinX - artNorm.minX * scale
+        let fullMinY = fittedMinY - artNorm.minY * scale
+        return NSRect(
+            x: fullMinX * canvasSize,
+            y: fullMinY * canvasSize,
+            width: scale * canvasSize,
+            height: scale * canvasSize
+        )
+    }
+
+    private static func nativeFolderNormalizedBounds() -> CGRect {
+        nativeFolderBoundsLock.lock()
+        if let cached = cachedNativeFolderNormalizedBounds {
+            nativeFolderBoundsLock.unlock()
+            return cached
+        }
+        nativeFolderBoundsLock.unlock()
+
+        let probe = rasterizeFolder(pixelSize: 256)
+        let measured = normalizedOpaqueBounds(in: probe, alphaThreshold: 16)
+            ?? CGRect(x: 0.03, y: 0.11, width: 0.94, height: 0.76)
+
+        nativeFolderBoundsLock.lock()
+        cachedNativeFolderNormalizedBounds = measured
+        nativeFolderBoundsLock.unlock()
+        return measured
+    }
+
+    /// 返回 AppKit 左下角坐标系下归一化（[0, 1]）的非透明像素外接框。
+    private static func normalizedOpaqueBounds(in bitmap: NSBitmapImageRep, alphaThreshold: UInt8) -> CGRect? {
+        guard let data = bitmap.bitmapData else { return nil }
+        let width = bitmap.pixelsWide
+        let height = bitmap.pixelsHigh
+        guard width > 0, height > 0 else { return nil }
+        let samples = max(bitmap.samplesPerPixel, 1)
+        let rowBytes = bitmap.bytesPerRow
+        let alphaIndex = samples - 1
+        var minX = width
+        var minY = height
+        var maxX = -1
+        var maxY = -1
+        for y in 0..<height {
+            let row = data.advanced(by: y * rowBytes)
+            for x in 0..<width {
+                if row[x * samples + alphaIndex] > alphaThreshold {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+        guard maxX >= minX, maxY >= minY else { return nil }
+        let normMinX = CGFloat(minX) / CGFloat(width)
+        let normWidth = CGFloat(maxX - minX + 1) / CGFloat(width)
+        let normMinY = CGFloat(height - 1 - maxY) / CGFloat(height)
+        let normHeight = CGFloat(maxY - minY + 1) / CGFloat(height)
+        return CGRect(x: normMinX, y: normMinY, width: normWidth, height: normHeight)
     }
 
     private static func rasterizeFolder(pixelSize: Int) -> NSBitmapImageRep {
@@ -548,6 +654,15 @@ private enum DesktopIconPresetRenderer {
     }
 
     private static func draw(_ image: NSImage, in representation: NSBitmapImageRep, pixelSize: Int) {
+        draw(image, in: representation, destRect: NSRect(x: 0, y: 0, width: pixelSize, height: pixelSize), pixelSize: pixelSize)
+    }
+
+    private static func draw(
+        _ image: NSImage,
+        in representation: NSBitmapImageRep,
+        destRect: NSRect,
+        pixelSize: Int
+    ) {
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         guard let context = NSGraphicsContext(bitmapImageRep: representation) else { return }
@@ -556,7 +671,7 @@ private enum DesktopIconPresetRenderer {
         NSColor.clear.setFill()
         NSRect(x: 0, y: 0, width: pixelSize, height: pixelSize).fill()
         image.draw(
-            in: NSRect(x: 0, y: 0, width: pixelSize, height: pixelSize),
+            in: destRect,
             from: .zero,
             operation: .sourceOver,
             fraction: 1

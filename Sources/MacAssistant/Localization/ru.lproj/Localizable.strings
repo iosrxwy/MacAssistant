@@ -2381,6 +2381,9 @@
 "rightclick.actions.title" = "Пункты контекстного меню";
 "rightclick.actions.subtitle" = "Включайте, меняйте порядок и выбирайте для каждого пункта: прямо в меню или в подменю Mac Assistant";
 "rightclick.actions.pinHint" = "Переключить: верхний уровень или подменю Mac Assistant";
+"rightclick.actions.iconShow" = "Показать значок этого пункта";
+"rightclick.actions.iconHide" = "Скрыть значок этого пункта";
+"rightclick.actions.iconDisabledByGlobal" = "Значки меню отключены глобально выше";
 "rightclick.actions.topLevel" = "Прямо";
 "rightclick.actions.inSubmenu" = "В меню";
 "rightclick.templates.title" = "Шаблоны новых файлов";

@@ -2382,6 +2382,9 @@
 "rightclick.actions.title" = "Right-Click Actions";
 "rightclick.actions.subtitle" = "Toggle, reorder, and choose per-item placement between Flat Top-Level or tucked into Mac Assistant";
 "rightclick.actions.pinHint" = "Switch between flat top-level menu or tucked inside Mac Assistant submenu";
+"rightclick.actions.iconShow" = "Show icon for this menu item";
+"rightclick.actions.iconHide" = "Hide icon for this menu item";
+"rightclick.actions.iconDisabledByGlobal" = "Menu icons are turned off globally above";
 "rightclick.actions.topLevel" = "Flat";
 "rightclick.actions.inSubmenu" = "Submenu";
 "rightclick.templates.title" = "New File Templates";

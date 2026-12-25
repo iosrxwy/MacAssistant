@@ -482,13 +482,17 @@ public enum AppCloneService {
         stripLocalizedNames: Bool
     ) throws {
         try SigningService.rewriteBundleIDGraph(in: app, rootBundleID: bundleID)
-        let values: [String: Any] = [
-            "CFBundleDisplayName": displayName,
-            "CFBundleName": displayName,
-            "CFBundleIdentifier": bundleID,
-        ]
         try updateRootInfoPlist(in: app) { plist in
-            values.forEach { plist[$0.key] = $0.value }
+            let originalBundleName = (plist["CFBundleName"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let preserveBundleName = !originalBundleName.isEmpty
+                && hasNamedHelperBundles(in: app, bundleName: originalBundleName)
+
+            plist["CFBundleDisplayName"] = displayName
+            if !preserveBundleName {
+                plist["CFBundleName"] = displayName
+            }
+            plist["CFBundleIdentifier"] = bundleID
             plist["LSHasLocalizedDisplayName"] = nil
             plist["TeamIdentifier"] = nil
             if stripURLSchemes {
@@ -497,6 +501,23 @@ public enum AppCloneService {
         }
         if stripLocalizedNames {
             AppCloneBundlePreparer.stripLocalizedDisplayNames(in: app)
+        }
+    }
+
+    /// Electron / Chromium 通过 `CFBundleName` 拼接 `Contents/Frameworks/<CFBundleName> Helper*.app`
+    /// 查找渲染/GPU 辅助进程；若改写 `CFBundleName` 会导致找不到 Helper 而打开即崩溃。
+    static func hasNamedHelperBundles(in app: URL, bundleName: String) -> Bool {
+        let frameworks = app.appendingPathComponent("Contents/Frameworks", isDirectory: true)
+        guard FileSystemHelper.isDirectory(frameworks) else { return false }
+        let items = (try? FileManager.default.contentsOfDirectory(
+            at: frameworks,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        let prefix = "\(bundleName) Helper"
+        return items.contains { item in
+            item.pathExtension.lowercased() == "app"
+                && item.deletingPathExtension().lastPathComponent.hasPrefix(prefix)
         }
     }
 
@@ -640,11 +661,17 @@ public enum AppCloneService {
         defer { try? FileManager.default.removeItem(at: entWorkDir) }
         do {
             let entitlementsFile: URL?
-            if stripSandbox, let original = try? SigningService.signedEntitlements(at: source) {
+            if let original = try? SigningService.signedEntitlements(at: source) {
+                // 无论原包是否带沙盒，ad-hoc 重签都需要剥离沙盒/Team/App Group 等受限键，
+                // 同时保留 allow-jit / disable-library-validation 等 Electron/运行时必要权限。
                 let filtered = filteredEntitlements(original)
-                let file = entWorkDir.appendingPathComponent("entitlements.plist")
-                try writePlist(filtered, to: file)
-                entitlementsFile = file
+                if !filtered.isEmpty {
+                    let file = entWorkDir.appendingPathComponent("entitlements.plist")
+                    try writePlist(filtered, to: file)
+                    entitlementsFile = file
+                } else {
+                    entitlementsFile = nil
+                }
             } else {
                 entitlementsFile = nil
             }
@@ -704,11 +731,16 @@ public enum AppCloneService {
     }
 
     /// `signingOrder` 只收集 bundle / dylib。硬分身会把原二进制改名为 `Foo.bin`，
-    /// 必须单独签，否则 `--strict` 会报 Info.plist 与子组件签名不一致。
+    /// 同时 Electron 应用还可能包含 `.bundle` / `.so` / `.node` 插件，必须一并重签。
     private static func cloneSigningOrder(_ app: URL) -> [URL] {
         var order = SigningService.signingOrder(app: app)
-        let extras = additionalMacOSExecutables(in: app).filter { candidate in
-            !order.contains { $0.standardizedFileURL.path == candidate.standardizedFileURL.path }
+        var seen = Set(order.map { $0.standardizedFileURL.path })
+        let nestedExtras = FileSystemHelper.allFiles(in: app) { url in
+            let ext = url.pathExtension.lowercased()
+            return ext == "bundle" || ext == "so" || ext == "node"
+        }.sorted { $0.pathComponents.count > $1.pathComponents.count }
+        let extras = (nestedExtras + additionalMacOSExecutables(in: app)).filter { candidate in
+            seen.insert(candidate.standardizedFileURL.path).inserted
         }
         if let appIndex = order.lastIndex(of: app) {
             order.insert(contentsOf: extras, at: appIndex)

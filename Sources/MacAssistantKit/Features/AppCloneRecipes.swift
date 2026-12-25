@@ -60,6 +60,18 @@ public enum AppCloneRecipes {
                 "ANTIGRAVITY_HOME": "{{CLONE_DATA_DIR}}/Gemini"
             ]
         ),
+        electron(
+            "com.tencent.workbuddy.mac",
+            "WorkBuddy",
+            stripURLSchemes: true,
+            arguments: ["--user-data-dir={{CLONE_DATA_DIR}}/UserData"]
+        ),
+        electron(
+            "com.workbuddy.workbuddy-ai",
+            "WorkBuddy AI",
+            stripURLSchemes: true,
+            arguments: ["--user-data-dir={{CLONE_DATA_DIR}}/UserData"]
+        ),
         AppCloneRecipe(
             bundleID: "com.google.Chrome",
             appName: "Chrome",

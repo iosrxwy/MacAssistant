@@ -45,6 +45,7 @@ private struct PushFolderIcon: Codable {
 private struct PushPayload: Codable {
     let enabled: Bool
     let layoutMode: String
+    let monitorScope: String
     let showIcons: Bool
     let expandFileTools: Bool
     let showParentName: Bool
@@ -52,6 +53,7 @@ private struct PushPayload: Codable {
     let enabledActions: [String]
     let topLevelActions: [String]
     let actionOrder: [String]
+    let hiddenIconActions: [String]
     let templates: [PushTemplate]
     let terminals: [PushApp]
     let editors: [PushApp]
@@ -74,6 +76,7 @@ private struct PushPayload: Codable {
     init(
         enabled: Bool,
         layoutMode: String,
+        monitorScope: String = "allVolumes",
         showIcons: Bool,
         expandFileTools: Bool,
         showParentName: Bool,
@@ -81,6 +84,7 @@ private struct PushPayload: Codable {
         enabledActions: [String],
         topLevelActions: [String],
         actionOrder: [String],
+        hiddenIconActions: [String] = [],
         templates: [PushTemplate],
         terminals: [PushApp],
         editors: [PushApp],
@@ -92,6 +96,7 @@ private struct PushPayload: Codable {
     ) {
         self.enabled = enabled
         self.layoutMode = layoutMode
+        self.monitorScope = monitorScope
         self.showIcons = showIcons
         self.expandFileTools = expandFileTools
         self.showParentName = showParentName
@@ -99,6 +104,7 @@ private struct PushPayload: Codable {
         self.enabledActions = enabledActions
         self.topLevelActions = topLevelActions
         self.actionOrder = actionOrder
+        self.hiddenIconActions = hiddenIconActions
         self.templates = templates
         self.terminals = terminals
         self.editors = editors
@@ -110,8 +116,8 @@ private struct PushPayload: Codable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case enabled, layoutMode, showIcons, expandFileTools, showParentName
-        case monitoredPaths, enabledActions, topLevelActions, actionOrder
+        case enabled, layoutMode, monitorScope, showIcons, expandFileTools, showParentName
+        case monitoredPaths, enabledActions, topLevelActions, actionOrder, hiddenIconActions
         case templates, terminals, editors, disassemblers, pinnedFolders, quickFolderIcons
         case cutItemCount, strings
     }
@@ -120,6 +126,7 @@ private struct PushPayload: Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         self.layoutMode = try c.decodeIfPresent(String.self, forKey: .layoutMode) ?? "hybrid"
+        self.monitorScope = try c.decodeIfPresent(String.self, forKey: .monitorScope) ?? "allVolumes"
         self.showIcons = try c.decodeIfPresent(Bool.self, forKey: .showIcons) ?? true
         self.expandFileTools = try c.decodeIfPresent(Bool.self, forKey: .expandFileTools) ?? true
         self.showParentName = try c.decodeIfPresent(Bool.self, forKey: .showParentName) ?? true
@@ -131,6 +138,7 @@ private struct PushPayload: Codable {
             "sendTo", "copyTo", "archiveTools", "folderIcon", "copyPath", "cutPaste"
         ]
         self.actionOrder = try c.decodeIfPresent([String].self, forKey: .actionOrder) ?? Self.defaultActionOrder
+        self.hiddenIconActions = try c.decodeIfPresent([String].self, forKey: .hiddenIconActions) ?? []
         self.templates = try c.decodeIfPresent([PushTemplate].self, forKey: .templates) ?? []
         self.terminals = try c.decodeIfPresent([PushApp].self, forKey: .terminals) ?? []
         self.editors = try c.decodeIfPresent([PushApp].self, forKey: .editors) ?? []
@@ -917,6 +925,7 @@ final class MacAssistantFinderSync: FIFinderSync {
     private var payload: PushPayload
     private let stateLock = NSLock()
     private var observers: [NSObjectProtocol] = []
+    private var dynamicMountedVolumes: Set<URL> = []
     /// Finder 通过 XPC 序列化 NSMenu 时会剥离 `representedObject`，只保留整数 `tag`。
     /// 用递增 tag 映射到内存动作表，彻底避免点击无响应。
     private var nextActionTag: Int = 1000
@@ -1124,6 +1133,7 @@ final class MacAssistantFinderSync: FIFinderSync {
         if enabledSet.contains("goParent"),
            let dirPath = currentDirPath,
            let parent = parentFolder(of: dirPath) {
+            let showIcon = showsIcon(for: "goParent", in: cfg)
             let parentName = parent.path == "/" ? "/" : parent.lastPathComponent
             let title: String
             if cfg.showParentName {
@@ -1133,7 +1143,7 @@ final class MacAssistantFinderSync: FIFinderSync {
             }
             let item = makeActionItem(
                 title: title,
-                image: cfg.showIcons ? MenuIconFactory.goParentIcon() : nil,
+                image: showIcon ? MenuIconFactory.goParentIcon() : nil,
                 request: ActionRequest(action: "goParent", targetPath: dirPath, itemPaths: [], argument: parent.path)
             )
             entriesByID["goParent"] = BuiltMenuEntry(id: "goParent", item: item)
@@ -1144,14 +1154,15 @@ final class MacAssistantFinderSync: FIFinderSync {
            menuKind != .contextualMenuForSidebar,
            let dirPath = currentDirPath,
            !cfg.templates.isEmpty {
+            let showIcon = showsIcon(for: "newFile", in: cfg)
             let newFileItem = NSMenuItem(title: text("newFile", in: cfg), action: nil, keyEquivalent: "")
-            if cfg.showIcons { newFileItem.image = MenuIconFactory.newFileParentIcon() }
+            if showIcon { newFileItem.image = MenuIconFactory.newFileParentIcon() }
             let sub = NSMenu(title: newFileItem.title)
 
             // 顶部：自定义创建新文件
             let customPromptRow = makeActionItem(
                 title: text("newCustomFile", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.customNewFileIcon() : nil,
+                image: showIcon ? MenuIconFactory.customNewFileIcon() : nil,
                 request: ActionRequest(action: "newCustomFilePrompt", targetPath: dirPath, itemPaths: [], argument: nil)
             )
             sub.addItem(customPromptRow)
@@ -1159,7 +1170,7 @@ final class MacAssistantFinderSync: FIFinderSync {
             for tpl in cfg.templates {
                 let row = makeActionItem(
                     title: displayTemplateLabel(tpl),
-                    image: cfg.showIcons ? MenuIconFactory.fileTemplateIcon(ext: tpl.ext) : nil,
+                    image: showIcon ? MenuIconFactory.fileTemplateIcon(ext: tpl.ext) : nil,
                     request: ActionRequest(action: "newFile", targetPath: dirPath, itemPaths: [], argument: tpl.id)
                 )
                 sub.addItem(row)
@@ -1171,16 +1182,17 @@ final class MacAssistantFinderSync: FIFinderSync {
         // 3. 上级目录导航（多级面包屑直达，带真实系统文件夹图标）
         if enabledSet.contains("ancestorBreadcrumbs"),
            let dirPath = currentDirPath {
+            let showIcon = showsIcon(for: "ancestorBreadcrumbs", in: cfg)
             let ancestors = ancestorFolders(of: dirPath)
             if ancestors.count > 1 {
                 let menuItem = NSMenuItem(title: text("ancestors", in: cfg), action: nil, keyEquivalent: "")
-                if cfg.showIcons { menuItem.image = MenuIconFactory.ancestorsIcon() }
+                if showIcon { menuItem.image = MenuIconFactory.ancestorsIcon() }
                 let sub = NSMenu(title: menuItem.title)
                 for (idx, ancestor) in ancestors.enumerated() {
                     let prefix = idx == 0 ? "↑ " : "↑\(idx + 1) "
                     let row = makeActionItem(
                         title: "\(prefix)\(ancestor.name)",
-                        image: cfg.showIcons ? MenuIconFactory.realFolderIcon(atPath: ancestor.path) : nil,
+                        image: showIcon ? MenuIconFactory.realFolderIcon(atPath: ancestor.path) : nil,
                         request: ActionRequest(action: "goFolder", targetPath: dirPath, itemPaths: [], argument: ancestor.path)
                     )
                     row.toolTip = ancestor.path
@@ -1193,13 +1205,14 @@ final class MacAssistantFinderSync: FIFinderSync {
 
         // 4. 常用目录直达（带真实系统文件夹图标 + 一键添加到常用目录）
         if enabledSet.contains("pinnedFolders") {
+            let showIcon = showsIcon(for: "pinnedFolders", in: cfg)
             let root = NSMenuItem(title: text("pinnedFolders", in: cfg), action: nil, keyEquivalent: "")
-            if cfg.showIcons { root.image = MenuIconFactory.pinnedFoldersIcon() }
+            if showIcon { root.image = MenuIconFactory.pinnedFoldersIcon() }
             let sub = NSMenu(title: root.title)
             for pin in cfg.pinnedFolders {
                 let row = makeActionItem(
                     title: pin.name,
-                    image: cfg.showIcons ? MenuIconFactory.realFolderIcon(atPath: pin.path) : nil,
+                    image: showIcon ? MenuIconFactory.realFolderIcon(atPath: pin.path) : nil,
                     request: ActionRequest(action: "goFolder", targetPath: "__pinned__", itemPaths: [], argument: pin.path)
                 )
                 row.toolTip = pin.path
@@ -1208,7 +1221,7 @@ final class MacAssistantFinderSync: FIFinderSync {
             if let dirPath = currentDirPath, !cfg.pinnedFolders.contains(where: { $0.path == dirPath }) {
                 let addRow = makeActionItem(
                     title: text("addToPinned", in: cfg),
-                    image: cfg.showIcons ? MenuIconFactory.addToPinnedIcon() : nil,
+                    image: showIcon ? MenuIconFactory.addToPinnedIcon() : nil,
                     request: ActionRequest(action: "pinCurrentFolder", targetPath: dirPath, itemPaths: [], argument: nil)
                 )
                 sub.addItem(addRow)
@@ -1223,24 +1236,25 @@ final class MacAssistantFinderSync: FIFinderSync {
         if enabledSet.contains("openTerminal"),
            let dirPath = currentDirPath,
            !cfg.terminals.isEmpty {
+            let showIcon = showsIcon(for: "openTerminal", in: cfg)
             if cfg.terminals.count == 1, let term = cfg.terminals.first {
                 let title = String(format: text("openTerminalIn", in: cfg), term.name)
                 let item = makeActionItem(
                     title: title,
-                    image: cfg.showIcons ? MenuIconFactory.realAppIcon(atPath: term.path, fallbackSymbol: "terminal") : nil,
+                    image: showIcon ? MenuIconFactory.realAppIcon(atPath: term.path, fallbackSymbol: "terminal") : nil,
                     request: ActionRequest(action: "openTerminal", targetPath: dirPath, itemPaths: itemPaths, argument: term.path)
                 )
                 entriesByID["openTerminal"] = BuiltMenuEntry(id: "openTerminal", item: item)
             } else {
                 let root = NSMenuItem(title: text("openTerminal", in: cfg), action: nil, keyEquivalent: "")
-                if cfg.showIcons, let first = cfg.terminals.first {
+                if showIcon, let first = cfg.terminals.first {
                     root.image = MenuIconFactory.realAppIcon(atPath: first.path, fallbackSymbol: "terminal")
                 }
                 let sub = NSMenu(title: root.title)
                 for term in cfg.terminals {
                     let row = makeActionItem(
                         title: term.name,
-                        image: cfg.showIcons ? MenuIconFactory.realAppIcon(atPath: term.path, fallbackSymbol: "terminal") : nil,
+                        image: showIcon ? MenuIconFactory.realAppIcon(atPath: term.path, fallbackSymbol: "terminal") : nil,
                         request: ActionRequest(action: "openTerminal", targetPath: dirPath, itemPaths: itemPaths, argument: term.path)
                     )
                     sub.addItem(row)
@@ -1254,24 +1268,25 @@ final class MacAssistantFinderSync: FIFinderSync {
         if enabledSet.contains("openEditor"),
            !cfg.editors.isEmpty,
            (currentDirPath != nil || hasItems) {
+            let showIcon = showsIcon(for: "openEditor", in: cfg)
             if cfg.editors.count == 1, let editor = cfg.editors.first {
                 let title = String(format: text("openEditorIn", in: cfg), editor.name)
                 let item = makeActionItem(
                     title: title,
-                    image: cfg.showIcons ? MenuIconFactory.realAppIcon(atPath: editor.path, fallbackSymbol: "chevron.left.forwardslash.chevron.right") : nil,
+                    image: showIcon ? MenuIconFactory.realAppIcon(atPath: editor.path, fallbackSymbol: "chevron.left.forwardslash.chevron.right") : nil,
                     request: ActionRequest(action: "openEditor", targetPath: currentDirPath, itemPaths: itemPaths, argument: editor.path)
                 )
                 entriesByID["openEditor"] = BuiltMenuEntry(id: "openEditor", item: item)
             } else {
                 let root = NSMenuItem(title: text("openEditor", in: cfg), action: nil, keyEquivalent: "")
-                if cfg.showIcons, let first = cfg.editors.first {
+                if showIcon, let first = cfg.editors.first {
                     root.image = MenuIconFactory.realAppIcon(atPath: first.path, fallbackSymbol: "chevron.left.forwardslash.chevron.right")
                 }
                 let sub = NSMenu(title: root.title)
                 for editor in cfg.editors {
                     let row = makeActionItem(
                         title: editor.name,
-                        image: cfg.showIcons ? MenuIconFactory.realAppIcon(atPath: editor.path, fallbackSymbol: "chevron.left.forwardslash.chevron.right") : nil,
+                        image: showIcon ? MenuIconFactory.realAppIcon(atPath: editor.path, fallbackSymbol: "chevron.left.forwardslash.chevron.right") : nil,
                         request: ActionRequest(action: "openEditor", targetPath: currentDirPath, itemPaths: itemPaths, argument: editor.path)
                     )
                     sub.addItem(row)
@@ -1307,7 +1322,7 @@ final class MacAssistantFinderSync: FIFinderSync {
         if enabledSet.contains("copyPath"), (hasItems || currentDirPath != nil) {
             let item = makeActionItem(
                 title: text("copyPath", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.copyPathIcon() : nil,
+                image: showsIcon(for: "copyPath", in: cfg) ? MenuIconFactory.copyPathIcon() : nil,
                 request: ActionRequest(action: "copyPath", targetPath: currentDirPath, itemPaths: itemPaths, argument: nil)
             )
             entriesByID["copyPath"] = BuiltMenuEntry(id: "copyPath", item: item)
@@ -1316,7 +1331,7 @@ final class MacAssistantFinderSync: FIFinderSync {
         if enabledSet.contains("copyEscapedPath"), (hasItems || currentDirPath != nil) {
             let item = makeActionItem(
                 title: text("copyEscapedPath", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.copyEscapedIcon() : nil,
+                image: showsIcon(for: "copyEscapedPath", in: cfg) ? MenuIconFactory.copyEscapedIcon() : nil,
                 request: ActionRequest(action: "copyEscapedPath", targetPath: currentDirPath, itemPaths: itemPaths, argument: nil)
             )
             entriesByID["copyEscapedPath"] = BuiltMenuEntry(id: "copyEscapedPath", item: item)
@@ -1325,7 +1340,7 @@ final class MacAssistantFinderSync: FIFinderSync {
         if enabledSet.contains("copyFilename"), (hasItems || currentDirPath != nil) {
             let item = makeActionItem(
                 title: text("copyFilename", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.copyFilenameIcon() : nil,
+                image: showsIcon(for: "copyFilename", in: cfg) ? MenuIconFactory.copyFilenameIcon() : nil,
                 request: ActionRequest(action: "copyFilename", targetPath: currentDirPath, itemPaths: itemPaths, argument: nil)
             )
             entriesByID["copyFilename"] = BuiltMenuEntry(id: "copyFilename", item: item)
@@ -1335,19 +1350,20 @@ final class MacAssistantFinderSync: FIFinderSync {
            selectedURLs.count == 1,
            let single = selectedURLs.first,
            !isDirectoryURL(single) {
+            let showIcon = showsIcon(for: "copyChecksum", in: cfg)
             let root = NSMenuItem(title: text("copyChecksum", in: cfg), action: nil, keyEquivalent: "")
-            if cfg.showIcons { root.image = MenuIconFactory.checksumIcon() }
+            if showIcon { root.image = MenuIconFactory.checksumIcon() }
             let sub = NSMenu(title: root.title)
             for (labelKey, algo) in [("copySHA256", "sha256"), ("copyMD5", "md5"), ("copySHA1", "sha1"), ("copySHA512", "sha512")] {
                 sub.addItem(makeActionItem(
                     title: text(labelKey, in: cfg),
-                    image: cfg.showIcons ? MenuIconFactory.checksumIcon() : nil,
+                    image: showIcon ? MenuIconFactory.checksumIcon() : nil,
                     request: ActionRequest(action: "copyChecksum", targetPath: currentDirPath, itemPaths: [single.path], argument: algo)
                 ))
             }
             sub.addItem(makeActionItem(
                 title: text("fileInfo", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.fileInfoIcon() : nil,
+                image: showIcon ? MenuIconFactory.fileInfoIcon() : nil,
                 request: ActionRequest(action: "fileInfo", targetPath: currentDirPath, itemPaths: [single.path], argument: nil)
             ))
             root.submenu = sub
@@ -1360,7 +1376,7 @@ final class MacAssistantFinderSync: FIFinderSync {
            let dirPath = currentDirPath {
             let item = makeActionItem(
                 title: text("createFromClipboard", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.clipboardFileIcon() : nil,
+                image: showsIcon(for: "clipboardTools", in: cfg) ? MenuIconFactory.clipboardFileIcon() : nil,
                 request: ActionRequest(action: "createFromClipboard", targetPath: dirPath, itemPaths: [], argument: nil)
             )
             entriesByID["clipboardTools"] = BuiltMenuEntry(id: "clipboardTools", item: item)
@@ -1425,7 +1441,7 @@ final class MacAssistantFinderSync: FIFinderSync {
             if !targetPaths.isEmpty {
                 let item = makeActionItem(
                     title: text("fileInfo", in: cfg),
-                    image: cfg.showIcons ? MenuIconFactory.fileInfoIcon() : nil,
+                    image: showsIcon(for: "fileInfo", in: cfg) ? MenuIconFactory.fileInfoIcon() : nil,
                     request: ActionRequest(action: "fileInfo", targetPath: currentDirPath, itemPaths: targetPaths, argument: nil)
                 )
                 entriesByID["fileInfo"] = BuiltMenuEntry(id: "fileInfo", item: item)
@@ -1435,7 +1451,7 @@ final class MacAssistantFinderSync: FIFinderSync {
         if enabledSet.contains("airDrop"), hasItems {
             let item = makeActionItem(
                 title: text("airDrop", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.airDropIcon() : nil,
+                image: showsIcon(for: "airDrop", in: cfg) ? MenuIconFactory.airDropIcon() : nil,
                 request: ActionRequest(action: "airDrop", targetPath: currentDirPath, itemPaths: itemPaths, argument: nil)
             )
             entriesByID["airDrop"] = BuiltMenuEntry(id: "airDrop", item: item)
@@ -1444,7 +1460,7 @@ final class MacAssistantFinderSync: FIFinderSync {
         if enabledSet.contains("qrCode"), (hasItems || currentDirPath != nil) {
             let item = makeActionItem(
                 title: text("qrCode", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.qrCodeIcon() : nil,
+                image: showsIcon(for: "qrCode", in: cfg) ? MenuIconFactory.qrCodeIcon() : nil,
                 request: ActionRequest(action: "qrCode", targetPath: currentDirPath, itemPaths: itemPaths, argument: nil)
             )
             entriesByID["qrCode"] = BuiltMenuEntry(id: "qrCode", item: item)
@@ -1452,11 +1468,12 @@ final class MacAssistantFinderSync: FIFinderSync {
 
         // 11. Windows 式剪切 / 粘贴到这里
         if enabledSet.contains("cutPaste") {
+            let showIcon = showsIcon(for: "cutPaste", in: cfg)
             var cutPasteItems: [NSMenuItem] = []
             if hasItems {
                 cutPasteItems.append(makeActionItem(
                     title: text("cutItems", in: cfg),
-                    image: cfg.showIcons ? MenuIconFactory.cutIcon() : nil,
+                    image: showIcon ? MenuIconFactory.cutIcon() : nil,
                     request: ActionRequest(action: "cutItems", targetPath: currentDirPath, itemPaths: itemPaths, argument: nil)
                 ))
             }
@@ -1464,7 +1481,7 @@ final class MacAssistantFinderSync: FIFinderSync {
                 let pasteTitle = String(format: text("pasteItems", in: cfg), cfg.cutItemCount)
                 cutPasteItems.append(makeActionItem(
                     title: pasteTitle,
-                    image: cfg.showIcons ? MenuIconFactory.pasteIcon() : nil,
+                    image: showIcon ? MenuIconFactory.pasteIcon() : nil,
                     request: ActionRequest(action: "pasteCutItems", targetPath: dirPath, itemPaths: [], argument: nil)
                 ))
             }
@@ -1475,6 +1492,7 @@ final class MacAssistantFinderSync: FIFinderSync {
 
         // 12. 智能情境工具（App / 文件夹 / IPA / 图片 / 脚本 / 压缩包）
         if enabledSet.contains("smartContextTools") {
+            let showIcon = showsIcon(for: "smartContextTools", in: cfg)
             let smartItems = buildSmartContextItems(
                 cfg: cfg,
                 currentDirPath: currentDirPath,
@@ -1485,7 +1503,7 @@ final class MacAssistantFinderSync: FIFinderSync {
                 entriesByID["smartContextTools"] = BuiltMenuEntry(id: "smartContextTools", compactItem: single, expandedItems: [single])
             } else if smartItems.count > 1 {
                 let root = NSMenuItem(title: text("smartTools", in: cfg), action: nil, keyEquivalent: "")
-                if cfg.showIcons { root.image = MenuIconFactory.smartToolsIcon() }
+                if showIcon { root.image = MenuIconFactory.smartToolsIcon() }
                 let sub = NSMenu(title: root.title)
                 for item in smartItems { sub.addItem(item) }
                 root.submenu = sub
@@ -1507,7 +1525,7 @@ final class MacAssistantFinderSync: FIFinderSync {
             let arg = firstHidden ? "unhide" : "hide"
             let item = makeActionItem(
                 title: title,
-                image: cfg.showIcons ? MenuIconFactory.hideIcon(unhide: firstHidden) : nil,
+                image: showsIcon(for: "toggleFileHidden", in: cfg) ? MenuIconFactory.hideIcon(unhide: firstHidden) : nil,
                 request: ActionRequest(action: "toggleFileHidden", targetPath: currentDirPath, itemPaths: itemPaths, argument: arg)
             )
             entriesByID["toggleFileHidden"] = BuiltMenuEntry(id: "toggleFileHidden", item: item)
@@ -1516,7 +1534,7 @@ final class MacAssistantFinderSync: FIFinderSync {
         if enabledSet.contains("toggleSystemHidden") {
             let item = makeActionItem(
                 title: text("toggleSystemHidden", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.systemHiddenIcon() : nil,
+                image: showsIcon(for: "toggleSystemHidden", in: cfg) ? MenuIconFactory.systemHiddenIcon() : nil,
                 request: ActionRequest(action: "toggleSystemHidden", targetPath: currentDirPath, itemPaths: [], argument: nil)
             )
             entriesByID["toggleSystemHidden"] = BuiltMenuEntry(id: "toggleSystemHidden", item: item)
@@ -1525,7 +1543,7 @@ final class MacAssistantFinderSync: FIFinderSync {
         if enabledSet.contains("cleanDSStore"), let dirPath = currentDirPath {
             let item = makeActionItem(
                 title: text("cleanDSStore", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.cleanDSStoreIcon() : nil,
+                image: showsIcon(for: "cleanDSStore", in: cfg) ? MenuIconFactory.cleanDSStoreIcon() : nil,
                 request: ActionRequest(action: "cleanDSStore", targetPath: dirPath, itemPaths: [], argument: nil)
             )
             entriesByID["cleanDSStore"] = BuiltMenuEntry(id: "cleanDSStore", item: item)
@@ -1534,7 +1552,7 @@ final class MacAssistantFinderSync: FIFinderSync {
         if enabledSet.contains("permanentDelete"), hasItems {
             let item = makeActionItem(
                 title: text("permanentDelete", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.permanentDeleteIcon() : nil,
+                image: showsIcon(for: "permanentDelete", in: cfg) ? MenuIconFactory.permanentDeleteIcon() : nil,
                 request: ActionRequest(action: "permanentDelete", targetPath: currentDirPath, itemPaths: itemPaths, argument: nil)
             )
             entriesByID["permanentDelete"] = BuiltMenuEntry(id: "permanentDelete", item: item)
@@ -1585,13 +1603,14 @@ final class MacAssistantFinderSync: FIFinderSync {
     ) -> BuiltMenuEntry? {
         let binaryPaths = selectedURLs.filter(isBinaryTarget).map(\.path)
         guard !binaryPaths.isEmpty else { return nil }
+        let showIcon = showsIcon(for: "openDisassembler", in: cfg)
 
         func makeRows() -> [NSMenuItem] {
             cfg.disassemblers.map { app in
                 let title = String(format: text("openDisassemblerIn", in: cfg), app.name)
                 return makeActionItem(
                     title: title,
-                    image: cfg.showIcons ? MenuIconFactory.realAppIcon(atPath: app.path, fallbackSymbol: "cpu") : nil,
+                    image: showIcon ? MenuIconFactory.realAppIcon(atPath: app.path, fallbackSymbol: "cpu") : nil,
                     request: ActionRequest(action: "openDisassembler", targetPath: currentDirPath, itemPaths: binaryPaths, argument: app.path)
                 )
             }
@@ -1602,14 +1621,14 @@ final class MacAssistantFinderSync: FIFinderSync {
         }
 
         let compact = NSMenuItem(title: text("openDisassembler", in: cfg), action: nil, keyEquivalent: "")
-        if cfg.showIcons, let first = cfg.disassemblers.first {
+        if showIcon, let first = cfg.disassemblers.first {
             compact.image = MenuIconFactory.realAppIcon(atPath: first.path, fallbackSymbol: "cpu")
         }
         let sub = NSMenu(title: compact.title)
         for app in cfg.disassemblers {
             let row = makeActionItem(
                 title: app.name,
-                image: cfg.showIcons ? MenuIconFactory.realAppIcon(atPath: app.path, fallbackSymbol: "cpu") : nil,
+                image: showIcon ? MenuIconFactory.realAppIcon(atPath: app.path, fallbackSymbol: "cpu") : nil,
                 request: ActionRequest(action: "openDisassembler", targetPath: currentDirPath, itemPaths: binaryPaths, argument: app.path)
             )
             sub.addItem(row)
@@ -1626,6 +1645,7 @@ final class MacAssistantFinderSync: FIFinderSync {
         currentDirPath: String?,
         selectedURLs: [URL]
     ) -> BuiltMenuEntry? {
+        let showIcon = showsIcon(for: "debTools", in: cfg)
         let orangeTop = NSColor(srgbRed: 0.98, green: 0.56, blue: 0.16, alpha: 1)
         let orangeBot = NSColor(srgbRed: 0.88, green: 0.36, blue: 0.08, alpha: 1)
         let blueTop = NSColor(srgbRed: 0.24, green: 0.62, blue: 0.98, alpha: 1)
@@ -1647,34 +1667,34 @@ final class MacAssistantFinderSync: FIFinderSync {
                 [
                     makeActionItem(
                         title: text("debExtractDylibs", in: cfg),
-                        image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "debDylib", symbol: "tray.and.arrow.down.fill", top: blueTop, bottom: blueBot) : nil,
+                        image: showIcon ? MenuIconFactory.coloredActionIcon(key: "debDylib", symbol: "tray.and.arrow.down.fill", top: blueTop, bottom: blueBot) : nil,
                         request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: debPaths, argument: "debExtractDylibs")
                     ),
                     makeActionItem(
                         title: text("debExtractPayloads", in: cfg),
-                        image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "debPayloads", symbol: "folder.badge.plus", top: greenTop, bottom: greenBot) : nil,
+                        image: showIcon ? MenuIconFactory.coloredActionIcon(key: "debPayloads", symbol: "folder.badge.plus", top: greenTop, bottom: greenBot) : nil,
                         request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: debPaths, argument: "debExtractPayloads")
                     ),
                     makeActionItem(
                         title: text("debExtractFull", in: cfg),
-                        image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "debFull", symbol: "archivebox.fill", top: tealTop, bottom: tealBot) : nil,
+                        image: showIcon ? MenuIconFactory.coloredActionIcon(key: "debFull", symbol: "archivebox.fill", top: tealTop, bottom: tealBot) : nil,
                         request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: debPaths, argument: "debExtractFull")
                     ),
                     makeActionItem(
                         title: text("inspectDEB", in: cfg),
-                        image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "deb", symbol: "shippingbox.fill", top: orangeTop, bottom: orangeBot) : nil,
+                        image: showIcon ? MenuIconFactory.coloredActionIcon(key: "deb", symbol: "shippingbox.fill", top: orangeTop, bottom: orangeBot) : nil,
                         request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: [firstDeb], argument: "inspectDEB")
                     ),
                     makeActionItem(
                         title: text("debConvertLayout", in: cfg),
-                        image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "debConv", symbol: "arrow.triangle.2.circlepath", top: purpleTop, bottom: purpleBot) : nil,
+                        image: showIcon ? MenuIconFactory.coloredActionIcon(key: "debConv", symbol: "arrow.triangle.2.circlepath", top: purpleTop, bottom: purpleBot) : nil,
                         request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: [firstDeb], argument: "debConvertLayout")
                     )
                 ]
             }
 
             let compact = NSMenuItem(title: text("debTools", in: cfg), action: nil, keyEquivalent: "")
-            if cfg.showIcons {
+            if showIcon {
                 compact.image = MenuIconFactory.coloredActionIcon(key: "debRoot", symbol: "shippingbox.fill", top: orangeTop, bottom: orangeBot)
             }
             let sub = NSMenu(title: compact.title)
@@ -1702,19 +1722,19 @@ final class MacAssistantFinderSync: FIFinderSync {
                 [
                     makeActionItem(
                         title: text("debRepackFolder", in: cfg),
-                        image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "debRepack", symbol: "shippingbox.fill", top: orangeTop, bottom: orangeBot) : nil,
+                        image: showIcon ? MenuIconFactory.coloredActionIcon(key: "debRepack", symbol: "shippingbox.fill", top: orangeTop, bottom: orangeBot) : nil,
                         request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: [folder.path], argument: "debRepackFolder")
                     ),
                     makeActionItem(
                         title: text("debRepackInApp", in: cfg),
-                        image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "debRepackApp", symbol: "wrench.and.screwdriver.fill", top: blueTop, bottom: blueBot) : nil,
+                        image: showIcon ? MenuIconFactory.coloredActionIcon(key: "debRepackApp", symbol: "wrench.and.screwdriver.fill", top: blueTop, bottom: blueBot) : nil,
                         request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: [folder.path], argument: "debRepackInApp")
                     )
                 ]
             }
 
             let compact = NSMenuItem(title: text("debTools", in: cfg), action: nil, keyEquivalent: "")
-            if cfg.showIcons {
+            if showIcon {
                 compact.image = MenuIconFactory.coloredActionIcon(key: "debRoot", symbol: "shippingbox.fill", top: orangeTop, bottom: orangeBot)
             }
             let sub = NSMenu(title: compact.title)
@@ -1732,6 +1752,7 @@ final class MacAssistantFinderSync: FIFinderSync {
         selectedURLs: [URL]
     ) -> BuiltMenuEntry? {
         guard !selectedURLs.isEmpty else { return nil }
+        let showIcon = showsIcon(for: "dylibTools", in: cfg)
 
         let dylibURLs = selectedURLs.filter { $0.pathExtension.lowercased() == "dylib" }
         let packableURLs = selectedURLs.filter {
@@ -1762,7 +1783,7 @@ final class MacAssistantFinderSync: FIFinderSync {
             if let firstDylib = dylibURLs.first {
                 items.append(makeActionItem(
                     title: text("inspectDylib", in: cfg),
-                    image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "dylib", symbol: "link", top: orangeTop, bottom: orangeBot) : nil,
+                    image: showIcon ? MenuIconFactory.coloredActionIcon(key: "dylib", symbol: "link", top: orangeTop, bottom: orangeBot) : nil,
                     request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: [firstDylib.path], argument: "inspectDylib")
                 ))
             }
@@ -1770,25 +1791,25 @@ final class MacAssistantFinderSync: FIFinderSync {
                 let packPaths = packableURLs.isEmpty ? binaryPaths : packableURLs.map(\.path)
                 items.append(makeActionItem(
                     title: text("packDylibAsDeb", in: cfg),
-                    image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "packDeb", symbol: "shippingbox.fill", top: blueTop, bottom: blueBot) : nil,
+                    image: showIcon ? MenuIconFactory.coloredActionIcon(key: "packDeb", symbol: "shippingbox.fill", top: blueTop, bottom: blueBot) : nil,
                     request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: packPaths, argument: "packDylibAsDeb")
                 ))
             }
             items.append(makeActionItem(
                 title: text("adhocResign", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "resign", symbol: "checkmark.seal.fill", top: greenTop, bottom: greenBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "resign", symbol: "checkmark.seal.fill", top: greenTop, bottom: greenBot) : nil,
                 request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: binaryPaths, argument: "adhocResign")
             ))
             items.append(makeActionItem(
                 title: text("inspectMachO", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "macho", symbol: "cpu.fill", top: purpleTop, bottom: purpleBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "macho", symbol: "cpu.fill", top: purpleTop, bottom: purpleBot) : nil,
                 request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: [firstBinary], argument: "inspectMachO")
             ))
             return items
         }
 
         let compact = NSMenuItem(title: text("dylibTools", in: cfg), action: nil, keyEquivalent: "")
-        if cfg.showIcons {
+        if showIcon {
             compact.image = MenuIconFactory.coloredActionIcon(key: "dylibRoot", symbol: "link", top: orangeTop, bottom: orangeBot)
         }
         let sub = NSMenu(title: compact.title)
@@ -1837,9 +1858,10 @@ final class MacAssistantFinderSync: FIFinderSync {
         currentDirPath: String?,
         itemPaths: [String]
     ) -> BuiltMenuEntry {
+        let showIcon = showsIcon(for: id, in: cfg)
         let title = text(isCopy ? "copyTo" : "sendTo", in: cfg)
         let root = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        if cfg.showIcons {
+        if showIcon {
             root.image = isCopy ? MenuIconFactory.copyToIcon() : MenuIconFactory.sendToIcon()
         }
         let sub = NSMenu(title: title)
@@ -1849,7 +1871,7 @@ final class MacAssistantFinderSync: FIFinderSync {
         for pin in cfg.pinnedFolders {
             let row = makeActionItem(
                 title: pin.name,
-                image: cfg.showIcons ? MenuIconFactory.realFolderIcon(atPath: pin.path) : nil,
+                image: showIcon ? MenuIconFactory.realFolderIcon(atPath: pin.path) : nil,
                 request: ActionRequest(action: directAction, targetPath: currentDirPath, itemPaths: itemPaths, argument: pin.path)
             )
             row.toolTip = pin.path
@@ -1857,7 +1879,7 @@ final class MacAssistantFinderSync: FIFinderSync {
         }
         sub.addItem(makeActionItem(
             title: text("chooseFolder", in: cfg),
-            image: cfg.showIcons ? MenuIconFactory.pinnedFoldersIcon() : nil,
+            image: showIcon ? MenuIconFactory.pinnedFoldersIcon() : nil,
             request: ActionRequest(action: promptAction, targetPath: currentDirPath, itemPaths: itemPaths, argument: nil)
         ))
         root.submenu = sub
@@ -1870,6 +1892,7 @@ final class MacAssistantFinderSync: FIFinderSync {
         selectedURLs: [URL],
         itemPaths: [String]
     ) -> BuiltMenuEntry {
+        let showIcon = showsIcon(for: "folderOps", in: cfg)
         let blueTop = NSColor(srgbRed: 0.24, green: 0.62, blue: 0.98, alpha: 1)
         let blueBot = NSColor(srgbRed: 0.14, green: 0.40, blue: 0.90, alpha: 1)
         let orangeTop = NSColor(srgbRed: 0.98, green: 0.56, blue: 0.16, alpha: 1)
@@ -1880,12 +1903,12 @@ final class MacAssistantFinderSync: FIFinderSync {
         let purpleBot = NSColor(srgbRed: 0.44, green: 0.22, blue: 0.86, alpha: 1)
 
         let root = NSMenuItem(title: text("folderOps", in: cfg), action: nil, keyEquivalent: "")
-        if cfg.showIcons { root.image = MenuIconFactory.folderOpsIcon() }
+        if showIcon { root.image = MenuIconFactory.folderOpsIcon() }
         let sub = NSMenu(title: root.title)
 
         sub.addItem(makeActionItem(
             title: text("folderFromSelection", in: cfg),
-            image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "mkFolderSel", symbol: "folder.badge.plus", top: blueTop, bottom: blueBot) : nil,
+            image: showIcon ? MenuIconFactory.coloredActionIcon(key: "mkFolderSel", symbol: "folder.badge.plus", top: blueTop, bottom: blueBot) : nil,
             request: ActionRequest(action: "folderFromSelection", targetPath: currentDirPath, itemPaths: itemPaths, argument: nil)
         ))
 
@@ -1893,20 +1916,20 @@ final class MacAssistantFinderSync: FIFinderSync {
         if !plainFolders.isEmpty {
             sub.addItem(makeActionItem(
                 title: text("dissolveFolder", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "dissolve", symbol: "arrow.up.right.and.arrow.down.left.rectangle", top: orangeTop, bottom: orangeBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "dissolve", symbol: "arrow.up.right.and.arrow.down.left.rectangle", top: orangeTop, bottom: orangeBot) : nil,
                 request: ActionRequest(action: "dissolveFolder", targetPath: currentDirPath, itemPaths: plainFolders, argument: nil)
             ))
         }
 
         sub.addItem(makeActionItem(
             title: text("createDesktopAlias", in: cfg),
-            image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "alias", symbol: "arrowshape.turn.up.right.fill", top: purpleTop, bottom: purpleBot) : nil,
+            image: showIcon ? MenuIconFactory.coloredActionIcon(key: "alias", symbol: "arrowshape.turn.up.right.fill", top: purpleTop, bottom: purpleBot) : nil,
             request: ActionRequest(action: "createDesktopAlias", targetPath: currentDirPath, itemPaths: itemPaths, argument: nil)
         ))
 
         sub.addItem(makeActionItem(
             title: text("grantWritePermission", in: cfg),
-            image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "chmodRW", symbol: "lock.open.fill", top: greenTop, bottom: greenBot) : nil,
+            image: showIcon ? MenuIconFactory.coloredActionIcon(key: "chmodRW", symbol: "lock.open.fill", top: greenTop, bottom: greenBot) : nil,
             request: ActionRequest(action: "grantWritePermission", targetPath: currentDirPath, itemPaths: itemPaths, argument: nil)
         ))
 
@@ -1930,6 +1953,7 @@ final class MacAssistantFinderSync: FIFinderSync {
         selectedURLs: [URL],
         itemPaths: [String]
     ) -> BuiltMenuEntry {
+        let showIcon = showsIcon(for: "archiveTools", in: cfg)
         let orangeTop = NSColor(srgbRed: 0.94, green: 0.60, blue: 0.18, alpha: 1)
         let orangeBot = NSColor(srgbRed: 0.78, green: 0.40, blue: 0.10, alpha: 1)
         let blueTop = NSColor(srgbRed: 0.24, green: 0.62, blue: 0.98, alpha: 1)
@@ -1941,35 +1965,35 @@ final class MacAssistantFinderSync: FIFinderSync {
 
         let archivePaths = selectedURLs.filter(isArchiveFileURL).map(\.path)
         let root = NSMenuItem(title: text("archiveTools", in: cfg), action: nil, keyEquivalent: "")
-        if cfg.showIcons { root.image = MenuIconFactory.archiveIcon() }
+        if showIcon { root.image = MenuIconFactory.archiveIcon() }
         let sub = NSMenu(title: root.title)
 
         if !archivePaths.isEmpty {
             sub.addItem(makeActionItem(
                 title: text("extractToFolder", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "unarchDir", symbol: "folder.badge.plus", top: greenTop, bottom: greenBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "unarchDir", symbol: "folder.badge.plus", top: greenTop, bottom: greenBot) : nil,
                 request: ActionRequest(action: "extractToFolder", targetPath: currentDirPath, itemPaths: archivePaths, argument: nil)
             ))
             sub.addItem(makeActionItem(
                 title: text("extractHere", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "unarchHere", symbol: "tray.and.arrow.up.fill", top: blueTop, bottom: blueBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "unarchHere", symbol: "tray.and.arrow.up.fill", top: blueTop, bottom: blueBot) : nil,
                 request: ActionRequest(action: "extractHere", targetPath: currentDirPath, itemPaths: archivePaths, argument: nil)
             ))
         }
 
         sub.addItem(makeActionItem(
             title: text("compressZip", in: cfg),
-            image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "zipClean", symbol: "archivebox.fill", top: orangeTop, bottom: orangeBot) : nil,
+            image: showIcon ? MenuIconFactory.coloredActionIcon(key: "zipClean", symbol: "archivebox.fill", top: orangeTop, bottom: orangeBot) : nil,
             request: ActionRequest(action: "compressZip", targetPath: currentDirPath, itemPaths: itemPaths, argument: nil)
         ))
         sub.addItem(makeActionItem(
             title: text("compressEncryptedZip", in: cfg),
-            image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "zipEnc", symbol: "lock.doc.fill", top: purpleTop, bottom: purpleBot) : nil,
+            image: showIcon ? MenuIconFactory.coloredActionIcon(key: "zipEnc", symbol: "lock.doc.fill", top: purpleTop, bottom: purpleBot) : nil,
             request: ActionRequest(action: "compressEncryptedZipPrompt", targetPath: currentDirPath, itemPaths: itemPaths, argument: nil)
         ))
         sub.addItem(makeActionItem(
             title: text("compressTarGz", in: cfg),
-            image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "tarGz", symbol: "shippingbox.fill", top: blueTop, bottom: blueBot) : nil,
+            image: showIcon ? MenuIconFactory.coloredActionIcon(key: "tarGz", symbol: "shippingbox.fill", top: blueTop, bottom: blueBot) : nil,
             request: ActionRequest(action: "compressTarGz", targetPath: currentDirPath, itemPaths: itemPaths, argument: nil)
         ))
 
@@ -1982,6 +2006,7 @@ final class MacAssistantFinderSync: FIFinderSync {
         currentDirPath: String?,
         selectedURLs: [URL]
     ) -> BuiltMenuEntry? {
+        let showIcon = showsIcon(for: "folderIcon", in: cfg)
         let targetPaths: [String]
         if !selectedURLs.isEmpty {
             let folderPaths = selectedURLs.filter { isDirectoryURL($0) }.map(\.path)
@@ -1994,7 +2019,7 @@ final class MacAssistantFinderSync: FIFinderSync {
         }
 
         let root = NSMenuItem(title: text("folderIcon", in: cfg), action: nil, keyEquivalent: "")
-        if cfg.showIcons { root.image = MenuIconFactory.folderIconRoot() }
+        if showIcon { root.image = MenuIconFactory.folderIconRoot() }
         let sub = NSMenu(title: root.title)
 
         let colors = cfg.quickFolderIcons.filter { $0.category == "color" }
@@ -2004,14 +2029,14 @@ final class MacAssistantFinderSync: FIFinderSync {
         func addPresetGroup(titleKey: String, items: [PushFolderIcon], symbol: String, top: NSColor, bottom: NSColor) {
             guard !items.isEmpty else { return }
             let groupItem = NSMenuItem(title: text(titleKey, in: cfg), action: nil, keyEquivalent: "")
-            if cfg.showIcons {
+            if showIcon {
                 groupItem.image = MenuIconFactory.coloredActionIcon(key: "fi.\(titleKey)", symbol: symbol, top: top, bottom: bottom)
             }
             let groupMenu = NSMenu(title: groupItem.title)
             for opt in items {
                 let row = makeActionItem(
                     title: opt.title,
-                    image: cfg.showIcons ? MenuIconFactory.folderSwatchIcon(id: opt.id, red: opt.red, green: opt.green, blue: opt.blue, symbol: opt.symbolName) : nil,
+                    image: showIcon ? MenuIconFactory.folderSwatchIcon(id: opt.id, red: opt.red, green: opt.green, blue: opt.blue, symbol: opt.symbolName) : nil,
                     request: ActionRequest(action: "applyFolderIcon", targetPath: currentDirPath, itemPaths: targetPaths, argument: opt.id)
                 )
                 groupMenu.addItem(row)
@@ -2044,17 +2069,17 @@ final class MacAssistantFinderSync: FIFinderSync {
 
         sub.addItem(makeActionItem(
             title: text("folderIconChooseImage", in: cfg),
-            image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "fi.img", symbol: "photo.fill", top: NSColor(srgbRed: 0.20, green: 0.78, blue: 0.48, alpha: 1), bottom: NSColor(srgbRed: 0.10, green: 0.60, blue: 0.34, alpha: 1)) : nil,
+            image: showIcon ? MenuIconFactory.coloredActionIcon(key: "fi.img", symbol: "photo.fill", top: NSColor(srgbRed: 0.20, green: 0.78, blue: 0.48, alpha: 1), bottom: NSColor(srgbRed: 0.10, green: 0.60, blue: 0.34, alpha: 1)) : nil,
             request: ActionRequest(action: "folderIconChooseImage", targetPath: currentDirPath, itemPaths: targetPaths, argument: nil)
         ))
         sub.addItem(makeActionItem(
             title: text("folderIconMoreInApp", in: cfg),
-            image: cfg.showIcons ? MenuIconFactory.appBrandIcon() : nil,
+            image: showIcon ? MenuIconFactory.appBrandIcon() : nil,
             request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: [targetPaths[0]], argument: "customizeIcon")
         ))
         sub.addItem(makeActionItem(
             title: text("folderIconRestore", in: cfg),
-            image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "fi.reset", symbol: "arrow.uturn.backward", top: NSColor(srgbRed: 0.46, green: 0.50, blue: 0.56, alpha: 1), bottom: NSColor(srgbRed: 0.30, green: 0.34, blue: 0.40, alpha: 1)) : nil,
+            image: showIcon ? MenuIconFactory.coloredActionIcon(key: "fi.reset", symbol: "arrow.uturn.backward", top: NSColor(srgbRed: 0.46, green: 0.50, blue: 0.56, alpha: 1), bottom: NSColor(srgbRed: 0.30, green: 0.34, blue: 0.40, alpha: 1)) : nil,
             request: ActionRequest(action: "restoreFolderIcon", targetPath: currentDirPath, itemPaths: targetPaths, argument: nil)
         ))
 
@@ -2068,6 +2093,7 @@ final class MacAssistantFinderSync: FIFinderSync {
         selectedURLs: [URL],
         itemPaths: [String]
     ) -> [NSMenuItem] {
+        let showIcon = showsIcon(for: "smartContextTools", in: cfg)
         let orangeTop = NSColor(srgbRed: 0.98, green: 0.56, blue: 0.16, alpha: 1)
         let orangeBot = NSColor(srgbRed: 0.88, green: 0.36, blue: 0.08, alpha: 1)
         let redTop = NSColor(srgbRed: 0.96, green: 0.30, blue: 0.36, alpha: 1)
@@ -2086,12 +2112,12 @@ final class MacAssistantFinderSync: FIFinderSync {
             return [
                 makeActionItem(
                     title: text("customizeIcon", in: cfg),
-                    image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "icon", symbol: "paintpalette.fill", top: blueTop, bottom: purpleBot) : nil,
+                    image: showIcon ? MenuIconFactory.coloredActionIcon(key: "icon", symbol: "paintpalette.fill", top: blueTop, bottom: purpleBot) : nil,
                     request: ActionRequest(action: "smartContext", targetPath: dirPath, itemPaths: [dirPath], argument: "customizeIcon")
                 ),
                 makeActionItem(
                     title: text("scanDiskSpace", in: cfg),
-                    image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "disk", symbol: "chart.pie.fill", top: purpleTop, bottom: purpleBot) : nil,
+                    image: showIcon ? MenuIconFactory.coloredActionIcon(key: "disk", symbol: "chart.pie.fill", top: purpleTop, bottom: purpleBot) : nil,
                     request: ActionRequest(action: "smartContext", targetPath: dirPath, itemPaths: [dirPath], argument: "scanDiskSpace")
                 )
             ]
@@ -2104,115 +2130,115 @@ final class MacAssistantFinderSync: FIFinderSync {
         if ext == "app" {
             items.append(makeActionItem(
                 title: text("repairApp", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "repair", symbol: "bandage.fill", top: orangeTop, bottom: orangeBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "repair", symbol: "bandage.fill", top: orangeTop, bottom: orangeBot) : nil,
                 request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: [first.path], argument: "repairApp")
             ))
             items.append(makeActionItem(
                 title: text("clearQuarantine", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "xattr", symbol: "lock.open.fill", top: greenTop, bottom: greenBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "xattr", symbol: "lock.open.fill", top: greenTop, bottom: greenBot) : nil,
                 request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: itemPaths, argument: "clearQuarantine")
             ))
             items.append(makeActionItem(
                 title: text("uninstallApp", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "uninst", symbol: "xmark.app.fill", top: redTop, bottom: redBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "uninst", symbol: "xmark.app.fill", top: redTop, bottom: redBot) : nil,
                 request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: [first.path], argument: "uninstallApp")
             ))
             items.append(makeActionItem(
                 title: text("customizeIcon", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "icon", symbol: "paintpalette.fill", top: blueTop, bottom: purpleBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "icon", symbol: "paintpalette.fill", top: blueTop, bottom: purpleBot) : nil,
                 request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: [first.path], argument: "customizeIcon")
             ))
         } else if isDir {
             items.append(makeActionItem(
                 title: text("customizeIcon", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "icon", symbol: "paintpalette.fill", top: blueTop, bottom: purpleBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "icon", symbol: "paintpalette.fill", top: blueTop, bottom: purpleBot) : nil,
                 request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: [first.path], argument: "customizeIcon")
             ))
             items.append(makeActionItem(
                 title: text("scanDiskSpace", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "disk", symbol: "chart.pie.fill", top: purpleTop, bottom: purpleBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "disk", symbol: "chart.pie.fill", top: purpleTop, bottom: purpleBot) : nil,
                 request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: [first.path], argument: "scanDiskSpace")
             ))
         } else if ext == "ipa" {
             items.append(makeActionItem(
                 title: text("inspectIPA", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "ipa", symbol: "syringe.fill", top: redTop, bottom: purpleBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "ipa", symbol: "syringe.fill", top: redTop, bottom: purpleBot) : nil,
                 request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: [first.path], argument: "inspectIPA")
             ))
             items.append(makeActionItem(
                 title: text("ipaExtractPayloads", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "ipaExtract", symbol: "folder.badge.plus", top: greenTop, bottom: greenBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "ipaExtract", symbol: "folder.badge.plus", top: greenTop, bottom: greenBot) : nil,
                 request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: itemPaths, argument: "ipaExtractPayloads")
             ))
         } else if ["png", "jpg", "jpeg", "webp", "heic", "heif", "tiff", "tif", "bmp", "gif"].contains(ext) {
             if ext != "png" {
                 items.append(makeActionItem(
                     title: text("convertPNG", in: cfg),
-                    image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "imgPNG", symbol: "photo.fill", top: greenTop, bottom: greenBot) : nil,
+                    image: showIcon ? MenuIconFactory.coloredActionIcon(key: "imgPNG", symbol: "photo.fill", top: greenTop, bottom: greenBot) : nil,
                     request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: itemPaths, argument: "convertImagePNG")
                 ))
             }
             if ext != "jpg" && ext != "jpeg" {
                 items.append(makeActionItem(
                     title: text("convertJPG", in: cfg),
-                    image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "imgJPG", symbol: "photo.fill", top: blueTop, bottom: blueBot) : nil,
+                    image: showIcon ? MenuIconFactory.coloredActionIcon(key: "imgJPG", symbol: "photo.fill", top: blueTop, bottom: blueBot) : nil,
                     request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: itemPaths, argument: "convertImageJPG")
                 ))
             }
             if ext != "webp" {
                 items.append(makeActionItem(
                     title: text("convertWebP", in: cfg),
-                    image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "imgWebP", symbol: "photo.badge.arrow.down", top: orangeTop, bottom: orangeBot) : nil,
+                    image: showIcon ? MenuIconFactory.coloredActionIcon(key: "imgWebP", symbol: "photo.badge.arrow.down", top: orangeTop, bottom: orangeBot) : nil,
                     request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: itemPaths, argument: "convertImageWebP")
                 ))
             }
             if ext != "heic" && ext != "heif" {
                 items.append(makeActionItem(
                     title: text("convertHEIC", in: cfg),
-                    image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "imgHEIC", symbol: "camera.aperture", top: blueTop, bottom: purpleBot) : nil,
+                    image: showIcon ? MenuIconFactory.coloredActionIcon(key: "imgHEIC", symbol: "camera.aperture", top: blueTop, bottom: purpleBot) : nil,
                     request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: itemPaths, argument: "convertImageHEIC")
                 ))
             }
             items.append(makeActionItem(
                 title: text("convertPDF", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "imgPDF", symbol: "doc.richtext.fill", top: redTop, bottom: redBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "imgPDF", symbol: "doc.richtext.fill", top: redTop, bottom: redBot) : nil,
                 request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: itemPaths, argument: "convertImagePDF")
             ))
             items.append(makeActionItem(
                 title: text("convertICNS", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "icns", symbol: "app.badge.fill", top: purpleTop, bottom: purpleBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "icns", symbol: "app.badge.fill", top: purpleTop, bottom: purpleBot) : nil,
                 request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: [first.path], argument: "convertImageICNS")
             ))
             items.append(makeActionItem(
                 title: text("convertIconset", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "iconset", symbol: "square.grid.2x2.fill", top: purpleTop, bottom: blueBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "iconset", symbol: "square.grid.2x2.fill", top: purpleTop, bottom: blueBot) : nil,
                 request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: [first.path], argument: "convertImageIconset")
             ))
             items.append(makeActionItem(
                 title: text("stripImageExif", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "exif", symbol: "hand.raised.fill", top: darkTop, bottom: darkBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "exif", symbol: "hand.raised.fill", top: darkTop, bottom: darkBot) : nil,
                 request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: itemPaths, argument: "stripImageExif")
             ))
             items.append(makeActionItem(
                 title: text("setDesktopWallpaper", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "wallpaper", symbol: "desktopcomputer", top: greenTop, bottom: blueBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "wallpaper", symbol: "desktopcomputer", top: greenTop, bottom: blueBot) : nil,
                 request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: [first.path], argument: "setDesktopWallpaper")
             ))
         } else if ["sh", "zsh", "bash", "command", "py", "rb", "pl"].contains(ext) {
             items.append(makeActionItem(
                 title: text("makeExecutable", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "chmod", symbol: "terminal.fill", top: darkTop, bottom: darkBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "chmod", symbol: "terminal.fill", top: darkTop, bottom: darkBot) : nil,
                 request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: itemPaths, argument: "makeExecutable")
             ))
             items.append(makeActionItem(
                 title: text("clearQuarantine", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "xattr", symbol: "lock.open.fill", top: greenTop, bottom: greenBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "xattr", symbol: "lock.open.fill", top: greenTop, bottom: greenBot) : nil,
                 request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: itemPaths, argument: "clearQuarantine")
             ))
         } else if ext == "dylib" || ext == "framework" || ext == "o" || ext == "a" || ext.isEmpty || ext == "dmg" || ext == "pkg" || ext == "zip" {
             items.append(makeActionItem(
                 title: text("clearQuarantine", in: cfg),
-                image: cfg.showIcons ? MenuIconFactory.coloredActionIcon(key: "xattr", symbol: "lock.open.fill", top: greenTop, bottom: greenBot) : nil,
+                image: showIcon ? MenuIconFactory.coloredActionIcon(key: "xattr", symbol: "lock.open.fill", top: greenTop, bottom: greenBot) : nil,
                 request: ActionRequest(action: "smartContext", targetPath: currentDirPath, itemPaths: itemPaths, argument: "clearQuarantine")
             ))
         }
@@ -2336,11 +2362,13 @@ final class MacAssistantFinderSync: FIFinderSync {
         observers.append(pushToken)
 
         let wsCenter = NSWorkspace.shared.notificationCenter
-        let mountToken = wsCenter.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.applyMonitoredDirectories()
+        let mountToken = wsCenter.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] note in
+            let volumeURL = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL
+            self?.applyMonitoredDirectories(addedVolume: volumeURL)
         }
-        let unmountToken = wsCenter.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.applyMonitoredDirectories()
+        let unmountToken = wsCenter.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { [weak self] note in
+            let volumeURL = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL
+            self?.applyMonitoredDirectories(removedVolume: volumeURL)
         }
         observers.append(contentsOf: [mountToken, unmountToken])
     }
@@ -2368,13 +2396,74 @@ final class MacAssistantFinderSync: FIFinderSync {
         applyMonitoredDirectories()
     }
 
-    private func applyMonitoredDirectories() {
+    private func showsIcon(for actionID: String, in cfg: PushPayload) -> Bool {
+        cfg.showIcons && !cfg.hiddenIconActions.contains(actionID)
+    }
+
+    private func isExternalVolumeURL(_ url: URL) -> Bool {
+        let path = url.standardizedFileURL.path
+        guard !path.isEmpty, path != "/", !path.hasPrefix("/System/Volumes/") else {
+            return false
+        }
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
+        return !resolved.isEmpty && resolved != "/" && !resolved.hasPrefix("/System/Volumes/")
+    }
+
+    private func liveExternalVolumeURLs() -> [URL] {
+        guard let mounted = FileManager.default.mountedVolumeURLs(
+            includingResourceValuesForKeys: [.volumeIsRootFileSystemKey],
+            options: [.skipHiddenVolumes]
+        ) else {
+            return []
+        }
+        return mounted.compactMap { url -> URL? in
+            let isRoot = (try? url.resourceValues(forKeys: [.volumeIsRootFileSystemKey]).volumeIsRootFileSystem) ?? false
+            guard !isRoot, isExternalVolumeURL(url) else { return nil }
+            return URL(fileURLWithPath: url.standardizedFileURL.path, isDirectory: true)
+        }
+    }
+
+    private func applyMonitoredDirectories(addedVolume: URL? = nil, removedVolume: URL? = nil) {
         let cfg = currentPayload()
         guard cfg.enabled else {
             FIFinderSyncController.default().directoryURLs = []
             return
         }
+
+        let normalizedRemoved = removedVolume.map { URL(fileURLWithPath: $0.standardizedFileURL.path, isDirectory: true) }
+        if let addedVolume, isExternalVolumeURL(addedVolume) {
+            let normalized = URL(fileURLWithPath: addedVolume.standardizedFileURL.path, isDirectory: true)
+            stateLock.lock()
+            dynamicMountedVolumes.insert(normalized)
+            stateLock.unlock()
+        }
+        if let normalizedRemoved {
+            stateLock.lock()
+            dynamicMountedVolumes.remove(normalizedRemoved)
+            stateLock.unlock()
+        }
+
         var urls = Set(cfg.monitoredPaths.map { URL(fileURLWithPath: $0, isDirectory: true) })
+        if let normalizedRemoved {
+            urls.remove(normalizedRemoved)
+        }
+
+        // macOS FinderSync 按卷挂载点匹配，监听 `/` 不会覆盖外置硬盘；
+        // 在全卷 / 主目录与外置卷模式下，实时合入所有当前挂载的外置卷 URL。
+        if cfg.monitorScope != "customFolders" {
+            let liveVolumes = liveExternalVolumeURLs()
+            stateLock.lock()
+            dynamicMountedVolumes = dynamicMountedVolumes.union(liveVolumes)
+            if let normalizedRemoved {
+                dynamicMountedVolumes.remove(normalizedRemoved)
+            }
+            let tracked = dynamicMountedVolumes
+            stateLock.unlock()
+            for volume in tracked {
+                urls.insert(volume)
+            }
+        }
+
         if urls.isEmpty {
             urls.insert(URL(fileURLWithPath: "/", isDirectory: true))
         }

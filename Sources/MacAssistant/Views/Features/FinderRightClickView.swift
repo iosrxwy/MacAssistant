@@ -446,7 +446,7 @@ struct FinderRightClickView: View {
     private struct PreviewRow: Identifiable {
         let id: String
         let title: String
-        let icon: PreviewIconKind
+        let icon: PreviewIconKind?
         let hasSubmenu: Bool
         let highlight: Bool
     }
@@ -503,8 +503,13 @@ struct FinderRightClickView: View {
     private func previewRowView(_ row: PreviewRow) -> some View {
         HStack(alignment: .center, spacing: 9) {
             if controller.config.showIcons {
-                previewIconView(row.icon, highlighted: row.highlight)
-                    .frame(width: 18, height: 18, alignment: .center)
+                if let icon = row.icon {
+                    previewIconView(icon, highlighted: row.highlight)
+                        .frame(width: 18, height: 18, alignment: .center)
+                } else {
+                    Color.clear
+                        .frame(width: 18, height: 18)
+                }
             }
             Text(row.title)
                 .font(.system(size: 12.5, weight: row.highlight ? .semibold : .regular))
@@ -652,6 +657,10 @@ struct FinderRightClickView: View {
 
     private func previewRows(for action: FinderRightClickActionID, expanded: Bool) -> [PreviewRow] {
         let cfg = controller.config
+        let showIcon = cfg.showsIcon(for: action)
+        func iconOrNil(_ kind: PreviewIconKind) -> PreviewIconKind? {
+            showIcon ? kind : nil
+        }
         let enabledDisassemblers = controller.installedApps.filter { $0.kind == .disassembler && $0.isEnabled }
 
         switch action {
@@ -662,7 +671,7 @@ struct FinderRightClickView: View {
                     PreviewRow(
                         id: "re.placeholder",
                         title: L("rightclick.preview.noDisassembler"),
-                        icon: .symbol("cpu", .secondary),
+                        icon: iconOrNil(.symbol("cpu", .secondary)),
                         hasSubmenu: false,
                         highlight: false
                     )
@@ -673,7 +682,7 @@ struct FinderRightClickView: View {
                     PreviewRow(
                         id: "re.\(single.id)",
                         title: String(format: L("rightclick.ext.openDisassemblerIn"), single.name),
-                        icon: .disassembler(single.appPath),
+                        icon: iconOrNil(.disassembler(single.appPath)),
                         hasSubmenu: false,
                         highlight: false
                     )
@@ -684,7 +693,7 @@ struct FinderRightClickView: View {
                     PreviewRow(
                         id: "re.\(app.id)",
                         title: String(format: L("rightclick.ext.openDisassemblerIn"), app.name),
-                        icon: .disassembler(app.appPath),
+                        icon: iconOrNil(.disassembler(app.appPath)),
                         hasSubmenu: false,
                         highlight: false
                     )
@@ -694,7 +703,7 @@ struct FinderRightClickView: View {
                 PreviewRow(
                     id: "re.group",
                     title: L("rightclick.ext.openDisassembler"),
-                    icon: .disassembler(enabledDisassemblers.first?.appPath),
+                    icon: iconOrNil(.disassembler(enabledDisassemblers.first?.appPath)),
                     hasSubmenu: true,
                     highlight: false
                 )
@@ -705,22 +714,22 @@ struct FinderRightClickView: View {
             case .deb:
                 if expanded {
                     return [
-                        PreviewRow(id: "deb.dylibs", title: L("rightclick.ext.debExtractDylibs"), icon: .symbol("tray.and.arrow.down.fill", .blue), hasSubmenu: false, highlight: false),
-                        PreviewRow(id: "deb.payloads", title: L("rightclick.ext.debExtractPayloads"), icon: .symbol("folder.badge.plus", .green), hasSubmenu: false, highlight: false),
-                        PreviewRow(id: "deb.full", title: L("rightclick.ext.debExtractFull"), icon: .symbol("archivebox.fill", .teal), hasSubmenu: false, highlight: false),
-                        PreviewRow(id: "deb.inspect", title: L("rightclick.ext.inspectDEB"), icon: .symbol("shippingbox.fill", .orange), hasSubmenu: false, highlight: false),
-                        PreviewRow(id: "deb.convert", title: L("rightclick.ext.debConvertLayout"), icon: .symbol("arrow.triangle.2.circlepath", .purple), hasSubmenu: false, highlight: false)
+                        PreviewRow(id: "deb.dylibs", title: L("rightclick.ext.debExtractDylibs"), icon: iconOrNil(.symbol("tray.and.arrow.down.fill", .blue)), hasSubmenu: false, highlight: false),
+                        PreviewRow(id: "deb.payloads", title: L("rightclick.ext.debExtractPayloads"), icon: iconOrNil(.symbol("folder.badge.plus", .green)), hasSubmenu: false, highlight: false),
+                        PreviewRow(id: "deb.full", title: L("rightclick.ext.debExtractFull"), icon: iconOrNil(.symbol("archivebox.fill", .teal)), hasSubmenu: false, highlight: false),
+                        PreviewRow(id: "deb.inspect", title: L("rightclick.ext.inspectDEB"), icon: iconOrNil(.symbol("shippingbox.fill", .orange)), hasSubmenu: false, highlight: false),
+                        PreviewRow(id: "deb.convert", title: L("rightclick.ext.debConvertLayout"), icon: iconOrNil(.symbol("arrow.triangle.2.circlepath", .purple)), hasSubmenu: false, highlight: false)
                     ]
                 }
-                return [PreviewRow(id: "deb.group", title: L("rightclick.ext.debTools"), icon: .symbol("shippingbox.fill", .orange), hasSubmenu: true, highlight: false)]
+                return [PreviewRow(id: "deb.group", title: L("rightclick.ext.debTools"), icon: iconOrNil(.symbol("shippingbox.fill", .orange)), hasSubmenu: true, highlight: false)]
             case .debFolder:
                 if expanded {
                     return [
-                        PreviewRow(id: "deb.repack", title: L("rightclick.ext.debRepackFolder"), icon: .symbol("shippingbox.fill", .orange), hasSubmenu: false, highlight: false),
-                        PreviewRow(id: "deb.repackApp", title: L("rightclick.ext.debRepackInApp"), icon: .symbol("wrench.and.screwdriver.fill", .blue), hasSubmenu: false, highlight: false)
+                        PreviewRow(id: "deb.repack", title: L("rightclick.ext.debRepackFolder"), icon: iconOrNil(.symbol("shippingbox.fill", .orange)), hasSubmenu: false, highlight: false),
+                        PreviewRow(id: "deb.repackApp", title: L("rightclick.ext.debRepackInApp"), icon: iconOrNil(.symbol("wrench.and.screwdriver.fill", .blue)), hasSubmenu: false, highlight: false)
                     ]
                 }
-                return [PreviewRow(id: "deb.group", title: L("rightclick.ext.debTools"), icon: .symbol("shippingbox.fill", .orange), hasSubmenu: true, highlight: false)]
+                return [PreviewRow(id: "deb.group", title: L("rightclick.ext.debTools"), icon: iconOrNil(.symbol("shippingbox.fill", .orange)), hasSubmenu: true, highlight: false)]
             default:
                 return []
             }
@@ -729,28 +738,28 @@ struct FinderRightClickView: View {
             guard previewContext == .dylib else { return [] }
             if expanded {
                 return [
-                    PreviewRow(id: "dylib.inspect", title: L("rightclick.ext.inspectDylib"), icon: .symbol("link", .orange), hasSubmenu: false, highlight: false),
-                    PreviewRow(id: "dylib.pack", title: L("rightclick.ext.packDylibAsDeb"), icon: .symbol("shippingbox.fill", .blue), hasSubmenu: false, highlight: false),
-                    PreviewRow(id: "dylib.resign", title: L("rightclick.ext.adhocResign"), icon: .symbol("checkmark.seal.fill", .green), hasSubmenu: false, highlight: false),
-                    PreviewRow(id: "dylib.macho", title: L("rightclick.ext.inspectMachO"), icon: .symbol("cpu.fill", .purple), hasSubmenu: false, highlight: false)
+                    PreviewRow(id: "dylib.inspect", title: L("rightclick.ext.inspectDylib"), icon: iconOrNil(.symbol("link", .orange)), hasSubmenu: false, highlight: false),
+                    PreviewRow(id: "dylib.pack", title: L("rightclick.ext.packDylibAsDeb"), icon: iconOrNil(.symbol("shippingbox.fill", .blue)), hasSubmenu: false, highlight: false),
+                    PreviewRow(id: "dylib.resign", title: L("rightclick.ext.adhocResign"), icon: iconOrNil(.symbol("checkmark.seal.fill", .green)), hasSubmenu: false, highlight: false),
+                    PreviewRow(id: "dylib.macho", title: L("rightclick.ext.inspectMachO"), icon: iconOrNil(.symbol("cpu.fill", .purple)), hasSubmenu: false, highlight: false)
                 ]
             }
-            return [PreviewRow(id: "dylib.group", title: L("rightclick.ext.dylibTools"), icon: .symbol("link", .orange), hasSubmenu: true, highlight: false)]
+            return [PreviewRow(id: "dylib.group", title: L("rightclick.ext.dylibTools"), icon: iconOrNil(.symbol("link", .orange)), hasSubmenu: true, highlight: false)]
 
         case .folderIcon:
             guard previewContext == .folder || previewContext == .debFolder else { return [] }
-            return [PreviewRow(id: action.rawValue, title: action.title, icon: previewIcon(for: action), hasSubmenu: true, highlight: false)]
+            return [PreviewRow(id: action.rawValue, title: action.title, icon: iconOrNil(previewIcon(for: action)), hasSubmenu: true, highlight: false)]
 
         case .smartContextTools:
             if previewContext == .deb { return [] }
             let title = previewContext == .dylib ? L("rightclick.ext.clearQuarantine") : L("rightclick.ext.smartTools")
-            return [PreviewRow(id: "smart", title: title, icon: previewIcon(for: action), hasSubmenu: previewContext != .dylib, highlight: false)]
+            return [PreviewRow(id: "smart", title: title, icon: iconOrNil(previewIcon(for: action)), hasSubmenu: previewContext != .dylib, highlight: false)]
 
         case .goParent:
             let title = cfg.showParentNameInMenu
                 ? String(format: L("rightclick.ext.goParentNamed"), "Documents")
                 : L("rightclick.ext.goParent")
-            return [PreviewRow(id: action.rawValue, title: title, icon: .goParent, hasSubmenu: false, highlight: false)]
+            return [PreviewRow(id: action.rawValue, title: title, icon: iconOrNil(.goParent), hasSubmenu: false, highlight: false)]
 
         default:
             let hasSub = [
@@ -758,7 +767,7 @@ struct FinderRightClickView: View {
                 .openTerminal, .openEditor, .sendTo, .copyTo,
                 .folderOps, .archiveTools, .folderIcon, .copyChecksum
             ].contains(action)
-            return [PreviewRow(id: action.rawValue, title: action.title, icon: previewIcon(for: action), hasSubmenu: hasSub, highlight: false)]
+            return [PreviewRow(id: action.rawValue, title: action.title, icon: iconOrNil(previewIcon(for: action)), hasSubmenu: hasSub, highlight: false)]
         }
     }
 
@@ -998,10 +1007,19 @@ struct FinderRightClickView: View {
                     ForEach(Array(ordered.enumerated()), id: \.element.id) { idx, action in
                         let enabled = controller.config.isActionEnabled(action)
                         let isTop = controller.config.effectiveIsTopLevel(action)
+                        let iconVisible = controller.config.showsIcon(for: action)
+                        let iconHiddenByItem = controller.config.isActionIconHidden(action)
                         HStack(alignment: .center, spacing: 10) {
-                            previewIconView(previewIcon(for: action))
-                                .frame(width: 24, height: 24)
-                                .opacity(enabled ? 1.0 : 0.45)
+                            ZStack {
+                                previewIconView(previewIcon(for: action))
+                                    .opacity(enabled ? (iconVisible ? 1.0 : 0.28) : 0.35)
+                                if enabled && !iconVisible {
+                                    Image(systemName: "line.diagonal")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .frame(width: 24, height: 24)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
@@ -1023,6 +1041,41 @@ struct FinderRightClickView: View {
                             }
 
                             Spacer(minLength: 8)
+
+                            // 逐项控制该菜单项是否显示图标（受总开关联动）
+                            if enabled {
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.14)) {
+                                        controller.toggleActionIcon(action)
+                                    }
+                                } label: {
+                                    Image(systemName: iconVisible ? "photo" : "eye.slash")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(
+                                            !controller.config.showIcons
+                                                ? Color.secondary.opacity(0.45)
+                                                : (iconHiddenByItem ? Color.secondary : Color.appAccent)
+                                        )
+                                        .frame(width: 24, height: 22)
+                                        .insetSurfaceBackground(
+                                            Capsule(),
+                                            legacyFill: iconVisible ? Color.appAccent.opacity(0.12) : Color.primary.opacity(0.045),
+                                            glassFill: AnyShapeStyle(iconVisible ? Color.appAccent.opacity(0.16) : Color.primary.opacity(0.055)),
+                                            stroke: iconVisible ? Color.appAccent.opacity(0.28) : Color.primary.opacity(0.08)
+                                        )
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!controller.config.showIcons)
+                                .help(
+                                    !controller.config.showIcons
+                                        ? L("rightclick.actions.iconDisabledByGlobal")
+                                        : (iconHiddenByItem ? L("rightclick.actions.iconShow") : L("rightclick.actions.iconHide"))
+                                )
+                                .accessibilityLabel(
+                                    iconHiddenByItem ? L("rightclick.actions.iconShow") : L("rightclick.actions.iconHide")
+                                )
+                            }
 
                             // 任意模式下都能逐项切换「平铺 / 收进小助手」，自动平滑切入混合排布
                             if enabled {

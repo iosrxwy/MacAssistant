@@ -87,11 +87,8 @@ public enum MacAppCloneService {
         try SigningService.rewriteBundleIDGraph(in: temporary, rootBundleID: bundleID)
         try updateRootInfoPlist(
             in: temporary,
-            values: [
-                "CFBundleDisplayName": name,
-                "CFBundleName": name,
-                "CFBundleIdentifier": bundleID
-            ]
+            displayName: name,
+            bundleID: bundleID
         )
         if options.prep.stripLocalizedNames {
             AppCloneBundlePreparer.stripLocalizedDisplayNames(in: temporary)
@@ -110,7 +107,7 @@ public enum MacAppCloneService {
         return proposed
     }
 
-    private static func updateRootInfoPlist(in app: URL, values: [String: String]) throws {
+    private static func updateRootInfoPlist(in app: URL, displayName: String, bundleID: String) throws {
         let plistURL = IpaService.infoPlistURL(appBundle: app)
         let data = try Data(contentsOf: plistURL)
         var format = PropertyListSerialization.PropertyListFormat.binary
@@ -121,7 +118,16 @@ public enum MacAppCloneService {
         ) as? [String: Any] else {
             throw MacAppCloneError.invalidApp
         }
-        values.forEach { plist[$0.key] = $0.value }
+        let originalBundleName = (plist["CFBundleName"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let preserveBundleName = !originalBundleName.isEmpty
+            && AppCloneService.hasNamedHelperBundles(in: app, bundleName: originalBundleName)
+
+        plist["CFBundleDisplayName"] = displayName
+        if !preserveBundleName {
+            plist["CFBundleName"] = displayName
+        }
+        plist["CFBundleIdentifier"] = bundleID
         plist["LSHasLocalizedDisplayName"] = nil
         try PropertyListSerialization.data(
             fromPropertyList: plist,

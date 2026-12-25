@@ -26,6 +26,7 @@ final class FinderRightClickController: ObservableObject {
     @Published var pendingHandoff: FinderAppHandoffRequest?
 
     private var distributedObservers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var backspaceMonitor = FinderBackspaceNavigator()
     private var hudPresenter = FinderActionHUDPresenter()
     private var isInstalled = false
@@ -50,6 +51,7 @@ final class FinderRightClickController: ObservableObject {
         isInstalled = true
 
         registerDistributedObservers()
+        registerWorkspaceObservers()
         refreshEnvironment()
         pushConfigToExtension()
         syncBackspaceMonitor()
@@ -61,6 +63,10 @@ final class FinderRightClickController: ObservableObject {
             DistributedNotificationCenter.default().removeObserver(token)
         }
         distributedObservers.removeAll()
+        for token in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
+        workspaceObservers.removeAll()
         isInstalled = false
     }
 
@@ -164,6 +170,12 @@ final class FinderRightClickController: ObservableObject {
     func setActionPlacement(_ action: FinderRightClickActionID, topLevel: Bool) {
         updateConfig { cfg in
             cfg.setPlacement(for: action, topLevel: topLevel)
+        }
+    }
+
+    func toggleActionIcon(_ action: FinderRightClickActionID) {
+        updateConfig { cfg in
+            cfg.setActionIconHidden(!cfg.isActionIconHidden(action), for: action)
         }
     }
 
@@ -376,6 +388,29 @@ final class FinderRightClickController: ObservableObject {
         }
 
         distributedObservers = [helloToken, actionToken]
+    }
+
+    private func registerWorkspaceObservers() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let mountToken = wsCenter.addObserver(
+            forName: NSWorkspace.didMountNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.pushConfigToExtension()
+            }
+        }
+        let unmountToken = wsCenter.addObserver(
+            forName: NSWorkspace.didUnmountNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.pushConfigToExtension()
+            }
+        }
+        workspaceObservers = [mountToken, unmountToken]
     }
 
     func handleActionRequest(_ request: FinderSyncActionRequest) {

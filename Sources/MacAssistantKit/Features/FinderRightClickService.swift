@@ -472,20 +472,60 @@ public enum FinderRightClickService {
 
     // MARK: - 推送给 FinderSync 扩展的精简载荷
 
+    /// 枚举当前挂载的非系统根卷（外置硬盘、U 盘、DMG、网络卷等），跳过指向 `/` 的符号链接与内部系统卷。
+    public static func mountedExternalVolumePaths() -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+
+        func appendIfExternal(_ url: URL) {
+            let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
+            guard !resolved.isEmpty, resolved != "/", !resolved.hasPrefix("/System/Volumes/") else {
+                return
+            }
+            let standardized = url.standardizedFileURL.path
+            guard !standardized.isEmpty, standardized != "/", !standardized.hasPrefix("/System/Volumes/") else {
+                return
+            }
+            if seen.insert(standardized).inserted {
+                result.append(standardized)
+            }
+        }
+
+        if let mounted = FileManager.default.mountedVolumeURLs(
+            includingResourceValuesForKeys: [.volumeIsRootFileSystemKey],
+            options: [.skipHiddenVolumes]
+        ) {
+            for volumeURL in mounted {
+                let isRoot = (try? volumeURL.resourceValues(forKeys: [.volumeIsRootFileSystemKey]).volumeIsRootFileSystem) ?? false
+                if isRoot { continue }
+                appendIfExternal(volumeURL)
+            }
+        }
+
+        let volumesRoot = URL(fileURLWithPath: "/Volumes", isDirectory: true)
+        if let entries = try? FileManager.default.contentsOfDirectory(
+            at: volumesRoot,
+            includingPropertiesForKeys: [.isSymbolicLinkKey, .isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for entry in entries {
+                let values = try? entry.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+                if values?.isSymbolicLink == true { continue }
+                if values?.isDirectory == true {
+                    appendIfExternal(entry)
+                }
+            }
+        }
+
+        return result.sorted()
+    }
+
     public static func makePushPayload(
         config: FinderRightClickConfig,
         installedApps: [FinderExternalApp],
         cutItemCount: Int
     ) -> FinderSyncPushPayload {
-        let mountedVolumes: [String] = {
-            let root = URL(fileURLWithPath: "/Volumes", isDirectory: true)
-            let urls = (try? FileManager.default.contentsOfDirectory(
-                at: root,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            )) ?? []
-            return urls.map(\.path)
-        }()
+        let mountedVolumes = mountedExternalVolumePaths()
 
         let activeTemplates = config.templates
             .filter(\.isEnabled)
@@ -508,6 +548,7 @@ public enum FinderRightClickService {
         return FinderSyncPushPayload(
             enabled: config.isEnabled,
             layoutMode: config.layoutMode.rawValue,
+            monitorScope: config.monitorScope.rawValue,
             showIcons: config.showIcons,
             expandFileTools: config.expandFileTools,
             showParentName: config.showParentNameInMenu,
@@ -515,6 +556,7 @@ public enum FinderRightClickService {
             enabledActions: config.enabledActions.map(\.rawValue),
             topLevelActions: config.topLevelActions.map(\.rawValue),
             actionOrder: config.orderedActions.map(\.rawValue),
+            hiddenIconActions: config.hiddenIconActions.map(\.rawValue),
             templates: activeTemplates,
             terminals: terminals,
             editors: editors,

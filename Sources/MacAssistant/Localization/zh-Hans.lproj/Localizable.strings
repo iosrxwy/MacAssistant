@@ -2380,6 +2380,9 @@
 "rightclick.actions.title" = "右键功能清单";
 "rightclick.actions.subtitle" = "按需开启、排序，并可逐项自由选择「一级平铺」或「收进 Mac小助手子菜单」";
 "rightclick.actions.pinHint" = "点击切换该项在一级右键平铺，还是收纳进 Mac小助手子菜单";
+"rightclick.actions.iconShow" = "显示此项菜单图标";
+"rightclick.actions.iconHide" = "隐藏此项菜单图标";
+"rightclick.actions.iconDisabledByGlobal" = "已全局关闭菜单图标，请先开启上方「菜单项显示精致图标」";
 "rightclick.actions.topLevel" = "平铺";
 "rightclick.actions.inSubmenu" = "收纳";
 "rightclick.templates.title" = "新建文件模板库";

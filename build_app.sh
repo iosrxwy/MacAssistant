@@ -186,9 +186,9 @@ else
   [[ "$HOST_ARCH" == "arm64" || "$HOST_ARCH" == "x86_64" ]] || HOST_ARCH="arm64"
   CLONE_ARCHS=(-arch "$HOST_ARCH")
 fi
-clang -O2 "${CLONE_ARCHS[@]}" -framework Foundation \
+clang -O2 -mmacosx-version-min=13.0 "${CLONE_ARCHS[@]}" -framework Foundation \
   -o "$HELPERS/MacAssistantCloneLauncher" "$CLONE_SRC/clone_launcher.m"
-clang -dynamiclib -O2 "${CLONE_ARCHS[@]}" -framework Foundation \
+clang -dynamiclib -O2 -mmacosx-version-min=13.0 "${CLONE_ARCHS[@]}" -framework Foundation \
   -install_name @executable_path/../Frameworks/libMacAssistantCloneEnv.dylib \
   -o "$HELPERS/libMacAssistantCloneEnv.dylib" "$CLONE_SRC/clone_env.m"
 

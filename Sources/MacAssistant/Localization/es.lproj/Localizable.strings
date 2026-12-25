@@ -2381,6 +2381,9 @@
 "rightclick.actions.title" = "Acciones del menú contextual";
 "rightclick.actions.subtitle" = "Activa, ordena y elige por elemento si aparece desplegado o guardado en Mac Assistant";
 "rightclick.actions.pinHint" = "Cambia entre primer nivel desplegado o submenú Mac Assistant";
+"rightclick.actions.iconShow" = "Mostrar icono para este elemento";
+"rightclick.actions.iconHide" = "Ocultar icono para este elemento";
+"rightclick.actions.iconDisabledByGlobal" = "Los iconos del menú están desactivados globalmente arriba";
 "rightclick.actions.topLevel" = "Directo";
 "rightclick.actions.inSubmenu" = "Submenú";
 "rightclick.templates.title" = "Plantillas de nuevos archivos";

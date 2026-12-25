@@ -415,7 +415,9 @@ public enum ProcessInspectionService {
               let info
         else { return false }
         let dict = info as NSDictionary
-        if let data = dict[kSecCodeInfoStapledNotarizationTicket as String] as? Data {
+        // 不要直接引用 kSecCodeInfoStapledNotarizationTicket：该符号仅在 macOS 14+ 的 Security.framework 中导出，
+        // 且 SDK 头文件缺少 API_AVAILABLE 标注，部署目标为 macOS 13 时会被强链接导致启动时 dyld 闪退。
+        if let data = dict["stapled-ticket"] as? Data {
             return !data.isEmpty
         }
         return false
